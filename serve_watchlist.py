@@ -4,7 +4,7 @@
 Institutional 3-pane web workspace (running on port 8789) for organizing multi-group
 watchlists and viewing interactive charts across all asset classes in the EP universe:
 - Universal Asset Support:
-  1. Individual Stocks (~6,240 universe symbols with RS & technical metrics)
+  1. Individual Stocks (Institutional Active Universe meeting ADR >= 2%, $Vol >= $20M, Price >= $5, 50d Vol >= 750k/100k)
   2. SPDR & Sector/Industry ETFs (XBI, XLK, SMH, IGV, XLV, XLF, XLE, KRE, SPY, QQQ, IWM, etc.)
   3. Sectors (154 equal-weighted composite OHLCV indices built from liquid constituent stocks)
   4. Themes (187 equal-weighted composite OHLCV indices built from liquid constituent stocks)
@@ -33,15 +33,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
+import csv
 import datetime as dt
+import gc
 import json
+import logging
 import math
+import os
 import pickle
 import re
+import sys
 import threading
+
+logger = logging.getLogger("serve_watchlist")
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import joblib
@@ -59,6 +67,7 @@ import thematic_engine
 import train_all_pivot_models as tap
 import train_uptrend_pivot_model as tup
 import nq_ml_engine
+import dc_contractions
 
 try:
     import yfinance as yf
@@ -66,6 +75,14 @@ except ImportError:
     yf = None
 
 app = Flask(__name__)
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS, PUT, DELETE"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
 
 
 def jsonify(*args: Any, **kwargs: Any) -> Any:
@@ -91,8 +108,237 @@ MAJOR_UT_TOP_MODEL_PATH = Path("data/models/major_uptrend_reversal_high_classifi
 MAJOR_DT_BOTTOM_MODEL_PATH = Path("data/models/major_downtrend_reversal_low_classifier.pkl")
 EXTREME_PEAK_MODEL_PATH = Path("data/models/ep_extreme_peak_classifier.pkl")
 WATCHLISTS_FILE = Path("data/user_watchlists.json")
+CHART_SETTINGS_FILE = Path("data/watchlist_chart_settings.json")
 ANNOTATIONS_DIR = Path("data/annotations")
 ANNOTATIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+DATA_DIR = Path("data")
+LOGS_DIR = Path("logs")
+FUTURES_WICKLESS_LOG_CSV = DATA_DIR / "futures_wickless_pivot_detections.csv"
+FUTURES_WICKLESS_LOG_TXT = LOGS_DIR / "futures_wickless_pivots.log"
+_WICKLESS_LOG_LOCK = threading.Lock()
+_LOGGED_WICKLESS_KEYS: Set[Tuple[Any, ...]] = set()
+
+
+def _is_test_environment(record: Optional[Dict[str, Any]] = None) -> bool:
+    if record and "unittest" in str(record.get("source", "")).lower():
+        return True
+    if os.environ.get("EP_TEST_RUN") == "1":
+        return True
+    argv_str = " ".join(sys.argv).lower()
+    return bool("unittest" in argv_str or "pytest" in argv_str or "test_" in argv_str)
+
+
+def _get_active_wickless_paths(record: Optional[Dict[str, Any]] = None) -> Tuple[Path, Path]:
+    if _is_test_environment(record):
+        return DATA_DIR / "test_futures_wickless_pivot_detections.csv", LOGS_DIR / "test_futures_wickless_pivots.log"
+    return FUTURES_WICKLESS_LOG_CSV, FUTURES_WICKLESS_LOG_TXT
+
+
+def log_futures_wickless_detection(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Appends an exact real-time wickless pivot detection to data/futures_wickless_pivot_detections.csv
+    and logs/futures_wickless_pivots.log with exact detection time (local + ET) and exact price level.
+    Thread-safe and debounced per (symbol, interval, bar_time, direction, exact_price)."""
+    now_local = dt.datetime.now()
+    try:
+        now_et = dt.datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        now_et = now_local
+
+    ts_local_str = now_local.strftime("%Y-%m-%d %H:%M:%S")
+    ts_et_str = now_et.strftime("%Y-%m-%d %H:%M:%S ET")
+
+    sym = str(record.get("symbol", "NQ=F")).strip().upper()
+    interval = str(record.get("interval", record.get("timeframe", "15m"))).strip().lower()
+    piv_type = str(record.get("pivot_type", "WL High")).strip()
+    direction = str(record.get("direction", "SHORT" if "high" in piv_type.lower() else "LONG")).strip().upper()
+
+    try:
+        det_lvl = round(float(record.get("exact_detection_level", record.get("trigger_price", record.get("earliest_price", record.get("extreme_price", 0.0))))), 2)
+    except Exception:
+        det_lvl = 0.0
+
+    touch_time_et = str(record.get("touch_time_et", record.get("earliest_time", ""))).strip()
+    bar_time = str(record.get("bar_time", record.get("time_str", record.get("date", "")))).strip()
+
+    try:
+        prob_pct = round(float(record.get("prob_pct", 0.0)), 1)
+    except Exception:
+        prob_pct = 0.0
+
+    try:
+        thr_pct = round(float(record.get("threshold_pct", record.get("threshold", 50.0))), 1)
+    except Exception:
+        thr_pct = 50.0
+
+    try:
+        cur_px = round(float(record.get("current_price", record.get("close", det_lvl))), 2)
+    except Exception:
+        cur_px = det_lvl
+
+    mfe_pts = record.get("mfe_pts", record.get("mfe_target_pts"))
+    mae_pts = record.get("mae_pts", record.get("mae_stop_pts"))
+    mfe_str = f"{float(mfe_pts):+.1f}" if mfe_pts is not None and str(mfe_pts).strip() != "" and not pd.isna(mfe_pts) else ""
+    mae_str = f"{float(mae_pts):-.1f}" if mae_pts is not None and str(mae_pts).strip() != "" and not pd.isna(mae_pts) else ""
+
+    src = str(record.get("source", "Realtime Chart Detection")).strip()
+
+    target_csv, target_txt = _get_active_wickless_paths(record)
+
+    dedup_key = (sym, interval, bar_time, direction, det_lvl)
+    with _WICKLESS_LOG_LOCK:
+        if dedup_key in _LOGGED_WICKLESS_KEYS:
+            return {"status": "already_logged", "symbol": sym, "dedup_key": str(dedup_key)}
+        _LOGGED_WICKLESS_KEYS.add(dedup_key)
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+        csv_exists = target_csv.exists()
+        with open(target_csv, "a", newline="", encoding="utf-8") as f_csv:
+            writer = csv.writer(f_csv)
+            if not csv_exists or target_csv.stat().st_size == 0:
+                writer.writerow([
+                    "detection_time_local",
+                    "detection_time_et",
+                    "symbol",
+                    "interval",
+                    "pivot_type",
+                    "direction",
+                    "exact_detection_level",
+                    "touch_time_et",
+                    "bar_time",
+                    "prob_pct",
+                    "threshold_pct",
+                    "current_price",
+                    "mfe_pts",
+                    "mae_pts",
+                    "source"
+                ])
+            writer.writerow([
+                ts_local_str,
+                ts_et_str,
+                sym,
+                interval,
+                piv_type,
+                direction,
+                f"{det_lvl:.2f}",
+                touch_time_et,
+                bar_time,
+                f"{prob_pct:.1f}",
+                f"{thr_pct:.1f}",
+                f"{cur_px:.2f}",
+                mfe_str,
+                mae_str,
+                src
+            ])
+
+        log_line = (
+            f"[{ts_local_str} Local | {ts_et_str}] ⚡ REAL-TIME WICKLESS DETECTION: {sym} ({interval.upper()}) "
+            f"{piv_type} ({direction}) @ {det_lvl:.2f} | Prob: {prob_pct:.1f}% (≥ {thr_pct:.1f}%) "
+            f"| Touch: {touch_time_et or 'N/A'} | Bar: {bar_time} "
+            f"| MFE: {mfe_str or 'N/A'} pt, MAE: {mae_str or 'N/A'} pt | Source: {src}\n"
+        )
+        with open(target_txt, "a", encoding="utf-8") as f_txt:
+            f_txt.write(log_line)
+
+    logger.info(f"⚡ Documented real-time Wickless Pivot: {sym} {piv_type} @ {det_lvl} to {target_csv}")
+    return {
+        "status": "ok",
+        "detection_time_local": ts_local_str,
+        "detection_time_et": ts_et_str,
+        "symbol": sym,
+        "interval": interval,
+        "pivot_type": piv_type,
+        "direction": direction,
+        "exact_detection_level": det_lvl,
+        "bar_time": bar_time,
+        "touch_time_et": touch_time_et,
+        "prob_pct": prob_pct,
+        "threshold_pct": thr_pct,
+        "current_price": cur_px,
+        "mfe_pts": mfe_pts,
+        "mae_pts": mae_pts,
+        "source": src,
+        "file_csv": str(target_csv),
+        "file_log": str(target_txt),
+        "csv_path": str(target_csv),
+    }
+
+DEFAULT_CHART_SETTINGS = {
+    "ema_visible": [False, True, True, False],
+    "ema_spans": [8, 10, 20, 21],
+    "sma_visible": [True, True],
+    "sma_spans": [50, 200],
+    "volume_visible": True,
+    "rs_line_visible": True,
+    "larsson_visible": True,
+    "larsson_span": 32,
+    "ep_markers_visible": True,
+    "climax_markers_visible": True,
+    "pivot_low_markers_visible": True,
+    "major_rev_markers_visible": True,
+    "hl_floor_markers_visible": True,
+    "ll_ceiling_markers_visible": True,
+    "pivot_intrabar_price_visible": True,
+    "pivot_zoom_text_visible": True,
+    "auto_vol_thresh": False,
+    "climax_thresh": 50,
+    "per_model_thresholds": {
+        "ut_high": 55,
+        "ut_low": 45,
+        "dt_high": 55,
+        "dt_low": 50,
+        "maj_ut_top": 50,
+        "maj_dt_low": 50,
+        "hl_floor": 55,
+        "ll_ceiling": 55,
+    },
+    "pivot_model_ver": "wickless",
+    "futures_model_mode": "wickless",
+    "futures_pivot_email": True,
+    "stock_pivot_email": False,
+    "history_window": "2y",
+}
+
+
+def load_watchlist_chart_settings() -> Dict[str, Any]:
+    """Loads persistent chart settings from data/watchlist_chart_settings.json, falling back to defaults."""
+    if CHART_SETTINGS_FILE.exists():
+        try:
+            with open(CHART_SETTINGS_FILE, "r") as f:
+                saved = json.load(f)
+            merged = dict(DEFAULT_CHART_SETTINGS)
+            if isinstance(saved, dict):
+                merged.update(saved)
+                if isinstance(saved.get("per_model_thresholds"), dict):
+                    pm = dict(DEFAULT_CHART_SETTINGS["per_model_thresholds"])
+                    pm.update(saved["per_model_thresholds"])
+                    merged["per_model_thresholds"] = pm
+            return merged
+        except Exception:
+            pass
+    return dict(DEFAULT_CHART_SETTINGS)
+
+
+def save_watchlist_chart_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Updates and saves persistent chart settings to data/watchlist_chart_settings.json."""
+    cur = load_watchlist_chart_settings()
+    if isinstance(updates, dict):
+        for k, v in updates.items():
+            if k == "per_model_thresholds" and isinstance(v, dict):
+                cur_pm = dict(cur.get("per_model_thresholds", {}))
+                cur_pm.update(v)
+                cur["per_model_thresholds"] = cur_pm
+            else:
+                cur[k] = v
+    CHART_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(CHART_SETTINGS_FILE, "w") as f:
+            json.dump(cur, f, indent=2)
+    except Exception:
+        pass
+    return cur
 
 # Curated SPDR & Major Sector/Theme ETF Metadata
 SPDR_ETF_META: Dict[str, Dict[str, str]] = {
@@ -154,6 +400,39 @@ SPDR_ETF_META: Dict[str, Dict[str, str]] = {
     "OIH": {"name": "VanEck Oil Services ETF", "category": "Industry ETF", "focus": "Oil Services", "linked_sector": "Oil & Gas Equipment & Services"},
     "HACK": {"name": "ETFMG Prime Cyber Security ETF", "category": "Industry ETF", "focus": "Cybersecurity", "linked_theme": "Cybersecurity"},
     "BOTZ": {"name": "Global X Robotics & Artificial Intelligence ETF", "category": "Industry ETF", "focus": "Robotics & AI", "linked_theme": "Artificial Intelligence"},
+    # Institutional Sub-Industry & Thematic ETFs (Amir 44-Group Suite)
+    "IGF": {"name": "iShares Global Infrastructure ETF", "category": "Infrastructure", "focus": "Global Infrastructure Assets", "linked_sector": "Infrastructure"},
+    "PHO": {"name": "Invesco Water Resources ETF", "category": "Clean Tech & Resources", "focus": "Water Purification & Infrastructure", "linked_sector": "Utilities - Regulated Water"},
+    "USO": {"name": "United States Oil Fund", "category": "Commodity", "focus": "Crude Oil", "linked_theme": "Crude Oil"},
+    "FCG": {"name": "First Trust Natural Gas ETF", "category": "Energy & Resources", "focus": "Natural Gas E&P", "linked_sector": "Oil & Gas E&P"},
+    "WCLD": {"name": "WisdomTree Cloud Computing Fund", "category": "Technology", "focus": "Cloud Tech", "linked_theme": "Cloud Computing"},
+    "IHI": {"name": "iShares U.S. Medical Devices ETF", "category": "Healthcare", "focus": "Med-Tech & Surgical Equipment", "linked_sector": "Medical Devices"},
+    "BUG": {"name": "Global X Cybersecurity ETF", "category": "Technology", "focus": "Pure Cybersecurity Software", "linked_theme": "Cybersecurity"},
+    "TLT": {"name": "iShares 20+ Year Treasury Bond ETF", "category": "Fixed Income / Macro", "focus": "20+ Year Treasury Bonds", "linked_sector": "Bonds"},
+    "CLOU": {"name": "Global X Cloud Computing ETF", "category": "Technology", "focus": "Cloud Infrastructure & SaaS", "linked_theme": "Cloud Computing"},
+    "IHF": {"name": "iShares U.S. Healthcare Providers ETF", "category": "Healthcare", "focus": "Health Care Providers", "linked_sector": "Healthcare Plans"},
+    "PBJ": {"name": "Invesco Dynamic Food & Beverage ETF", "category": "Consumer", "focus": "Food & Beverage", "linked_sector": "Packaged Foods"},
+    "XHS": {"name": "SPDR S&P Health Care Services ETF", "category": "Healthcare", "focus": "Healthcare Facilities & Services", "linked_sector": "Medical Care Facilities"},
+    "SCHH": {"name": "Schwab U.S. REIT ETF", "category": "Real Estate", "focus": "U.S. REITs", "linked_sector": "Real Estate"},
+    "IBUY": {"name": "Amplify Online Retail ETF", "category": "Consumer & Tech", "focus": "Global E-commerce", "linked_sector": "Internet Retail"},
+    "KIE": {"name": "SPDR S&P Insurance ETF", "category": "Financials", "focus": "Insurance", "linked_sector": "Insurance - Diversified"},
+    "PPH": {"name": "VanEck Pharmaceutical ETF", "category": "Healthcare", "focus": "Large-Cap Pharmaceutical", "linked_sector": "Drug Manufacturers - General"},
+    "PEJ": {"name": "Invesco Dynamic Leisure and Entertainment ETF", "category": "Consumer", "focus": "Leisure & Travel", "linked_sector": "Leisure"},
+    "BETZ": {"name": "Roundhill Sports Betting & iGaming ETF", "category": "Consumer & Tech", "focus": "Sports Betting & iGaming", "linked_sector": "Gambling"},
+    "IPAY": {"name": "Amplify Mobile Payments ETF", "category": "Fintech & Payments", "focus": "Digital Payments & Fintech", "linked_theme": "Fintech & Payments"},
+    "EWZ": {"name": "iShares MSCI Brazil ETF", "category": "International", "focus": "Brazilian Equities", "linked_sector": "International Equities"},
+    "SHLD": {"name": "Global X Defense Tech ETF", "category": "Industrials & Tech", "focus": "Global Defense Tech", "linked_sector": "Aerospace & Defense"},
+    "PBE": {"name": "Invesco Dynamic Biotechnology & Genome ETF", "category": "Healthcare", "focus": "Dynamic Biotech", "linked_sector": "Biotechnology"},
+    "CIBR": {"name": "First Trust NASDAQ Cybersecurity ETF", "category": "Technology", "focus": "Cybersecurity Software & Infra", "linked_theme": "Cybersecurity"},
+    "ILF": {"name": "iShares Latin America 40 ETF", "category": "International", "focus": "Latin America 40", "linked_sector": "International Equities"},
+    "AMLP": {"name": "ALPS Alerian MLP ETF", "category": "Energy & Infrastructure", "focus": "Energy MLPs & Pipelines", "linked_sector": "Oil & Gas Midstream"},
+    "FFTY": {"name": "Innovator IBD 50 ETF", "category": "Growth Leadership", "focus": "IBD 50 Growth Momentum", "linked_theme": "Momentum Leadership"},
+    "GENZ": {"name": "VanEck Video Gaming and eSports ETF", "category": "Consumer & Tech", "focus": "Global Gaming & Casinos", "linked_theme": "Gaming & eSports"},
+    "KCE": {"name": "SPDR S&P Capital Markets ETF", "category": "Financials", "focus": "Capital Markets & Financial Services", "linked_sector": "Capital Markets"},
+    "UFO": {"name": "Procure Space ETF", "category": "Industrials & Tech", "focus": "Space Industry", "linked_theme": "Space Economy"},
+    "MOO": {"name": "VanEck Agribusiness ETF", "category": "Agriculture & Resources", "focus": "Global Agricultural Producers", "linked_sector": "Agricultural Inputs"},
+    "ARKG": {"name": "ARK Genomic Revolution ETF", "category": "Healthcare & Innovation", "focus": "ARK Genomics", "linked_sector": "Biotechnology"},
+    "IYT": {"name": "iShares U.S. Transportation ETF", "category": "Industrials", "focus": "Transportation", "linked_sector": "Integrated Freight & Logistics"},
 }
 
 # In-memory caches
@@ -165,6 +444,77 @@ _NAMES_MAP: Dict[str, str] = {}
 _ETF_SET: set[str] = set()
 _COMPOSITE_BAR_CACHE: Dict[str, Tuple[float, pd.DataFrame, List[str]]] = {}
 _CATALOG_CACHE: Optional[Tuple[float, Dict[str, Any]]] = None
+_ACTIVE_UNIVERSE_SET: Optional[Set[str]] = None
+
+
+def get_active_universe_symbols() -> Set[str]:
+    """Returns the institutional active (filtered) universe set using our settings:
+    50d avg vol >= 750k (or $vol >= $20M and vol >= 100k), price >= $5.0,
+    dollar volume >= $20M, ADR >= 2.0%, and market cap >= $150M.
+    Curated ETFs and futures are always included."""
+    global _ACTIVE_UNIVERSE_SET
+    if _ACTIVE_UNIVERSE_SET is not None:
+        return _ACTIVE_UNIVERSE_SET
+    import universe as uni
+    act = uni.active_symbols()
+    if act:
+        _ACTIVE_UNIVERSE_SET = set(act)
+        return _ACTIVE_UNIVERSE_SET
+    # Fallback to RS scores parquet if universe_active.csv is missing
+    rs_df = get_rs_df()
+    if not rs_df.empty and "symbol" in rs_df.columns:
+        _ACTIVE_UNIVERSE_SET = set(rs_df["symbol"].dropna().astype(str)) | uni.CURATED_ETFS | uni.FUTURES_SYMBOLS
+        return _ACTIVE_UNIVERSE_SET
+    return set()
+
+
+def get_etf_constituent_symbols(sym: str, active_only: bool = True) -> List[str]:
+    """Resolves all constituent common-stock symbols for a given SPDR / Industry / Sector ETF,
+    filtered to our institutional active universe (meeting ADR, volume, and price criteria)."""
+    import universe as uni
+    labels.load()
+    sym_up = sym.strip().upper()
+    active_set = get_active_universe_symbols() if active_only else None
+    sym_uni = list(active_set) if active_set else list(labels._SECTOR.keys())
+    res: Set[str] = set()
+
+    # 1. Direct SPDR sector matching from labels.SPDR_INDUSTRY (e.g. XLK, XLV, XLF, XLE, etc.)
+    if sym_up in labels.SPDR_INDUSTRY:
+        members = labels.spdr_members(sym_up, sym_uni)
+        if members:
+            res.update(members)
+
+    meta = SPDR_ETF_META.get(sym_up, {})
+    # 2. Linked sector from metadata (e.g. XBI -> Biotechnology, SMH -> Semiconductors)
+    ls = meta.get("linked_sector")
+    if ls:
+        members = labels.tickers_in_sector(ls)
+        if members:
+            res.update(members)
+
+    # 3. Linked theme from metadata (e.g. XME -> Metals & Mining, URA -> Uranium & Nuclear)
+    lt = meta.get("linked_theme")
+    if lt:
+        members = labels.tickers_in_theme(lt)
+        if members:
+            res.update(members)
+
+    # 4. Focus field from metadata (sector or theme fallback)
+    f = meta.get("focus")
+    if f:
+        members = labels.tickers_in_sector(f) or labels.tickers_in_theme(f)
+        if members:
+            res.update(members)
+
+    # 5. Direct sector name match
+    members = labels.tickers_in_sector(sym_up)
+    if members:
+        res.update(members)
+
+    if active_set:
+        res = {s for s in res if s in active_set and not uni.is_future(s)}
+
+    return sorted(res)
 
 # Real-Time TWS Developing Daily Bar & ML Pivot Alert Engine State
 _TWS_LOCK = threading.Lock()
@@ -174,6 +524,7 @@ _TWS_PIVOT_SCORES: Dict[str, Dict[str, Any]] = {}
 _TWS_ALERTS: List[Dict[str, Any]] = []
 _TWS_ALERTED_KEYS: set[Tuple[str, str, str]] = set()
 _TWS_QUALIFIED_CONTRACTS: Dict[str, Any] = {}
+_CACHED_5M_BARS: OrderedDict[str, Optional[pd.DataFrame]] = OrderedDict()
 _TWS_STATUS: Dict[str, Any] = {
     "enabled": False,
     "connected": False,
@@ -189,6 +540,8 @@ _TWS_STATUS: Dict[str, Any] = {
     "consecutive_failures": 0,
     "last_error": None,
     "trading_date": None,
+    "use_wickless": True,
+    "futures_model_mode": "wickless",
 }
 _TWS_THREAD: Optional[threading.Thread] = None
 _TWS_WAKE_EVENT = threading.Event()
@@ -343,6 +696,7 @@ def _extract_snapped_pivot_events(
     sub_dates = list(sub.index)
     highs_arr = sub["high"].to_numpy()
     lows_arr = sub["low"].to_numpy()
+    closes_arr = sub["close"].to_numpy() if "close" in sub.columns else (highs_arr if is_high_pivot else lows_arr)
     adr_arr = sub["adr20"].to_numpy()
     rsi_arr = (sub["rsi14_high"] if is_high_pivot else sub["rsi14_low"]).to_numpy()
     roll_ext5 = (
@@ -385,6 +739,7 @@ def _extract_snapped_pivot_events(
         prec = 4 if abs(float(highs_arr[target_idx])) < 10.0 else 2
         hi_val = round(float(highs_arr[target_idx]), prec)
         lo_val = round(float(lows_arr[target_idx]), prec)
+        cl_val = round(float(closes_arr[target_idx]), prec)
         ev_obj = {
             "date": t_str,
             "trigger_date": idx_dt.strftime("%Y-%m-%d"),
@@ -396,9 +751,15 @@ def _extract_snapped_pivot_events(
             "rsi14": round(float(rsi_arr[target_idx]), 1),
             "high": hi_val,
             "low": lo_val,
+            "close": cl_val,
             "intrabar_trigger_price": hi_val if is_high_pivot else lo_val,
             "trigger_prices_by_thr": {},
             "touch_trigger_price": None,
+            "time_badge": "Close EOD",
+            "earliest_time": "Close EOD",
+            "earliest_price": cl_val,
+            "extreme_price": hi_val if is_high_pivot else lo_val,
+            "detection_mode": "eod_close",
         }
 
         if events and events[-1]["date"] == t_str:
@@ -473,19 +834,48 @@ def _enrich_events_with_intrabar_triggers(
     mask_col: str,
     is_high_pivot: bool,
     n_steps: int = 41,
+    symbol: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Vectorized causal intrabar price sweep across `[Low, High]` for each detected pivot event:
-    - For Pivot Highs (`ut_high`, `dt_high`, `maj_ut_top`): sweeps candidate intrabar high upward from `Low` (`w=0`) to `High` (`w=1`)
-      to find the **lowest intrabar price** that classifies the bar as a Pivot High (`prob >= threshold`).
-    - For Pivot Lows (`ut_low`, `dt_low`, `maj_dt_low`): sweeps candidate intrabar low downward from `High` (`w=0`) to `Low` (`w=1`)
-      to find the **highest intrabar price** that classifies the bar as a Pivot Low (`prob >= threshold`).
-    All candidate-price-dependent features (RSI(14/9/5), ADR extensions, Bollinger Z, 120d p95 stretch,
-    multi-day max/min, consecutive RSI streaks, 18d/35d/60d divergence triggers, weekly W-FRI RSI, Inverse-RSI distance,
-    and developing intrabar rejection) are recomputed from `t-1` causal state so that `dist_from_10d_high_adr` /
-    `dist_from_8d_low_adr` never look ahead to future EOD `High[t]` / `Low[t]`.
+    """Vectorized causal intrabar price sweep and true real-time earliest detection:
+    - Live developing bars: reads exact timestamp and price from real-time poller alerts (_TWS_ALERTS)
+      and developing portfolio bars (_TWS_PORTFOLIO_DEV_BARS).
+    - Historical bars with 5-minute data (data/tiingo/bars_5min/): replays intraday 5m bars to pinpoint
+      the exact 5m candle and price where the extreme touch and reversal rejection occurred.
+    - Historical bars without 5m data: records causal extreme touch price (for Wickless) or EOD close
+      (for Full-Bar Reversal).
+    - Also computes trigger_prices_by_thr monotonically for user threshold slider filtering.
     """
     if not events or not model_bundle or sub is None or sub.empty:
         return events
+
+    # Clean symbol for 5m file lookup & live cache
+    sym_clean = (str(symbol or "").upper().split(":")[0].strip()) if symbol else ""
+    df_5m: Optional[pd.DataFrame] = None
+    if sym_clean:
+        if sym_clean in _CACHED_5M_BARS:
+            df_5m = _CACHED_5M_BARS[sym_clean]
+            _CACHED_5M_BARS.move_to_end(sym_clean)
+        else:
+            p_5m = f"data/tiingo/bars_5min/{sym_clean}.parquet"
+            if os.path.exists(p_5m):
+                try:
+                    df_5m = pd.read_parquet(p_5m, columns=["high", "low", "close"]).tail(4000)
+                except Exception:
+                    try:
+                        df_5m = pd.read_parquet(p_5m).tail(4000)
+                    except Exception:
+                        df_5m = None
+            while len(_CACHED_5M_BARS) >= 3:
+                _CACHED_5M_BARS.popitem(last=False)
+            _CACHED_5M_BARS[sym_clean] = df_5m
+
+    # Live TWS state
+    live_dev_b: Optional[Dict[str, Any]] = None
+    live_alerts: List[Dict[str, Any]] = []
+    if sym_clean:
+        with _TWS_LOCK:
+            live_dev_b = dict(_TWS_PORTFOLIO_DEV_BARS[sym_clean]) if sym_clean in _TWS_PORTFOLIO_DEV_BARS else None
+            live_alerts = [dict(a) for a in _TWS_ALERTS if a.get("symbol") == sym_clean]
 
     sub = _ensure_causal_rma_state(sub, sub)
     date_to_pos = {dt.strftime("%Y-%m-%d"): idx for idx, dt in enumerate(sub.index)}
@@ -845,6 +1235,94 @@ def _enrich_events_with_intrabar_triggers(
         fallback_p = ev["high"] if is_high_pivot else ev["low"]
         ev["intrabar_trigger_price"] = by_thr.get(default_thr, fallback_p) if default_thr else fallback_p
         ev["trigger_prices_by_thr"] = by_thr
+
+        ev_dt_str = str(ev.get("date", ""))
+        cur_adr = max(1e-6, float(sub["adr20"].loc[ev_dt_str]) if ev_dt_str in sub.index and "adr20" in sub.columns else 1.0)
+        hi_val = round(float(ev["high"]), prec)
+        lo_val = round(float(ev["low"]), prec)
+        cl_val = round(float(ev.get("close", hi_val if is_high_pivot else lo_val)), prec)
+
+        # 1. LIVE DEVELOPING BAR TELEMETRY
+        is_live_bar = bool(live_dev_b and str(live_dev_b.get("date")) == ev_dt_str)
+        if is_live_bar:
+            matching_al = None
+            for a in reversed(live_alerts):
+                if str(a.get("date")) == ev_dt_str and bool(a.get("is_high_pivot")) == is_high_pivot:
+                    matching_al = a
+                    break
+            if matching_al:
+                t_str = matching_al.get("time_et", "Live")
+                ev["time_badge"] = f"Live {t_str}"
+                ev["earliest_time"] = t_str
+                ev["earliest_price"] = round(float(matching_al.get("current_price", cl_val)), prec)
+                ev["extreme_price"] = round(float(matching_al.get("extreme_price", matching_al.get("bar_price", hi_val if is_high_pivot else lo_val))), prec)
+                ev["detection_mode"] = "live_alert"
+            else:
+                upd = live_dev_b.get("updated_at", "Live")
+                ev["time_badge"] = f"Live {upd}".strip()
+                ev["earliest_time"] = upd
+                ev["earliest_price"] = round(float(live_dev_b.get("close", cl_val)), prec)
+                ev["extreme_price"] = round(float(live_dev_b.get("high" if is_high_pivot else "low", hi_val if is_high_pivot else lo_val)), prec)
+                ev["detection_mode"] = "live_dev"
+            ev["touch_time"] = "Touch"
+            ev["touch_price"] = ev["extreme_price"]
+            ev["reversal_time"] = ev["earliest_time"]
+            ev["reversal_price"] = ev["earliest_price"]
+
+        # 2. HISTORICAL 5-MINUTE REPLAY
+        elif df_5m is not None:
+            sub_5m = df_5m.loc[ev_dt_str:ev_dt_str + " 23:59:59"] if ev_dt_str in df_5m.index else pd.DataFrame()
+            if not sub_5m.empty:
+                if is_high_pivot:
+                    idx_touch = sub_5m["high"].idxmax()
+                    p_touch = round(float(sub_5m["high"].max()), prec)
+                    after_touch = sub_5m.loc[idx_touch:]
+                    rej_bars = after_touch[after_touch["close"] <= p_touch - 0.25 * cur_adr]
+                    idx_rej = rej_bars.index[0] if not rej_bars.empty else sub_5m.index[-1]
+                    p_rej = round(float(sub_5m.loc[idx_rej, "close"]), prec)
+                else:
+                    idx_touch = sub_5m["low"].idxmin()
+                    p_touch = round(float(sub_5m["low"].min()), prec)
+                    after_touch = sub_5m.loc[idx_touch:]
+                    bce_bars = after_touch[after_touch["close"] >= p_touch + 0.25 * cur_adr]
+                    idx_rej = bce_bars.index[0] if not bce_bars.empty else sub_5m.index[-1]
+                    p_rej = round(float(sub_5m.loc[idx_rej, "close"]), prec)
+
+                t_touch = idx_touch.strftime("%H:%M ET")
+                t_rej = idx_rej.strftime("%H:%M ET")
+
+                ev["touch_time"] = t_touch
+                ev["touch_price"] = p_touch
+                ev["reversal_time"] = t_rej
+                ev["reversal_price"] = p_rej
+                ev["earliest_time"] = t_rej
+                ev["earliest_price"] = p_rej
+                ev["extreme_price"] = p_touch
+                ev["time_badge"] = t_rej
+                ev["detection_mode"] = "intraday_5m"
+            else:
+                ev["touch_time"] = "Touch"
+                ev["touch_price"] = hi_val if is_high_pivot else lo_val
+                ev["reversal_time"] = "Close EOD"
+                ev["reversal_price"] = cl_val
+                ev["earliest_time"] = "Close EOD"
+                ev["earliest_price"] = cl_val
+                ev["extreme_price"] = hi_val if is_high_pivot else lo_val
+                ev["time_badge"] = "Close EOD"
+                ev["detection_mode"] = "eod_close"
+
+        # 3. PURE DAILY FALLBACK
+        else:
+            ev["touch_time"] = "Touch"
+            ev["touch_price"] = hi_val if is_high_pivot else lo_val
+            ev["reversal_time"] = "Close EOD"
+            ev["reversal_price"] = cl_val
+            ev["earliest_time"] = "Close EOD"
+            ev["earliest_price"] = cl_val
+            ev["extreme_price"] = hi_val if is_high_pivot else lo_val
+            ev["time_badge"] = "Close EOD"
+            ev["detection_mode"] = "eod_close"
+
         if ev["at_extreme_pct"] >= 50.0:
             ex_prob = float(ev["at_extreme_pct"])
             ex_curve = np.maximum.accumulate(p_ex_mat[i] * np.sqrt(w_1d))
@@ -853,7 +1331,7 @@ def _enrich_events_with_intrabar_triggers(
             ex_eff = 0.92 * ex_curve + 0.08 * (w_1d * ex_prob)
             ev["touch_trigger_price"] = round(float(np.interp(50.0, ex_eff, grid_i)), prec)
         else:
-            ev["touch_trigger_price"] = None
+            ev["touch_trigger_price"] = ev.get("touch_price")
 
         cal_arr = tap.score_calibrated_probability(np.array([ev_prob / 100.0]), model_bundle)
         ev["calibrated_prob_pct"] = round(float(cal_arr[0]) * 100.0, 1)
@@ -868,16 +1346,20 @@ DEFAULT_MODEL_THRESHOLDS: Dict[str, float] = {
     "dt_low": 50.0,
     "maj_ut_top": 50.0,
     "maj_dt_low": 50.0,
+    "hl_floor": 55.0,
+    "ll_ceiling": 55.0,
 }
 
 
 def compute_vol_adaptive_thresholds(adr_pct: float, atr_ratio: float = 1.0) -> Dict[str, float]:
-    """Computes empirical OOS volatility-adaptive ML probability thresholds (%) for all 6 pivot models
+    """Computes empirical OOS volatility-adaptive ML probability thresholds (%) for all pivot models
     based on the stock's current 20-day ADR% and ATR(14)/ATR(50) expansion ratio:
     - High Pivots (ut_high, dt_high): scale UP with ADR% (48–65%) + 3% bump on volatility expansion (ATR14/50 > 1.20)
     - Pullback Low (ut_low): scales DOWN with ADR% (42–50%) so high-beta dip entries trigger cleanly
     - Washout Lows (dt_low, maj_dt_low): scale down in normal vol (45–55%), jump to 58% during vol-expansion cascades
-    - Major Top (maj_ut_top): scales UP with ADR% (45–58%) + 3% bump on volatility expansion"""
+    - Major Top (maj_ut_top): scales UP with ADR% (45–58%) + 3% bump on volatility expansion
+    - Higher-Low Floor (hl_floor): scales 45-60%
+    - Lower-Low Ceiling (ll_ceiling): scales 48-62%"""
     try:
         adr = float(adr_pct) if adr_pct is not None and not math.isnan(float(adr_pct)) else 3.5
     except (ValueError, TypeError):
@@ -894,6 +1376,8 @@ def compute_vol_adaptive_thresholds(adr_pct: float, atr_ratio: float = 1.0) -> D
     thr_dt_low = 58.0 if ar > 1.20 else float(np.clip(round(56.0 - 1.0 * adr), 45.0, 55.0))
     thr_maj_top = float(np.clip(round(43.0 + 1.8 * adr + vol_exp_bump), 45.0, 58.0))
     thr_maj_bot = 58.0 if ar > 1.20 else float(np.clip(round(55.0 - 1.2 * adr), 45.0, 55.0))
+    thr_hl_floor = float(np.clip(round(50.0 + 1.2 * (adr - 3.0)), 45.0, 62.0))
+    thr_ll_ceiling = float(np.clip(round(52.0 + 1.5 * (adr - 3.0) + vol_exp_bump * 0.5), 48.0, 65.0))
 
     return {
         "ut_high": thr_top,
@@ -902,6 +1386,8 @@ def compute_vol_adaptive_thresholds(adr_pct: float, atr_ratio: float = 1.0) -> D
         "dt_low": thr_dt_low,
         "maj_ut_top": thr_maj_top,
         "maj_dt_low": thr_maj_bot,
+        "hl_floor": thr_hl_floor,
+        "ll_ceiling": thr_ll_ceiling,
     }
 
 
@@ -922,9 +1408,17 @@ def compute_universal_exhaustion(
     6. `maj_dt_low`: Major Downtrend Reversal Low (Primary Trend Bottom -> Uptrend Turnaround)
     Supports both `model_ver='v3'` (Baseline) and `model_ver='v4'` (Enhanced B1–B5 + Inverse-RSI).
     """
-    ver = "v4" if str(model_ver or "v3").strip().lower().startswith("v4") else "v3"
-    models = get_all_pivot_models(ver)
-    if not models or df_full is None or len(df_full) < 20 or df_view is None or df_view.empty:
+    is_trendlab = str(model_ver or "").strip().lower() in ("trendlab", "pine", "swings")
+    if is_trendlab:
+        ver = "trendlab"
+        models = {}
+    else:
+        ver = "v4" if str(model_ver or "v3").strip().lower().startswith("v4") else "v3"
+        models = get_all_pivot_models(ver)
+        if not models:
+            return {}
+
+    if df_full is None or len(df_full) < 20 or df_view is None or df_view.empty:
         return {}
 
     b = tap.compute_all_pivot_features(df_full, symbol=symbol)
@@ -932,41 +1426,79 @@ def compute_universal_exhaustion(
     n = len(sub)
     zeros = np.zeros(n)
 
-    # 1. Model 1: Uptrend Pivot High (ut_high)
-    if "ut_high" in models:
-        p_uh, p_uh_ex, p_uh_fb = tap.score_dual_model_on_features(sub, models["ut_high"], "is_near_local_high")
-    else:
-        p_uh = p_uh_ex = p_uh_fb = zeros
+    if is_trendlab:
+        try:
+            import train_trendlab_pivot_models as tpm
+            p_hi_full, p_lo_full = tpm.predict_trendlab_probabilities(df_full, symbol=symbol or "SPY")
+            s_hi = pd.Series(p_hi_full, index=df_full.index).reindex(sub.index).fillna(0.0).to_numpy()
+            s_lo = pd.Series(p_lo_full, index=df_full.index).reindex(sub.index).fillna(0.0).to_numpy()
+        except Exception:
+            s_hi = zeros
+            s_lo = zeros
 
-    # 2. Model 2: Uptrend Pivot Low (ut_low)
-    if "ut_low" in models:
-        p_ul, p_ul_ex, p_ul_fb = tap.score_dual_model_on_features(sub, models["ut_low"], "is_near_uptrend_low")
-    else:
-        p_ul = p_ul_ex = p_ul_fb = zeros
+        is_ut = sub["is_primary_uptrend"].to_numpy(dtype=bool) if "is_primary_uptrend" in sub.columns else np.ones(n, dtype=bool)
+        p_uh = np.where(is_ut, s_hi, 0.0)
+        p_uh_ex = p_uh_fb = p_uh
+        p_ul = np.where(is_ut, s_lo, 0.0)
+        p_ul_ex = p_ul_fb = p_ul
+        p_dh = np.where(~is_ut, s_hi, 0.0)
+        p_dh_ex = p_dh_fb = p_dh
+        p_dl = np.where(~is_ut, s_lo, 0.0)
+        p_dl_ex = p_dl_fb = p_dl
+        p_muh = np.where(is_ut & (s_hi >= 0.50), s_hi, 0.0)
+        p_muh_ex = p_muh_fb = p_muh
+        p_mdl = np.where((~is_ut) & (s_lo >= 0.50), s_lo, 0.0)
+        p_mdl_ex = p_mdl_fb = p_mdl
 
-    # 3. Model 3: Downtrend Pivot High (dt_high)
-    if "dt_high" in models:
-        p_dh, p_dh_ex, p_dh_fb = tap.score_dual_model_on_features(sub, models["dt_high"], "is_near_downtrend_high")
+        mask_uh = is_ut
+        mask_ul = is_ut
+        mask_dh = ~is_ut
+        mask_dl = ~is_ut
+        mask_muh = is_ut
+        mask_mdl = ~is_ut
     else:
-        p_dh = p_dh_ex = p_dh_fb = zeros
+        # 1. Model 1: Uptrend Pivot High (ut_high)
+        if "ut_high" in models:
+            p_uh, p_uh_ex, p_uh_fb = tap.score_dual_model_on_features(sub, models["ut_high"], "is_near_local_high")
+        else:
+            p_uh = p_uh_ex = p_uh_fb = zeros
 
-    # 4. Model 4: Downtrend Pivot Low (dt_low)
-    if "dt_low" in models:
-        p_dl, p_dl_ex, p_dl_fb = tap.score_dual_model_on_features(sub, models["dt_low"], "is_near_downtrend_low")
-    else:
-        p_dl = p_dl_ex = p_dl_fb = zeros
+        # 2. Model 2: Uptrend Pivot Low (ut_low)
+        if "ut_low" in models:
+            p_ul, p_ul_ex, p_ul_fb = tap.score_dual_model_on_features(sub, models["ut_low"], "is_near_uptrend_low")
+        else:
+            p_ul = p_ul_ex = p_ul_fb = zeros
 
-    # 5. Model 5: Major Uptrend Reversal High (maj_ut_top)
-    if "maj_ut_top" in models:
-        p_muh, p_muh_ex, p_muh_fb = tap.score_dual_model_on_features(sub, models["maj_ut_top"], "is_near_major_ut_top")
-    else:
-        p_muh = p_muh_ex = p_muh_fb = zeros
+        # 3. Model 3: Downtrend Pivot High (dt_high)
+        if "dt_high" in models:
+            p_dh, p_dh_ex, p_dh_fb = tap.score_dual_model_on_features(sub, models["dt_high"], "is_near_downtrend_high")
+        else:
+            p_dh = p_dh_ex = p_dh_fb = zeros
 
-    # 6. Model 6: Major Downtrend Reversal Low (maj_dt_low)
-    if "maj_dt_low" in models:
-        p_mdl, p_mdl_ex, p_mdl_fb = tap.score_dual_model_on_features(sub, models["maj_dt_low"], "is_near_major_dt_bottom")
-    else:
-        p_mdl = p_mdl_ex = p_mdl_fb = zeros
+        # 4. Model 4: Downtrend Pivot Low (dt_low)
+        if "dt_low" in models:
+            p_dl, p_dl_ex, p_dl_fb = tap.score_dual_model_on_features(sub, models["dt_low"], "is_near_downtrend_low")
+        else:
+            p_dl = p_dl_ex = p_dl_fb = zeros
+
+        # 5. Model 5: Major Uptrend Reversal High (maj_ut_top)
+        if "maj_ut_top" in models:
+            p_muh, p_muh_ex, p_muh_fb = tap.score_dual_model_on_features(sub, models["maj_ut_top"], "is_near_major_ut_top")
+        else:
+            p_muh = p_muh_ex = p_muh_fb = zeros
+
+        # 6. Model 6: Major Downtrend Reversal Low (maj_dt_low)
+        if "maj_dt_low" in models:
+            p_mdl, p_mdl_ex, p_mdl_fb = tap.score_dual_model_on_features(sub, models["maj_dt_low"], "is_near_major_dt_bottom")
+        else:
+            p_mdl = p_mdl_ex = p_mdl_fb = zeros
+
+        mask_uh = sub["is_near_local_high"].to_numpy()
+        mask_ul = sub["is_near_uptrend_low"].to_numpy()
+        mask_dh = sub["is_near_downtrend_high"].to_numpy()
+        mask_dl = sub["is_near_downtrend_low"].to_numpy()
+        mask_muh = sub["is_near_major_ut_top"].to_numpy()
+        mask_mdl = sub["is_near_major_dt_bottom"].to_numpy()
 
     sub_cols = pd.DataFrame(
         {
@@ -1021,7 +1553,19 @@ def compute_universal_exhaustion(
         key=lambda x: x[0],
     )
 
-    if max_5d_pair[0] >= 50.0:
+    if is_trendlab:
+        if max_5d_pair[0] >= 50.0:
+            status = "climax" if max_5d_pair[1] in ("ut_high", "dt_high", "maj_ut_top") else "pivot_low"
+            action_label = f"🎯 TrendLab ML Alert: {max_5d_pair[2]}"
+        elif max_5d_pair[0] >= 40.0:
+            status = "elevated"
+            action_label = f"🎯 TrendLab ML Developing {max_5d_pair[1].replace('_', ' ').upper()} Setup ({max_5d_pair[0]:.1f}% 5D Peak)"
+        else:
+            status = "healthy"
+            action_label = (
+                "🎯 TrendLab ML Posture: Neutral (No Active Swing Reversal Signal)"
+            )
+    elif max_5d_pair[0] >= 50.0:
         status = "climax" if max_5d_pair[1] in ("ut_high", "dt_high", "maj_ut_top") else "pivot_low"
         action_label = max_5d_pair[2]
     elif max_5d_pair[0] >= 40.0:
@@ -1037,45 +1581,51 @@ def compute_universal_exhaustion(
 
     ut_high_events = _enrich_events_with_intrabar_triggers(
         sub,
-        _extract_snapped_pivot_events(sub, p_uh, p_uh_ex, p_uh_fb, sub["is_near_local_high"].to_numpy(), True, "ut_high"),
-        models.get("ut_high"),
+        _extract_snapped_pivot_events(sub, p_uh, p_uh_ex, p_uh_fb, mask_uh, True, "ut_high"),
+        None if is_trendlab else models.get("ut_high"),
         "is_near_local_high",
         True,
+        symbol=symbol,
     )
     ut_low_events = _enrich_events_with_intrabar_triggers(
         sub,
-        _extract_snapped_pivot_events(sub, p_ul, p_ul_ex, p_ul_fb, sub["is_near_uptrend_low"].to_numpy(), False, "ut_low"),
-        models.get("ut_low"),
+        _extract_snapped_pivot_events(sub, p_ul, p_ul_ex, p_ul_fb, mask_ul, False, "ut_low"),
+        None if is_trendlab else models.get("ut_low"),
         "is_near_uptrend_low",
         False,
+        symbol=symbol,
     )
     dt_high_events = _enrich_events_with_intrabar_triggers(
         sub,
-        _extract_snapped_pivot_events(sub, p_dh, p_dh_ex, p_dh_fb, sub["is_near_downtrend_high"].to_numpy(), True, "dt_high"),
-        models.get("dt_high"),
+        _extract_snapped_pivot_events(sub, p_dh, p_dh_ex, p_dh_fb, mask_dh, True, "dt_high"),
+        None if is_trendlab else models.get("dt_high"),
         "is_near_downtrend_high",
         True,
+        symbol=symbol,
     )
     dt_low_events = _enrich_events_with_intrabar_triggers(
         sub,
-        _extract_snapped_pivot_events(sub, p_dl, p_dl_ex, p_dl_fb, sub["is_near_downtrend_low"].to_numpy(), False, "dt_low"),
-        models.get("dt_low"),
+        _extract_snapped_pivot_events(sub, p_dl, p_dl_ex, p_dl_fb, mask_dl, False, "dt_low"),
+        None if is_trendlab else models.get("dt_low"),
         "is_near_downtrend_low",
         False,
+        symbol=symbol,
     )
     maj_ut_top_events = _enrich_events_with_intrabar_triggers(
         sub,
-        _extract_snapped_pivot_events(sub, p_muh, p_muh_ex, p_muh_fb, sub["is_near_major_ut_top"].to_numpy(), True, "maj_ut_top"),
-        models.get("maj_ut_top"),
+        _extract_snapped_pivot_events(sub, p_muh, p_muh_ex, p_muh_fb, mask_muh, True, "maj_ut_top"),
+        None if is_trendlab else models.get("maj_ut_top"),
         "is_near_major_ut_top",
         True,
+        symbol=symbol,
     )
     maj_dt_low_events = _enrich_events_with_intrabar_triggers(
         sub,
-        _extract_snapped_pivot_events(sub, p_mdl, p_mdl_ex, p_mdl_fb, sub["is_near_major_dt_bottom"].to_numpy(), False, "maj_dt_low"),
-        models.get("maj_dt_low"),
+        _extract_snapped_pivot_events(sub, p_mdl, p_mdl_ex, p_mdl_fb, mask_mdl, False, "maj_dt_low"),
+        None if is_trendlab else models.get("maj_dt_low"),
         "is_near_major_dt_bottom",
         False,
+        symbol=symbol,
     )
 
     closes_s = sub["close"].to_numpy(dtype=float)
@@ -1354,20 +1904,47 @@ def format_asset_short_label(asset_id: str) -> str:
     return info["key"]
 
 
-def get_group_member_symbols(group_type: str, group_name: str) -> List[str]:
-    """Returns all symbols belonging to a Sector or Theme (or linked SPDR ETF)."""
+def get_group_member_symbols(group_type: str, group_name: str, active_only: bool = True) -> List[str]:
+    """Returns all symbols belonging to a Sector or Theme (or linked SPDR ETF),
+    filtered to our institutional active universe (meeting ADR, volume, and price criteria)."""
+    import universe as uni
     labels.load()
-    target = group_name.strip().lower()
+    target = group_name.strip()
+    target_lower = target.lower()
     members = []
     if group_type == "sector":
-        for sym, sec in (labels._SECTOR or {}).items():
-            if sec and sec.lower() == target:
-                members.append(sym)
+        sec_syms = labels.tickers_in_sector(target)
+        if sec_syms:
+            members = list(sec_syms)
+        else:
+            for sym, sec in (labels._SECTOR or {}).items():
+                if sec and sec.lower() == target_lower:
+                    members.append(sym)
+            if not members:
+                thm_syms = labels.tickers_in_theme(target)
+                if thm_syms:
+                    members = list(thm_syms)
     elif group_type == "theme":
-        for sym, thms in (labels._THEMES_BY_SYM or {}).items():
-            if any(t.lower() == target for t in thms):
-                members.append(sym)
-    return sorted(members)
+        thm_syms = labels.tickers_in_theme(target)
+        if thm_syms:
+            members = list(thm_syms)
+        else:
+            for sym, thms in (labels._THEMES_BY_SYM or {}).items():
+                if any(t.lower() == target_lower for t in thms):
+                    members.append(sym)
+            if not members:
+                sec_syms = labels.tickers_in_sector(target)
+                if sec_syms:
+                    members = list(sec_syms)
+    elif group_type in ("etf", "spdr"):
+        members = get_etf_constituent_symbols(group_name, active_only=active_only)
+
+    if active_only:
+        active_set = get_active_universe_symbols()
+        if active_set:
+            members = [s for s in members if s in active_set and not uni.is_future(s)]
+
+    return sorted(set(members))
 
 
 def build_composite_bars(group_type: str, group_name: str, top_k: int = 25) -> Tuple[pd.DataFrame, List[str]]:
@@ -1594,6 +2171,7 @@ def compute_series_performance(df: pd.DataFrame, asset_meta: Dict[str, Any]) -> 
 
     ret_1d = _pct_ret(1)
     ret_1w = _pct_ret(5)
+    ret_3w = _pct_ret(15)
     ret_1m = _pct_ret(21)
     ret_3m = _pct_ret(63)
     ret_6m = _pct_ret(126)
@@ -1649,6 +2227,8 @@ def compute_series_performance(df: pd.DataFrame, asset_meta: Dict[str, Any]) -> 
     # ADR% (20-day Average Daily Range %)
     tail20 = df.tail(20)
     adr_pct = round(float(((tail20["high"] - tail20["low"]) / tail20["close"].replace(0, np.nan)).mean() * 100.0), 2)
+    daily_atr = float(last_c * (adr_pct / 100.0)) if adr_pct > 0 else 0.0
+    ext_sma50_adr = round((last_c - sma50) / daily_atr, 2) if daily_atr > 0 else 0.0
 
     # Dollar Volume (20D Avg $M)
     if asset_meta.get("type") in ("sector", "theme"):
@@ -1713,6 +2293,7 @@ def compute_series_performance(df: pd.DataFrame, asset_meta: Dict[str, Any]) -> 
         "close": round(last_c, 4 if last_c < 1.0 else 2),
         "ret_1d": ret_1d,
         "ret_1w": ret_1w,
+        "ret_3w": ret_3w,
         "ret_1m": ret_1m,
         "ret_3m": ret_3m,
         "ret_6m": ret_6m,
@@ -1725,6 +2306,7 @@ def compute_series_performance(df: pd.DataFrame, asset_meta: Dict[str, Any]) -> 
         "rs_score": _clean_val(rs_score),
         "rs_rank": _clean_val(rs_rank),
         "adr_pct": _clean_val(adr_pct, 0.0),
+        "ext_sma50_adr": ext_sma50_adr,
         "dvol_m": _clean_val(dvol_m, 0.0),
         "hi_52w": round(hi_52w, 2),
         "lo_52w": round(lo_52w, 2),
@@ -1967,26 +2549,229 @@ def get_constituents_and_context(asset_meta: Dict[str, Any]) -> Dict[str, Any]:
 # Watchlist Persistence & Defaults
 # ==============================================================================
 
+def get_tier1_ep_candidates(max_items: int = 20) -> List[Dict[str, Any]]:
+    """Gathers latest Tier 1 EP stocks across both active in-flight setups (serve_optimized_ep)
+    and confirmed historical trades (optimized_ep_strategy_trades.parquet)."""
+    load_universe_metadata()
+    candidates: Dict[str, Dict[str, Any]] = {}
+
+    # 1. Active in-flight trades & coiling setups from serve_optimized_ep
+    try:
+        import serve_optimized_ep
+        active_items = serve_optimized_ep.get_active_watchlist(force_reload=True)
+        for a in active_items:
+            if a.get("is_tier1"):
+                sym = str(a.get("symbol", "")).strip().upper()
+                dt = str(a.get("ep_date", ""))
+                if sym and dt:
+                    candidates[sym] = {
+                        "symbol": sym,
+                        "ep_date": dt,
+                        "gap_pct": round(float(_clean_val(a.get("gap_pct"), 0.0)), 1),
+                        "rvol": round(float(_clean_val(a.get("rvol"), 0.0)), 1),
+                        "status": str(a.get("status", "Active Long")),
+                    }
+    except Exception as e:
+        print(f"Notice: could not load active Tier 1 EPs from serve_optimized_ep: {e}")
+
+    # 2. Historical confirmed Tier 1 trades
+    opt_df = get_opt_df()
+    if not opt_df.empty and "is_tier1" in opt_df.columns:
+        hist_t1 = opt_df[opt_df["is_tier1"] == True]
+        for _, r in hist_t1.iterrows():
+            sym = str(r.get("symbol", "")).strip().upper()
+            dt = str(r.get("ep_date", ""))
+            if sym and dt:
+                if sym not in candidates or dt > candidates[sym]["ep_date"]:
+                    candidates[sym] = {
+                        "symbol": sym,
+                        "ep_date": dt,
+                        "gap_pct": round(float(_clean_val(r.get("gap_pct"), 0.0)), 1),
+                        "rvol": round(float(_clean_val(r.get("rvol"), 0.0)), 1),
+                        "status": str(r.get("entry_status", "Confirmed Trade")),
+                    }
+
+    sorted_cands = sorted(candidates.values(), key=lambda x: x["ep_date"], reverse=True)
+    return sorted_cands[:max_items]
+
+
+def sync_tier1_ep_watchlist(max_items: int = 20) -> Dict[str, Any]:
+    """Updates the '🎯 Tier 1 EP Focus' watchlist (id: 'wl_tier1') in data/user_watchlists.json
+    with the latest Tier 1 EP stocks discovered across active and historical trades.
+    Preserves existing user flags and custom notes where present.
+    """
+    candidates = get_tier1_ep_candidates(max_items=max_items)
+    if not candidates:
+        return {"status": "no_candidates", "total_items": 0, "new_items_added": 0}
+
+    wl_data = load_watchlists()
+    groups = wl_data.get("groups", [])
+    tier1_group = None
+    for g in groups:
+        if g.get("id") == "wl_tier1" or "tier 1" in str(g.get("name", "")).lower():
+            tier1_group = g
+            break
+
+    if tier1_group is None:
+        tier1_group = {"id": "wl_tier1", "name": "🎯 Tier 1 EP Focus", "items": []}
+        groups.insert(0, tier1_group)
+        wl_data["groups"] = groups
+
+    existing_items = tier1_group.get("items", [])
+    existing_map = {str(it.get("id", "")).upper(): it for it in existing_items if it.get("id")}
+
+    new_items = []
+    added_count = 0
+    updated_count = 0
+
+    for cand in candidates:
+        sym = cand["symbol"]
+        ep_dt = cand["ep_date"]
+        gap = cand["gap_pct"]
+        rvol = cand["rvol"]
+        def_note = f"Tier 1 EP on {ep_dt} (+{gap}% Gap, {rvol}x RVOL)"
+        name_val = _NAMES_MAP.get(sym, sym)
+
+        if sym in existing_map:
+            old_item = existing_map[sym]
+            flag_val = old_item.get("flag", "green")
+            old_note = str(old_item.get("notes", "")).strip()
+            if old_note and not old_note.startswith("Tier 1 EP on"):
+                notes_val = old_note
+            else:
+                notes_val = def_note
+            updated_count += 1
+        else:
+            flag_val = "green"
+            notes_val = def_note
+            added_count += 1
+
+        new_items.append({
+            "id": sym,
+            "type": "stock",
+            "name": name_val,
+            "flag": flag_val,
+            "notes": notes_val,
+        })
+
+    tier1_group["items"] = new_items
+    save_watchlists(wl_data)
+
+    latest = candidates[0] if candidates else None
+    return {
+        "status": "ok",
+        "group_id": tier1_group.get("id"),
+        "total_items": len(new_items),
+        "new_items_added": added_count,
+        "existing_items_updated": updated_count,
+        "latest_ep_symbol": latest["symbol"] if latest else None,
+        "latest_ep_date": latest["ep_date"] if latest else None,
+        "symbols": [x["id"] for x in new_items],
+    }
+
+
+def sync_martin_luk_watchlists(max_items: int = 25) -> Dict[str, Any]:
+    """Synchronizes Martin Luk's '👑 Consider Long' and '🔻 Consider Short' watchlists
+
+    into data/user_watchlists.json based on data/watchlists/luk_summary.json.
+    """
+    summary_path = DATA_DIR / "watchlists" / "luk_summary.json"
+    if not summary_path.exists():
+        try:
+            import build_luk_watchlists
+            build_luk_watchlists.run_luk_pipeline(max_symbols=500)
+        except Exception:
+            return {"status": "error", "error": "luk_summary.json not found and build failed"}
+
+    try:
+        with open(summary_path, "r") as f:
+            luk_data = json.load(f)
+    except Exception as e:
+        return {"status": "error", "error": f"Failed reading luk_summary.json: {e}"}
+
+    top_longs = luk_data.get("top_consider_long", [])[:max_items]
+    top_shorts = luk_data.get("top_consider_short", [])[:max_items]
+
+    wl_data = load_watchlists()
+    groups = wl_data.get("groups", [])
+    group_map = {str(g.get("id", "")): g for g in groups}
+
+    # 1. Consider Long Group
+    long_group = group_map.get("wl_luk_long")
+    if long_group is None:
+        long_group = {"id": "wl_luk_long", "name": "👑 Martin Luk: Consider Long", "items": []}
+        groups.insert(1, long_group)
+        group_map["wl_luk_long"] = long_group
+
+    new_long_items = []
+    for item in top_longs:
+        sym = item["symbol"]
+        setup = item.get("setup", {})
+        trig = setup.get("trigger_price")
+        stop = setup.get("stop_price")
+        risk = setup.get("risk_pct")
+        comp = setup.get("compression", "Coil")
+        note = f"AVWAP Handshake ({comp}) | Buy > {trig} | Stop {stop} ({risk}%)"
+        new_long_items.append({
+            "id": sym,
+            "type": "stock",
+            "name": _NAMES_MAP.get(sym, sym),
+            "flag": "green",
+            "notes": note,
+        })
+    long_group["items"] = new_long_items
+
+    # 2. Consider Short Group
+    short_group = group_map.get("wl_luk_short")
+    if short_group is None:
+        short_group = {"id": "wl_luk_short", "name": "🔻 Martin Luk: Consider Short", "items": []}
+        groups.insert(2, short_group)
+        group_map["wl_luk_short"] = short_group
+
+    new_short_items = []
+    for item in top_shorts:
+        sym = item["symbol"]
+        setup = item.get("setup", {})
+        trig = setup.get("trigger_price")
+        stop = setup.get("stop_price")
+        risk = setup.get("risk_pct")
+        stype = "Weak Bounce" if setup.get("setup_type") == "WEAK_BOUNCE_INTO_RESISTANCE" else "Climax Short"
+        note = f"{stype} | Short < {trig} | Stop {stop} ({risk}%)"
+        new_short_items.append({
+            "id": sym,
+            "type": "stock",
+            "name": _NAMES_MAP.get(sym, sym),
+            "flag": "red",
+            "notes": note,
+        })
+    short_group["items"] = new_short_items
+
+    save_watchlists(wl_data)
+    return {
+        "status": "ok",
+        "long_items_count": len(new_long_items),
+        "short_items_count": len(new_short_items),
+        "market_regime": luk_data.get("market_regime", {}),
+    }
+
+
 def get_default_watchlists() -> Dict[str, Any]:
     """Builds pre-seeded institutional watchlists on first launch."""
     # Pull top recent Tier 1 / Institutional Core EP stocks if available
     tier1_items = []
-    opt_df = get_opt_df()
-    load_universe_metadata()
-    if not opt_df.empty and "is_tier1" in opt_df.columns:
-        recent_t1 = opt_df[opt_df["is_tier1"] == True].sort_values("ep_date", ascending=False).head(12)
-        seen = set()
-        for _, r in recent_t1.iterrows():
-            sym = str(r["symbol"])
-            if sym not in seen:
-                seen.add(sym)
-                tier1_items.append({
-                    "id": sym,
-                    "type": "stock",
-                    "name": _NAMES_MAP.get(sym, sym),
-                    "flag": "green",
-                    "notes": f"Tier 1 EP on {r.get('ep_date')} (+{round(float(_clean_val(r.get('gap_pct'), 0.0)), 1)}% Gap, {round(float(_clean_val(r.get('rvol'), 0.0)), 1)}x RVOL)",
-                })
+    candidates = get_tier1_ep_candidates(max_items=20)
+    for c in candidates:
+        sym = c["symbol"]
+        dt = c["ep_date"]
+        gap = c["gap_pct"]
+        rvol = c["rvol"]
+        tier1_items.append({
+            "id": sym,
+            "type": "stock",
+            "name": _NAMES_MAP.get(sym, sym),
+            "flag": "green",
+            "notes": f"Tier 1 EP on {dt} (+{gap}% Gap, {rvol}x RVOL)",
+        })
 
     if not tier1_items:
         for sym in ["NVDA", "PLTR", "APP", "RDDT", "ALAB", "SMCI", "ARM", "CRWD"]:
@@ -2040,10 +2825,58 @@ def get_default_watchlists() -> Dict[str, Any]:
         {"id": "RATIO:XLY|XLP", "type": "ratio", "name": "XLY ÷ XLP", "flag": "none", "notes": "Discretionary vs Staples Risk-On Gauge"},
     ]
 
+    industry_etf_items = [
+        {"id": "IGF", "type": "etf", "name": "iShares Global Infrastructure ETF", "flag": "green", "notes": "Global Infrastructure Assets"},
+        {"id": "PHO", "type": "etf", "name": "Invesco Water Resources ETF", "flag": "green", "notes": "Water Purification & Infrastructure"},
+        {"id": "USO", "type": "etf", "name": "United States Oil Fund", "flag": "green", "notes": "Crude Oil Commodity"},
+        {"id": "FCG", "type": "etf", "name": "First Trust Natural Gas ETF", "flag": "green", "notes": "Natural Gas E&P"},
+        {"id": "WCLD", "type": "etf", "name": "WisdomTree Cloud Computing Fund", "flag": "green", "notes": "Cloud Tech & SaaS"},
+        {"id": "IHI", "type": "etf", "name": "iShares U.S. Medical Devices ETF", "flag": "green", "notes": "Med-Tech & Surgical Equipment"},
+        {"id": "XSW", "type": "etf", "name": "SPDR S&P Software & Services ETF", "flag": "green", "notes": "Software (Equal-Weight)"},
+        {"id": "BUG", "type": "etf", "name": "Global X Cybersecurity ETF", "flag": "green", "notes": "Pure Cybersecurity Software"},
+        {"id": "TLT", "type": "etf", "name": "iShares 20+ Year Treasury Bond ETF", "flag": "none", "notes": "20+ Year Treasury Bonds"},
+        {"id": "CLOU", "type": "etf", "name": "Global X Cloud Computing ETF", "flag": "green", "notes": "Cloud Infrastructure & SaaS"},
+        {"id": "IHF", "type": "etf", "name": "iShares U.S. Healthcare Providers ETF", "flag": "none", "notes": "Health Care Providers"},
+        {"id": "PBJ", "type": "etf", "name": "Invesco Dynamic Food & Beverage ETF", "flag": "none", "notes": "Food & Beverage"},
+        {"id": "XHS", "type": "etf", "name": "SPDR S&P Health Care Services ETF", "flag": "none", "notes": "Healthcare Facilities & Services"},
+        {"id": "OIH", "type": "etf", "name": "VanEck Oil Services ETF", "flag": "amber", "notes": "Large-Cap Oil Services"},
+        {"id": "SCHH", "type": "etf", "name": "Schwab U.S. REIT ETF", "flag": "none", "notes": "U.S. REITs"},
+        {"id": "ITB", "type": "etf", "name": "iShares U.S. Home Construction ETF", "flag": "amber", "notes": "Homebuilders"},
+        {"id": "KRE", "type": "etf", "name": "SPDR S&P Regional Banking ETF", "flag": "amber", "notes": "Regional Banks"},
+        {"id": "XOP", "type": "etf", "name": "SPDR S&P Oil & Gas Exploration ETF", "flag": "amber", "notes": "Oil & Gas E&P"},
+        {"id": "XHE", "type": "etf", "name": "SPDR S&P Health Care Equipment ETF", "flag": "none", "notes": "Health Devices"},
+        {"id": "KBE", "type": "etf", "name": "SPDR S&P Bank ETF", "flag": "none", "notes": "Large-cap Banking"},
+        {"id": "XRT", "type": "etf", "name": "SPDR S&P Retail ETF", "flag": "none", "notes": "Retail"},
+        {"id": "IBUY", "type": "etf", "name": "Amplify Online Retail ETF", "flag": "none", "notes": "Global E-commerce"},
+        {"id": "KIE", "type": "etf", "name": "SPDR S&P Insurance ETF", "flag": "none", "notes": "Insurance"},
+        {"id": "PPH", "type": "etf", "name": "VanEck Pharmaceutical ETF", "flag": "none", "notes": "Large-Cap Pharmaceutical"},
+        {"id": "PEJ", "type": "etf", "name": "Invesco Dynamic Leisure & Entertainment", "flag": "none", "notes": "Leisure & Travel"},
+        {"id": "BETZ", "type": "etf", "name": "Roundhill Sports Betting & iGaming ETF", "flag": "purple", "notes": "Sports Betting"},
+        {"id": "IPAY", "type": "etf", "name": "Amplify Mobile Payments ETF", "flag": "none", "notes": "Digital Payments & Fintech"},
+        {"id": "EWZ", "type": "etf", "name": "iShares MSCI Brazil ETF", "flag": "none", "notes": "Brazilian Equities"},
+        {"id": "XHB", "type": "etf", "name": "SPDR S&P Homebuilders ETF", "flag": "none", "notes": "Homebuilders (Equal)"},
+        {"id": "SHLD", "type": "etf", "name": "Global X Defense Tech ETF", "flag": "amber", "notes": "Global Defense Tech"},
+        {"id": "PBE", "type": "etf", "name": "Invesco Dynamic Biotechnology ETF", "flag": "none", "notes": "Dynamic Biotech"},
+        {"id": "IGV", "type": "etf", "name": "iShares Expanded Tech-Software ETF", "flag": "green", "notes": "US Tech/Software"},
+        {"id": "CIBR", "type": "etf", "name": "First Trust NASDAQ Cybersecurity ETF", "flag": "green", "notes": "Cybersecurity Software & Infra"},
+        {"id": "ILF", "type": "etf", "name": "iShares Latin America 40 ETF", "flag": "none", "notes": "Latin America 40"},
+        {"id": "IBB", "type": "etf", "name": "iShares Biotechnology ETF", "flag": "none", "notes": "Biotech Megacap"},
+        {"id": "AMLP", "type": "etf", "name": "ALPS Alerian MLP ETF", "flag": "none", "notes": "Energy MLPs & Pipelines"},
+        {"id": "FFTY", "type": "etf", "name": "Innovator IBD 50 ETF", "flag": "none", "notes": "IBD 50 Growth Momentum"},
+        {"id": "XES", "type": "etf", "name": "SPDR S&P Oil & Gas Equipment ETF", "flag": "none", "notes": "Oil & Gas Equip & Services"},
+        {"id": "GENZ", "type": "etf", "name": "VanEck Video Gaming & eSports ETF", "flag": "none", "notes": "Global Gaming & Casinos"},
+        {"id": "KCE", "type": "etf", "name": "SPDR S&P Capital Markets ETF", "flag": "none", "notes": "Capital Markets & Financial Services"},
+        {"id": "UFO", "type": "etf", "name": "Procure Space ETF", "flag": "purple", "notes": "Space Industry"},
+        {"id": "MOO", "type": "etf", "name": "VanEck Agribusiness ETF", "flag": "none", "notes": "Global Agricultural Producers"},
+        {"id": "ARKG", "type": "etf", "name": "ARK Genomic Revolution ETF", "flag": "none", "notes": "ARK Genomics"},
+        {"id": "IYT", "type": "etf", "name": "iShares U.S. Transportation ETF", "flag": "none", "notes": "Transportation"},
+    ]
+
     return {
-        "active_group_id": "wl_spdr",
+        "active_group_id": "wl_industry_etfs",
         "groups": [
             {"id": "wl_tier1", "name": "🎯 Tier 1 EP Focus", "items": tier1_items},
+            {"id": "wl_industry_etfs", "name": "🏆 Industry & Thematic Groups (44)", "items": industry_etf_items},
             {"id": "wl_spdr", "name": "🏛️ SPDR & Sector ETFs", "items": spdr_items},
             {"id": "wl_themes", "name": "🔥 Leading Sectors & Themes", "items": theme_sector_items},
             {"id": "wl_ratios", "name": "⚖️ Key Ratio Charts", "items": ratio_items},
@@ -2076,13 +2909,15 @@ def enrich_watchlist_items(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     rs_df = get_rs_df()
     rs_lookup: Dict[str, Dict[str, Any]] = {}
     if not rs_df.empty and "symbol" in rs_df.columns:
-        for _, r in rs_df.iterrows():
+        for r in rs_df.to_dict("records"):
             rs_lookup[str(r["symbol"])] = {
                 "close": round(float(_clean_val(r.get("close"), 0.0)), 2),
                 "ret_1d": round(float(_clean_val(r.get("ret_1d"), 0.0)), 2),
                 "ret_1m": round(float(_clean_val(r.get("ret_1m"), 0.0)), 2),
                 "ret_3m": round(float(_clean_val(r.get("ret_3m"), 0.0)), 2),
                 "rs_score": int(_clean_val(r.get("rs_score"), 50)),
+                "adr_pct": round(float(_clean_val(r.get("adr_pct"), 0.0)), 2) if _clean_val(r.get("adr_pct")) is not None else None,
+                "ext_sma50_adr": round(float(_clean_val(r.get("ext_sma50_adr"), 0.0)), 2) if _clean_val(r.get("ext_sma50_adr")) is not None else None,
             }
 
     eng = thematic_engine.get_thematic_engine()
@@ -2109,6 +2944,15 @@ def enrich_watchlist_items(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                         item_copy["close"] = round(float(c[-1]), 2)
                         item_copy["ret_1d"] = round(float((c[-1] / c[-2] - 1.0) * 100.0), 2)
                         item_copy["ret_1m"] = round(float((c[-1] / c[-min(len(c), 22)] - 1.0) * 100.0), 2)
+                        if len(b) >= 20:
+                            t20 = b.tail(20)
+                            rng20 = float(((t20["high"] - t20["low"]) / t20["close"].replace(0, np.nan)).mean())
+                            if pd.notna(rng20) and rng20 > 0:
+                                item_copy["adr_pct"] = round(rng20 * 100.0, 2)
+                                d_atr = float(c[-1] * rng20)
+                                if d_atr > 0 and len(b) >= 20:
+                                    s50 = float(b["close"].rolling(50, min_periods=10).mean().iloc[-1])
+                                    item_copy["ext_sma50_adr"] = round((c[-1] - s50) / d_atr, 2)
                 with _TWS_LOCK:
                     dev_b = dict(_TWS_PORTFOLIO_DEV_BARS[sym]) if (_TWS_POLLING_ENABLED and sym in _TWS_PORTFOLIO_DEV_BARS) else None
                     piv_s = dict(_TWS_PIVOT_SCORES[sym]) if (_TWS_POLLING_ENABLED and sym in _TWS_PIVOT_SCORES) else None
@@ -2166,21 +3010,32 @@ def build_catalog() -> Dict[str, Any]:
     eng = thematic_engine.get_thematic_engine()
     sec_scores = eng.scores.get("sectors", {}) if eng else {}
     thm_scores = eng.scores.get("themes", {}) if eng else {}
+    active_set = get_active_universe_symbols()
+    import universe as uni
+    active_stocks_set = {s for s in active_set if not uni.is_future(s) and s not in _ETF_SET and s not in SPDR_ETF_META}
 
     rs_map: Dict[str, Dict[str, Any]] = {}
     if not rs_df.empty and "symbol" in rs_df.columns:
         for _, r in rs_df.iterrows():
             s = str(r["symbol"])
+            if active_set and s not in active_set:
+                continue
+            c_val = round(float(_clean_val(r.get("close"), 0.0)), 2)
+            adr_val = round(float(_clean_val(r.get("adr_pct"), 0.0)), 2) if _clean_val(r.get("adr_pct")) is not None else None
+            ext50_val = round(float(_clean_val(r.get("ext_sma50_adr"), 0.0)), 2) if _clean_val(r.get("ext_sma50_adr")) is not None else None
             rs_map[s] = {
                 "symbol": s,
                 "name": _NAMES_MAP.get(s, str(r.get("name", s))),
                 "rs_score": int(_clean_val(r.get("rs_score"), 50)),
-                "close": round(float(_clean_val(r.get("close"), 0.0)), 2),
+                "close": c_val,
                 "ret_1d": round(float(_clean_val(r.get("ret_1d"), 0.0)), 2),
                 "ret_1w": round(float(_clean_val(r.get("ret_1w"), 0.0)), 2),
+                "ret_3w": round(float(_clean_val(r.get("ret_3w"), 0.0)), 2),
                 "ret_1m": round(float(_clean_val(r.get("ret_1m"), 0.0)), 2),
                 "ret_3m": round(float(_clean_val(r.get("ret_3m"), 0.0)), 2),
                 "ret_1y": round(float(_clean_val(r.get("ret_1y"), 0.0)), 2),
+                "adr_pct": adr_val,
+                "ext_sma50_adr": ext50_val,
                 "dvol_m": round(float(_clean_val(r.get("dvol_m"), 0.0)), 1),
                 "sector": str(r.get("sector") or labels.sector(s) or "Unknown"),
                 "theme": str(r.get("theme") or (labels.themes(s) or ["General"])[0]),
@@ -2201,15 +3056,31 @@ def build_catalog() -> Dict[str, Any]:
             if b is None or b.empty:
                 continue
             c = b["close"].to_numpy(dtype=np.float64)
+            etf_adr = None
+            etf_ext50 = None
+            if len(b) >= 20:
+                t20 = b.tail(20)
+                rng20 = float(((t20["high"] - t20["low"]) / t20["close"].replace(0, np.nan)).mean())
+                if pd.notna(rng20) and rng20 > 0:
+                    etf_adr = round(rng20 * 100.0, 2)
+                    d_atr = float(c[-1] * rng20)
+                    if d_atr > 0 and len(b) >= 20:
+                        s50 = float(b["close"].rolling(50, min_periods=10).mean().iloc[-1])
+                        etf_ext50 = round((c[-1] - s50) / d_atr, 2)
             base = {
                 "symbol": sym,
                 "name": meta.get("name") or _NAMES_MAP.get(sym, sym),
                 "rs_score": 50,
                 "close": round(float(c[-1]), 2),
                 "ret_1d": round(float((c[-1] / c[-2] - 1.0) * 100.0), 2) if len(c) >= 2 else 0.0,
+                "ret_3w": round(float((c[-1] / c[-min(len(c), 16)] - 1.0) * 100.0), 2) if len(c) >= 5 else 0.0,
                 "ret_1m": round(float((c[-1] / c[-min(len(c), 22)] - 1.0) * 100.0), 2) if len(c) >= 5 else 0.0,
                 "ret_3m": round(float((c[-1] / c[-min(len(c), 64)] - 1.0) * 100.0), 2) if len(c) >= 10 else 0.0,
+                "adr_pct": etf_adr,
+                "ext_sma50_adr": etf_ext50,
             }
+        etf_stocks = get_etf_constituent_symbols(sym, active_only=True)
+        member_count = len(etf_stocks)
         etfs_list.append({
             "id": sym,
             "symbol": sym,
@@ -2217,27 +3088,39 @@ def build_catalog() -> Dict[str, Any]:
             "name": meta.get("name") or base.get("name") or sym,
             "category": meta.get("category", "Sector / Thematic ETF"),
             "focus": meta.get("focus", base.get("sector", "ETF")),
+            "sector": meta.get("linked_sector") or meta.get("focus", "ETF"),
+            "member_count": member_count,
             "close": base.get("close", 0.0),
             "ret_1d": base.get("ret_1d", 0.0),
+            "ret_3w": base.get("ret_3w", 0.0),
             "ret_1m": base.get("ret_1m", 0.0),
             "ret_3m": base.get("ret_3m", 0.0),
             "rs_score": base.get("rs_score", 50),
+            "adr_pct": base.get("adr_pct"),
+            "ext_sma50_adr": base.get("ext_sma50_adr"),
         })
 
-    # 2. Sectors (154)
+    # 2. Sectors (Filtered to active liquid universe)
     sectors_list: List[Dict[str, Any]] = []
     sec_counts: Dict[str, int] = {}
-    for _, sec in (labels._SECTOR or {}).items():
+    for s in active_stocks_set:
+        sec = labels.sector(s)
         if sec:
             sec_counts[sec] = sec_counts.get(sec, 0) + 1
 
-    all_sector_names = sorted(sec_counts.keys())
+    all_sector_names = sorted(set(labels.all_sectors()) | set(sec_counts.keys()) | set(sec_scores.keys()))
     for sec_name in all_sector_names:
         s_info = sec_scores.get(sec_name, {})
         score = round(float(_clean_val(s_info.get("score"), 50.0)), 1)
+        d1 = round(float(_clean_val(s_info.get("d1_ret"), 0.0)), 2) if _clean_val(s_info.get("d1_ret")) is not None else 0.0
+        w1 = round(float(_clean_val(s_info.get("w1_ret"), 0.0)), 2) if _clean_val(s_info.get("w1_ret")) is not None else 0.0
         m1 = round(float(_clean_val(s_info.get("m1_ret"), 0.0)), 2) if _clean_val(s_info.get("m1_ret")) is not None else 0.0
         m3 = round(float(_clean_val(s_info.get("m3_ret"), 0.0)), 2) if _clean_val(s_info.get("m3_ret")) is not None else 0.0
-        w1 = round(float(_clean_val(s_info.get("w1_ret"), 0.0)), 2) if _clean_val(s_info.get("w1_ret")) is not None else 0.0
+        ytd = round(float(_clean_val(s_info.get("ytd_ret"), 0.0)), 2) if _clean_val(s_info.get("ytd_ret")) is not None else 0.0
+        badge_type = str(s_info.get("badge_type", "neutral"))
+        primary_archetype = str(s_info.get("primary_archetype", s_info.get("archetype", "Sector")))
+        sec_syms = [s for s in labels.tickers_in_sector(sec_name) if s in active_set and not uni.is_future(s)]
+        sec_cnt = len(sec_syms) if sec_syms else sec_counts.get(sec_name, 0)
         sectors_list.append({
             "id": f"SECTOR:{sec_name}",
             "symbol": f"SECTOR:{sec_name}",
@@ -2245,27 +3128,37 @@ def build_catalog() -> Dict[str, Any]:
             "name": sec_name,
             "score": score,
             "rs_score": int(round(float(_clean_val(s_info.get("m3_pct"), 50.0)))),
-            "archetype": str(s_info.get("archetype", "Sector")),
+            "archetype": primary_archetype,
+            "badge_type": badge_type,
+            "ret_1d": d1,
             "ret_1w": w1,
             "ret_1m": m1,
             "ret_3m": m3,
-            "member_count": int(_clean_val(s_info.get("member_count"), sec_counts.get(sec_name, 0))),
+            "ret_ytd": ytd,
+            "member_count": int(sec_cnt),
         })
     sectors_list.sort(key=lambda x: x["score"], reverse=True)
 
-    # 3. Themes (187)
+    # 3. Themes (Filtered to active liquid universe)
     themes_list: List[Dict[str, Any]] = []
     thm_counts: Dict[str, int] = {}
-    for _, thms in (labels._THEMES_BY_SYM or {}).items():
+    for s in active_stocks_set:
+        thms = labels.themes(s) or []
         for t in thms:
             thm_counts[t] = thm_counts.get(t, 0) + 1
 
     for thm_name in labels.all_themes():
         t_info = thm_scores.get(thm_name, {})
         score = round(float(_clean_val(t_info.get("score"), 50.0)), 1)
+        d1 = round(float(_clean_val(t_info.get("d1_ret"), 0.0)), 2) if _clean_val(t_info.get("d1_ret")) is not None else 0.0
+        w1 = round(float(_clean_val(t_info.get("w1_ret"), 0.0)), 2) if _clean_val(t_info.get("w1_ret")) is not None else 0.0
         m1 = round(float(_clean_val(t_info.get("m1_ret"), 0.0)), 2) if _clean_val(t_info.get("m1_ret")) is not None else 0.0
         m3 = round(float(_clean_val(t_info.get("m3_ret"), 0.0)), 2) if _clean_val(t_info.get("m3_ret")) is not None else 0.0
-        w1 = round(float(_clean_val(t_info.get("w1_ret"), 0.0)), 2) if _clean_val(t_info.get("w1_ret")) is not None else 0.0
+        ytd = round(float(_clean_val(t_info.get("ytd_ret"), 0.0)), 2) if _clean_val(t_info.get("ytd_ret")) is not None else 0.0
+        badge_type = str(t_info.get("badge_type", "neutral"))
+        primary_archetype = str(t_info.get("primary_archetype", t_info.get("archetype", "Theme")))
+        thm_syms = [s for s in labels.tickers_in_theme(thm_name) if s in active_set and not uni.is_future(s)]
+        thm_cnt = len(thm_syms) if thm_syms else thm_counts.get(thm_name, 0)
         themes_list.append({
             "id": f"THEME:{thm_name}",
             "symbol": f"THEME:{thm_name}",
@@ -2273,18 +3166,24 @@ def build_catalog() -> Dict[str, Any]:
             "name": thm_name,
             "score": score,
             "rs_score": int(round(float(_clean_val(t_info.get("m3_pct"), 50.0)))),
-            "archetype": str(t_info.get("archetype", "Theme")),
+            "archetype": primary_archetype,
+            "badge_type": badge_type,
+            "ret_1d": d1,
             "ret_1w": w1,
             "ret_1m": m1,
             "ret_3m": m3,
-            "member_count": int(_clean_val(t_info.get("member_count"), thm_counts.get(thm_name, 0))),
+            "ret_ytd": ytd,
+            "member_count": int(thm_cnt),
         })
     themes_list.sort(key=lambda x: x["score"], reverse=True)
 
-    # 4. Stocks (Sorted by RS Score desc)
+    # 4. Stocks (Filtered to active liquid universe, sorted by RS Score desc)
+    contr_map = dc_contractions.scan_universe_contractions()
     stocks_list: List[Dict[str, Any]] = []
     for sym, info in rs_map.items():
-        if sym in _ETF_SET:
+        if sym in _ETF_SET or sym in SPDR_ETF_META or uni.is_future(sym):
+            continue
+        if active_set and sym not in active_set:
             continue
         stocks_list.append({
             "id": sym,
@@ -2294,14 +3193,19 @@ def build_catalog() -> Dict[str, Any]:
             "rs_score": info["rs_score"],
             "close": info["close"],
             "ret_1d": info["ret_1d"],
+            "ret_3w": info.get("ret_3w", 0.0),
             "ret_1m": info["ret_1m"],
             "ret_3m": info["ret_3m"],
             "dvol_m": info["dvol_m"],
+            "adr_pct": info.get("adr_pct"),
+            "ext_sma50_adr": info.get("ext_sma50_adr"),
             "sector": info["sector"],
             "theme": info["theme"],
+            "contraction": contr_map.get(sym),
         })
     stocks_list.sort(key=lambda x: (x["rs_score"], x["ret_3m"]), reverse=True)
 
+    contracting_count = sum(1 for s in stocks_list if s.get("contraction") and s["contraction"].get("is_active"))
     payload = {
         "etfs": etfs_list,
         "sectors": sectors_list,
@@ -2309,6 +3213,7 @@ def build_catalog() -> Dict[str, Any]:
         "stocks": stocks_list,
         "counts": {
             "stocks": len(stocks_list),
+            "contracting": contracting_count,
             "etfs": len(etfs_list),
             "sectors": len(sectors_list),
             "themes": len(themes_list),
@@ -2322,14 +3227,17 @@ def build_catalog() -> Dict[str, Any]:
 # API Endpoints
 # ==============================================================================
 
-@app.route("/api/reload_dataset", methods=["POST"])
+@app.route("/api/reload_dataset", methods=["GET", "POST", "OPTIONS"])
 def api_reload_dataset():
     """Hot-reloads all in-memory datasets, composite bar caches, and ML pivot models."""
-    global _RS_DF, _EP_DF, _OPT_DF, _EXTREME_PEAK_MODEL, _CATALOG_CACHE
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+    global _RS_DF, _EP_DF, _OPT_DF, _EXTREME_PEAK_MODEL, _CATALOG_CACHE, _ACTIVE_UNIVERSE_SET
     _RS_DF = None
     _EP_DF = None
     _OPT_DF = None
     _EXTREME_PEAK_MODEL = None
+    _ACTIVE_UNIVERSE_SET = None
     _PIVOT_MODELS_CACHE.clear()
     _COMPOSITE_BAR_CACHE.clear()
     _CATALOG_CACHE = None
@@ -2338,13 +3246,31 @@ def api_reload_dataset():
     nq_ml_engine._NQ_SCORED_RAM_CACHE.clear()
     models_v3 = get_all_pivot_models("v3")
     models_v4 = get_all_pivot_models("v4")
+    _RETURNS_SINCE_CACHE.clear()
     cat = build_catalog()
+    t1_sync = sync_tier1_ep_watchlist(max_items=20)
+    luk_sync = sync_martin_luk_watchlists(max_items=25)
     return jsonify({
         "status": "reloaded",
         "pivot_models_loaded": list(models_v3.keys()),
         "pivot_models_v4_loaded": list(models_v4.keys()),
         "catalog_counts": cat.get("counts", {}),
+        "tier1_watchlist": t1_sync,
+        "martin_luk_watchlists": luk_sync,
     })
+
+
+@app.route("/api/martin_luk")
+def api_martin_luk():
+    summary_path = DATA_DIR / "watchlists" / "luk_summary.json"
+    if not summary_path.exists():
+        return jsonify({"status": "not_found", "message": "luk_summary.json not generated yet"})
+    try:
+        with open(summary_path, "r") as f:
+            data = json.load(f)
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"status": "error", "error": str(e)}), 500
 
 
 @app.route("/api/catalog")
@@ -2353,14 +3279,34 @@ def api_catalog():
     q = request.args.get("q", "").strip().upper()
     asset_type = request.args.get("type", "all").strip().lower()
     limit = int(request.args.get("limit", "300"))
+    contracting_only = request.args.get("contracting", "").strip().lower() in ("1", "true", "yes")
+    contraction_type = request.args.get("contraction_type", "all").strip().lower()
+    try:
+        max_ratio_filter = float(request.args.get("max_ratio", "1.0"))
+    except (ValueError, TypeError):
+        max_ratio_filter = 1.0
+
+    def _is_contr(s: Dict[str, Any]) -> bool:
+        c = s.get("contraction")
+        if not c or not c.get("is_contracting") or not c.get("is_active"):
+            return False
+        if contraction_type not in ("all", "") and str(c.get("type_code")) != contraction_type:
+            return False
+        if float(c.get("max_ratio", 1.0) or 1.0) > max_ratio_filter:
+            return False
+        return True
+
+    stocks_base = cat["stocks"]
+    if contracting_only:
+        stocks_base = [s for s in stocks_base if _is_contr(s)]
 
     if not q and asset_type == "all":
-        # Return full ETFs, Sectors, Themes, and top 400 RS stocks by default (searchable for all 6,240)
+        # Return full ETFs, Sectors, Themes, and top active liquid stocks by default (sorted by RS score)
         return jsonify({
             "etfs": cat["etfs"],
             "sectors": cat["sectors"],
             "themes": cat["themes"],
-            "stocks": cat["stocks"][:limit],
+            "stocks": stocks_base[:limit],
             "counts": cat["counts"],
         })
 
@@ -2384,7 +3330,7 @@ def api_catalog():
         return False
 
     matched_etfs = [x for x in cat["etfs"] if _match(x)]
-    matched_stocks = [x for x in cat["stocks"] if _match(x)]
+    matched_stocks = [x for x in stocks_base if _match(x)]
     if q and asset_type == "stock":
         # Include matching Futures / ETFs at the top when searching on the Stocks tab so GC=F / GC-F / NQ=F always appear
         matched_stocks = matched_etfs + matched_stocks
@@ -2397,6 +3343,132 @@ def api_catalog():
         "counts": cat["counts"],
     }
     return jsonify(res)
+
+
+@app.route("/api/contractions")
+def api_contractions():
+    """Returns all stocks in the active universe currently exhibiting volatility contractions."""
+    try:
+        fraction = float(request.args.get("fraction", "0.85"))
+    except (ValueError, TypeError):
+        fraction = 0.85
+    try:
+        consec = int(request.args.get("consec", "1"))
+    except (ValueError, TypeError):
+        consec = 1
+    vol_filter = request.args.get("vol_filter", "0").strip().lower() in ("1", "true", "yes")
+    type_code_str = request.args.get("type", "all").strip().lower()
+    try:
+        max_age = int(request.args.get("max_age", "15"))
+    except (ValueError, TypeError):
+        max_age = 15
+
+    results = dc_contractions.scan_universe_contractions(fraction=fraction, consec=consec, vol_filter=vol_filter, max_age_bars=max_age)
+
+    cat = build_catalog()
+    stock_info_map = {s["symbol"]: s for s in cat.get("stocks", [])}
+
+    filtered = []
+    for sym, c_info in results.items():
+        if type_code_str not in ("all", ""):
+            if str(c_info.get("type_code")) != type_code_str:
+                continue
+        base = stock_info_map.get(sym, {})
+        merged = {**base, "contraction": c_info, "id": sym, "symbol": sym, "type": "stock"}
+        filtered.append(merged)
+
+    # Sort by RS score desc by default
+    filtered.sort(key=lambda x: (x.get("rs_score", 50), -float(x.get("contraction", {}).get("max_ratio", 1.0) or 1.0)), reverse=True)
+
+    return jsonify({
+        "status": "ok",
+        "count": len(filtered),
+        "total_universe": len(stock_info_map),
+        "stocks": filtered,
+    })
+
+
+@app.route("/api/emerging_board")
+def api_emerging_board():
+    eng = thematic_engine.get_thematic_engine()
+    return jsonify(eng.get_emerging_summary())
+
+
+@app.route("/api/group_stocks")
+def api_group_stocks():
+    group = request.args.get("group", "")
+    kind = request.args.get("kind", "theme")
+    if not group:
+        return jsonify({"error": "Missing group"}), 400
+    eng = thematic_engine.get_thematic_engine()
+    return jsonify(eng.get_group_stocks(group, kind))
+
+
+_RETURNS_SINCE_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+@app.route("/api/returns_since")
+def api_returns_since():
+    """Calculates percentage return from user-selected baseline date to latest close across active universe."""
+    target_date_str = request.args.get("date", "").strip()
+    if not target_date_str:
+        return jsonify({"status": "error", "error": "Missing 'date' parameter (YYYY-MM-DD)"}), 400
+
+    if target_date_str in _RETURNS_SINCE_CACHE:
+        return jsonify(_RETURNS_SINCE_CACHE[target_date_str])
+
+    try:
+        t0 = time.time()
+        target_dt = pd.Timestamp(target_date_str)
+        files = sorted(Path("data/rs_history").glob("rs_*.parquet"))
+        if not files:
+            return jsonify({"status": "error", "error": "No rs_history files found"}), 500
+
+        # Latest session
+        latest_file = files[-1]
+        df_latest_all = pd.read_parquet(latest_file, columns=["date", "symbol", "close"])
+        latest_dates = df_latest_all["date"].drop_duplicates().sort_values().tolist()
+        latest_dt = latest_dates[-1]
+        df_latest = df_latest_all[df_latest_all["date"] == latest_dt].set_index("symbol")["close"]
+
+        # Target year file
+        target_year = target_dt.year
+        target_file = Path(f"data/rs_history/rs_{target_year}.parquet")
+        if not target_file.exists():
+            target_file = files[0]
+
+        df_base_all = pd.read_parquet(target_file, columns=["date", "symbol", "close"])
+        dates = df_base_all["date"].drop_duplicates().sort_values().tolist()
+        chosen_dt = None
+        for d in dates:
+            if pd.Timestamp(d) >= target_dt:
+                chosen_dt = d
+                break
+        if chosen_dt is None:
+            chosen_dt = dates[-1]
+
+        df_base = df_base_all[df_base_all["date"] == chosen_dt].set_index("symbol")["close"]
+        common = df_base.index.intersection(df_latest.index)
+        valid_syms = common[df_base.loc[common] > 0]
+        rets = ((df_latest.loc[valid_syms] / df_base.loc[valid_syms] - 1.0) * 100.0).round(2).to_dict()
+
+        chosen_str = pd.Timestamp(chosen_dt).strftime("%Y-%m-%d")
+        latest_str = pd.Timestamp(latest_dt).strftime("%Y-%m-%d")
+
+        res = {
+            "status": "ok",
+            "target_date": target_date_str,
+            "baseline_date": chosen_str,
+            "latest_date": latest_str,
+            "count": len(rets),
+            "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            "returns": rets,
+        }
+        _RETURNS_SINCE_CACHE[target_date_str] = res
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"Error computing returns since {target_date_str}: {e}")
+        return jsonify({"status": "error", "error": str(e)}), 500
 
 
 @app.route("/api/watchlists", methods=["GET", "POST"])
@@ -2535,6 +3607,7 @@ def _build_nq_intraday_chart_payload(
     and Time Stop trade plans."""
     tf = interval.lower().strip()
     sym_root = nq_ml_engine.get_futures_prefix(part_a_id).upper()
+    is_trendlab = str(model_ver or "").strip().lower() in ("trendlab", "pine", "swings")
     is_wickless = str(model_ver or "").strip().lower() in ("wickless", "at_extreme", "extreme", "nowick", "no_wick")
     nq_ml_engine.ensure_nq_intraday_uptodate(max_age_sec=35.0, symbol=part_a_id)
     df_tf = nq_ml_engine.get_cached_nq_scored_df(tf, symbol=part_a_id)
@@ -2557,10 +3630,10 @@ def _build_nq_intraday_chart_payload(
     )
 
     tf_window_map = {
-        "5m": {"3m": 360, "6m": 720, "1y": 1400, "2y": 2400, "5y": 3600, "full": 5000},
-        "15m": {"3m": 180, "6m": 380, "1y": 780, "2y": 1400, "5y": 2400, "full": 3600},
-        "1h": {"3m": 160, "6m": 360, "1y": 720, "2y": 1400, "5y": 2400, "full": 3600},
-        "4h": {"3m": 140, "6m": 300, "1y": 600, "2y": 1200, "5y": 2200, "full": 3600},
+        "5m": {"3m": 360, "6m": 720, "1y": 1400, "2y": 2400, "5y": 3600, "10y": 5000, "max": 5000, "full": 5000, "all": 5000},
+        "15m": {"3m": 180, "6m": 380, "1y": 780, "2y": 1400, "5y": 2400, "10y": 3600, "max": 3600, "full": 3600, "all": 3600},
+        "1h": {"3m": 160, "6m": 360, "1y": 720, "2y": 1400, "5y": 2400, "10y": 3600, "max": 3600, "full": 3600, "all": 3600},
+        "4h": {"3m": 140, "6m": 300, "1y": 600, "2y": 1200, "5y": 2200, "10y": 3600, "max": 3600, "full": 3600, "all": 3600},
     }
     max_bars = tf_window_map.get(tf, {}).get(history_window, 1400)
     tail_pad = min(len(df_tf), max_bars + 250)
@@ -2618,14 +3691,25 @@ def _build_nq_intraday_chart_payload(
     l_state[valid_l & bullish] = "yellow"
     l_state[valid_l & bearish] = "blue"
 
-    df_view = df_ind.iloc[-max_bars:] if len(df_ind) > max_bars else df_ind
-
-    if is_wickless:
-        hi_col = "prob_pivot_high_extreme" if "prob_pivot_high_extreme" in df_view.columns else "prob_pivot_high"
-        lo_col = "prob_pivot_low_extreme" if "prob_pivot_low_extreme" in df_view.columns else "prob_pivot_low"
+    if is_trendlab:
+        try:
+            import train_trendlab_pivot_models as tpm
+            p_hi_ind, p_lo_ind = tpm.predict_trendlab_probabilities(df_ind, symbol=part_a_id)
+            df_ind["prob_trendlab_hi"] = p_hi_ind
+            df_ind["prob_trendlab_lo"] = p_lo_ind
+            hi_col = "prob_trendlab_hi"
+            lo_col = "prob_trendlab_lo"
+        except Exception:
+            hi_col = "prob_pivot_high"
+            lo_col = "prob_pivot_low"
+    elif is_wickless:
+        hi_col = "prob_pivot_high_extreme" if "prob_pivot_high_extreme" in df_ind.columns else "prob_pivot_high"
+        lo_col = "prob_pivot_low_extreme" if "prob_pivot_low_extreme" in df_ind.columns else "prob_pivot_low"
     else:
-        hi_col = "prob_pivot_high" if "prob_pivot_high" in df_view.columns else "prob_pivot_high_extreme"
-        lo_col = "prob_pivot_low" if "prob_pivot_low" in df_view.columns else "prob_pivot_low_extreme"
+        hi_col = "prob_pivot_high" if "prob_pivot_high" in df_ind.columns else "prob_pivot_high_extreme"
+        lo_col = "prob_pivot_low" if "prob_pivot_low" in df_ind.columns else "prob_pivot_low_extreme"
+
+    df_view = df_ind.iloc[-max_bars:] if len(df_ind) > max_bars else df_ind
 
     maj_top_col = "prob_major_top_extreme" if "prob_major_top_extreme" in df_view.columns else "prob_maj_ut_top_extreme"
     maj_bot_col = "prob_major_bottom_extreme" if "prob_major_bottom_extreme" in df_view.columns else "prob_maj_dt_low_extreme"
@@ -2741,11 +3825,13 @@ def _build_nq_intraday_chart_payload(
     active_bar_ts = active_plan.get("bar_timestamp")
     active_is_hi = bool(active_plan.get("is_high_pivot", active_plan.get("direction") == "SHORT"))
 
-    # Extract snapped Pivot High, Pivot Low, Major Top, and Major Bottom events across df_view with full Trade Plans
+    # Extract snapped Pivot High, Pivot Low, Major Top, Major Bottom, HL Floor, and LL Ceiling events across df_view with full Trade Plans
     ut_high_events: List[Dict[str, Any]] = []
     ut_low_events: List[Dict[str, Any]] = []
     maj_ut_top_events: List[Dict[str, Any]] = []
     maj_dt_low_events: List[Dict[str, Any]] = []
+    hl_floor_events: List[Dict[str, Any]] = []
+    ll_ceiling_events: List[Dict[str, Any]] = []
 
     hi_arr = (
         np.nan_to_num(df_view[hi_col].to_numpy(dtype=np.float64), nan=0.0) * 100.0
@@ -2755,6 +3841,19 @@ def _build_nq_intraday_chart_payload(
     lo_arr = (
         np.nan_to_num(df_view[lo_col].to_numpy(dtype=np.float64), nan=0.0) * 100.0
         if lo_col in df_view.columns
+        else np.zeros(len(df_view), dtype=np.float64)
+    )
+
+    hl_col = "prob_hl_floor_extreme" if is_wickless else "prob_hl_floor"
+    ll_col = "prob_ll_ceiling_extreme" if is_wickless else "prob_ll_ceiling"
+    hl_arr = (
+        np.nan_to_num(df_view[hl_col].to_numpy(dtype=np.float64), nan=0.0) * 100.0
+        if hl_col in df_view.columns
+        else np.zeros(len(df_view), dtype=np.float64)
+    )
+    ll_arr = (
+        np.nan_to_num(df_view[ll_col].to_numpy(dtype=np.float64), nan=0.0) * 100.0
+        if ll_col in df_view.columns
         else np.zeros(len(df_view), dtype=np.float64)
     )
 
@@ -2770,14 +3869,44 @@ def _build_nq_intraday_chart_payload(
         if maj_bot_col in df_view.columns
         else np.zeros(len(df_view), dtype=np.float64)
     )
+    tf_delta_map = {
+        "5m": pd.Timedelta(minutes=5),
+        "15m": pd.Timedelta(minutes=15),
+        "1h": pd.Timedelta(hours=1),
+        "4h": pd.Timedelta(hours=4),
+    }
+    bar_delta = tf_delta_map.get(tf, pd.Timedelta(minutes=15))
+
+    with _TWS_LOCK:
+        live_tf_alerts = [
+            dict(a) for a in _TWS_ALERTS
+            if a.get("symbol") == part_a_id and str(a.get("timeframe", "")).lower() == tf
+        ]
+
+    df_5m_tail: Optional[pd.DataFrame] = None
+    p_5m_tail = Path(f"data/bars_15m/{part_a_id}.parquet")
+    if p_5m_tail.exists():
+        try:
+            df_5m_tail = pd.read_parquet(p_5m_tail, columns=["high", "low"]).tail(3000)
+        except Exception:
+            try:
+                df_5m_tail = pd.read_parquet(p_5m_tail).tail(3000)
+            except Exception:
+                df_5m_tail = None
+
     n_v = len(df_view)
     for i in range(n_v):
         idx_i = df_view.index[i]
         t_sec = int(idx_i.timestamp())
         t_str = idx_i.strftime("%Y-%m-%d %H:%M")
+        close_dt = idx_i + bar_delta
+        close_time_str = close_dt.strftime("%H:%M ET")
         row_i = df_view.iloc[i]
         is_act_hi = bool(active_bar_ts == t_sec and active_is_hi)
         is_act_lo = bool(active_bar_ts == t_sec and not active_is_hi)
+        hi_val = round(float(row_i["high"]), dec)
+        lo_val = round(float(row_i["low"]), dec)
+        cl_val = round(float(row_i["close"]), dec)
 
         # Pure ML detection: emit event for any bar where the ML model detects a pivot candidate (>= 20%)
         # with ZERO post-hoc future filtering so the user can accurately evaluate what the ML detected at that time.
@@ -2785,12 +3914,60 @@ def _build_nq_intraday_chart_payload(
             plan_i = dict(active_plan) if is_act_hi else nq_ml_engine.compute_nq_trade_plan(
                 row_i, tf=tf, is_high_pivot=True, horizon_k=horizon_k, symbol=part_a_id, use_wickless=is_wickless
             )
+            prob_v = round(float(hi_arr[i]), 1)
+
+            t_touch_str = None
+            if df_5m_tail is not None and not df_5m_tail.empty:
+                sub_5m_b = df_5m_tail.loc[idx_i : close_dt - pd.Timedelta(seconds=1)]
+                if not sub_5m_b.empty:
+                    idx_touch = sub_5m_b["high"].idxmax()
+                    t_touch_str = idx_touch.strftime("%H:%M ET")
+            if not t_touch_str:
+                frac = float(row_i.get("m1_high_time_frac", 0.0))
+                min_off = int(round(frac * (bar_delta.total_seconds() / 60.0)))
+                t_touch_dt = idx_i + pd.Timedelta(minutes=min_off)
+                t_touch_str = t_touch_dt.strftime("%H:%M ET")
+
+            matching_al = None
+            if is_act_hi or (i == n_v - 1 and dev_bar):
+                for a in reversed(live_tf_alerts):
+                    if a.get("is_high_pivot", True):
+                        matching_al = a
+                        break
+
+            if matching_al:
+                t_badge = f"Live {matching_al.get('time_et', 'ET')}"
+                det_px = round(float(matching_al.get("current_price", cl_val)), dec)
+                ext_px = round(float(matching_al.get("extreme_price", matching_al.get("bar_price", hi_val))), dec)
+            elif is_act_hi:
+                t_badge = f"Live {t_str[-5:]} ET"
+                det_px = plan_i["entry_price"]
+                ext_px = hi_val
+            elif is_wickless:
+                t_badge = f"Touch {t_touch_str}"
+                det_px = hi_val
+                ext_px = hi_val
+            else:
+                t_badge = f"Close {close_time_str}"
+                det_px = cl_val
+                ext_px = hi_val
+
             plan_i["bar_time"] = t_str
             plan_i["bar_timestamp"] = t_sec
-            prob_v = round(float(hi_arr[i]), 1)
+            plan_i["time_badge"] = t_badge
+            plan_i["entry_px"] = det_px
+
             ut_high_events.append({
                 "date": t_sec,
                 "time_str": t_str,
+                "time_badge": t_badge,
+                "earliest_time": t_touch_str if is_wickless else close_time_str,
+                "earliest_price": det_px,
+                "extreme_price": ext_px,
+                "touch_time": f"Touch {t_touch_str}",
+                "touch_price": hi_val,
+                "reversal_time": f"Close {close_time_str}",
+                "reversal_price": cl_val,
                 "type": "ut_high",
                 "timeframe": tf,
                 "is_active_plan": is_act_hi,
@@ -2798,11 +3975,11 @@ def _build_nq_intraday_chart_payload(
                 "prob_pct": prob_v,
                 "at_extreme_pct": round(float(row_i.get("prob_pivot_high_extreme", 0.0)) * 100.0, 1),
                 "full_bar_pct": round(float(row_i.get("prob_pivot_high", 0.0)) * 100.0, 1),
-                "high": round(float(row_i["high"]), 2),
-                "low": round(float(row_i["low"]), 2),
-                "close": round(float(row_i["close"]), 2),
-                "intrabar_trigger_price": plan_i["entry_price"],
-                "trigger_prices_by_thr": {str(thr_k): plan_i["entry_price"] for thr_k in range(20, 86, 5)},
+                "high": hi_val,
+                "low": lo_val,
+                "close": cl_val,
+                "intrabar_trigger_price": det_px,
+                "trigger_prices_by_thr": {str(thr_k): det_px for thr_k in range(20, 86, 5)},
                 "trade_plan": plan_i,
             })
 
@@ -2810,12 +3987,60 @@ def _build_nq_intraday_chart_payload(
             plan_i = dict(active_plan) if is_act_lo else nq_ml_engine.compute_nq_trade_plan(
                 row_i, tf=tf, is_high_pivot=False, horizon_k=horizon_k, symbol=part_a_id, use_wickless=is_wickless
             )
+            prob_v = round(float(lo_arr[i]), 1)
+
+            t_touch_str = None
+            if df_5m_tail is not None and not df_5m_tail.empty:
+                sub_5m_b = df_5m_tail.loc[idx_i : close_dt - pd.Timedelta(seconds=1)]
+                if not sub_5m_b.empty:
+                    idx_touch = sub_5m_b["low"].idxmin()
+                    t_touch_str = idx_touch.strftime("%H:%M ET")
+            if not t_touch_str:
+                frac = float(row_i.get("m1_low_time_frac", 0.0))
+                min_off = int(round(frac * (bar_delta.total_seconds() / 60.0)))
+                t_touch_dt = idx_i + pd.Timedelta(minutes=min_off)
+                t_touch_str = t_touch_dt.strftime("%H:%M ET")
+
+            matching_al = None
+            if is_act_lo or (i == n_v - 1 and dev_bar):
+                for a in reversed(live_tf_alerts):
+                    if not a.get("is_high_pivot", False):
+                        matching_al = a
+                        break
+
+            if matching_al:
+                t_badge = f"Live {matching_al.get('time_et', 'ET')}"
+                det_px = round(float(matching_al.get("current_price", cl_val)), dec)
+                ext_px = round(float(matching_al.get("extreme_price", matching_al.get("bar_price", lo_val))), dec)
+            elif is_act_lo:
+                t_badge = f"Live {t_str[-5:]} ET"
+                det_px = plan_i["entry_price"]
+                ext_px = lo_val
+            elif is_wickless:
+                t_badge = f"Touch {t_touch_str}"
+                det_px = lo_val
+                ext_px = lo_val
+            else:
+                t_badge = f"Close {close_time_str}"
+                det_px = cl_val
+                ext_px = lo_val
+
             plan_i["bar_time"] = t_str
             plan_i["bar_timestamp"] = t_sec
-            prob_v = round(float(lo_arr[i]), 1)
+            plan_i["time_badge"] = t_badge
+            plan_i["entry_px"] = det_px
+
             ut_low_events.append({
                 "date": t_sec,
                 "time_str": t_str,
+                "time_badge": t_badge,
+                "earliest_time": t_touch_str if is_wickless else close_time_str,
+                "earliest_price": det_px,
+                "extreme_price": ext_px,
+                "touch_time": f"Touch {t_touch_str}",
+                "touch_price": lo_val,
+                "reversal_time": f"Close {close_time_str}",
+                "reversal_price": cl_val,
                 "type": "ut_low",
                 "timeframe": tf,
                 "is_active_plan": is_act_lo,
@@ -2823,11 +4048,11 @@ def _build_nq_intraday_chart_payload(
                 "prob_pct": prob_v,
                 "at_extreme_pct": round(float(row_i.get("prob_pivot_low_extreme", 0.0)) * 100.0, 1),
                 "full_bar_pct": round(float(row_i.get("prob_pivot_low", 0.0)) * 100.0, 1),
-                "high": round(float(row_i["high"]), 2),
-                "low": round(float(row_i["low"]), 2),
-                "close": round(float(row_i["close"]), 2),
-                "intrabar_trigger_price": plan_i["entry_price"],
-                "trigger_prices_by_thr": {str(thr_k): plan_i["entry_price"] for thr_k in range(20, 86, 5)},
+                "high": hi_val,
+                "low": lo_val,
+                "close": cl_val,
+                "intrabar_trigger_price": det_px,
+                "trigger_prices_by_thr": {str(thr_k): det_px for thr_k in range(20, 86, 5)},
                 "trade_plan": plan_i,
             })
 
@@ -2836,23 +4061,37 @@ def _build_nq_intraday_chart_payload(
             plan_i = nq_ml_engine.compute_nq_trade_plan(
                 row_i, tf=tf, is_high_pivot=True, horizon_k=horizon_k, symbol=part_a_id, use_wickless=is_wickless
             )
+            prob_v = round(float(maj_top_arr[i]), 1)
+            t_badge = "Touch" if is_wickless else f"Close {close_time_str}"
+            det_px = hi_val if is_wickless else cl_val
             plan_i["bar_time"] = t_str
             plan_i["bar_timestamp"] = t_sec
+            plan_i["time_badge"] = t_badge
+            plan_i["entry_px"] = det_px
+
             maj_ut_top_events.append({
                 "date": t_sec,
                 "time_str": t_str,
+                "time_badge": t_badge,
+                "earliest_time": t_badge,
+                "earliest_price": det_px,
+                "extreme_price": hi_val,
+                "touch_time": "Touch",
+                "touch_price": hi_val,
+                "reversal_time": f"Close {close_time_str}",
+                "reversal_price": cl_val,
                 "type": "maj_ut_top",
                 "timeframe": tf,
                 "is_active_plan": False,
                 "is_wickless": is_wickless,
-                "prob_pct": round(float(maj_top_arr[i]), 1),
-                "at_extreme_pct": round(float(maj_top_arr[i]), 1),
-                "full_bar_pct": round(float(maj_top_arr[i]), 1),
-                "high": round(float(row_i["high"]), 2),
-                "low": round(float(row_i["low"]), 2),
-                "close": round(float(row_i["close"]), 2),
-                "intrabar_trigger_price": plan_i["entry_price"],
-                "trigger_prices_by_thr": {str(thr_k): plan_i["entry_price"] for thr_k in range(20, 86, 5)},
+                "prob_pct": prob_v,
+                "at_extreme_pct": prob_v,
+                "full_bar_pct": prob_v,
+                "high": hi_val,
+                "low": lo_val,
+                "close": cl_val,
+                "intrabar_trigger_price": det_px,
+                "trigger_prices_by_thr": {str(thr_k): det_px for thr_k in range(20, 86, 5)},
                 "trade_plan": plan_i,
             })
 
@@ -2860,24 +4099,120 @@ def _build_nq_intraday_chart_payload(
             plan_i = nq_ml_engine.compute_nq_trade_plan(
                 row_i, tf=tf, is_high_pivot=False, horizon_k=horizon_k, symbol=part_a_id, use_wickless=is_wickless
             )
+            prob_v = round(float(maj_bot_arr[i]), 1)
+            t_badge = "Touch" if is_wickless else f"Close {close_time_str}"
+            det_px = lo_val if is_wickless else cl_val
             plan_i["bar_time"] = t_str
             plan_i["bar_timestamp"] = t_sec
+            plan_i["time_badge"] = t_badge
+            plan_i["entry_px"] = det_px
+
             maj_dt_low_events.append({
                 "date": t_sec,
                 "time_str": t_str,
+                "time_badge": t_badge,
+                "earliest_time": t_badge,
+                "earliest_price": det_px,
+                "extreme_price": lo_val,
+                "touch_time": "Touch",
+                "touch_price": lo_val,
+                "reversal_time": f"Close {close_time_str}",
+                "reversal_price": cl_val,
                 "type": "maj_dt_low",
                 "timeframe": tf,
                 "is_active_plan": False,
                 "is_wickless": is_wickless,
-                "prob_pct": round(float(maj_bot_arr[i]), 1),
-                "at_extreme_pct": round(float(maj_bot_arr[i]), 1),
-                "full_bar_pct": round(float(maj_bot_arr[i]), 1),
-                "high": round(float(row_i["high"]), 2),
-                "low": round(float(row_i["low"]), 2),
-                "close": round(float(row_i["close"]), 2),
-                "intrabar_trigger_price": plan_i["entry_price"],
-                "trigger_prices_by_thr": {str(thr_k): plan_i["entry_price"] for thr_k in range(20, 86, 5)},
+                "prob_pct": prob_v,
+                "at_extreme_pct": prob_v,
+                "full_bar_pct": prob_v,
+                "high": hi_val,
+                "low": lo_val,
+                "close": cl_val,
+                "intrabar_trigger_price": det_px,
+                "trigger_prices_by_thr": {str(thr_k): det_px for thr_k in range(20, 86, 5)},
                 "trade_plan": plan_i,
+            })
+
+        if hl_arr[i] >= 20.0:
+            prob_v = round(float(hl_arr[i]), 1)
+            t_touch_str_lo = None
+            if df_5m_tail is not None and not df_5m_tail.empty:
+                sub_5m_b = df_5m_tail.loc[idx_i : close_dt - pd.Timedelta(seconds=1)]
+                if not sub_5m_b.empty:
+                    idx_touch = sub_5m_b["low"].idxmin()
+                    t_touch_str_lo = idx_touch.strftime("%H:%M ET")
+            if not t_touch_str_lo:
+                frac = float(row_i.get("m1_low_time_frac", 0.0))
+                min_off = int(round(frac * (bar_delta.total_seconds() / 60.0)))
+                t_touch_dt = idx_i + pd.Timedelta(minutes=min_off)
+                t_touch_str_lo = t_touch_dt.strftime("%H:%M ET")
+
+            t_badge = f"Touch {t_touch_str_lo}" if is_wickless else f"Close {close_time_str}"
+            det_px = lo_val
+            hl_floor_events.append({
+                "date": t_sec,
+                "time_str": t_str,
+                "time_badge": t_badge,
+                "earliest_time": t_touch_str_lo if is_wickless else close_time_str,
+                "earliest_price": det_px,
+                "extreme_price": lo_val,
+                "touch_time": f"Touch {t_touch_str_lo}",
+                "touch_price": lo_val,
+                "reversal_time": f"Close {close_time_str}",
+                "reversal_price": cl_val,
+                "type": "hl_floor",
+                "timeframe": tf,
+                "is_active_plan": False,
+                "is_wickless": is_wickless,
+                "prob_pct": prob_v,
+                "at_extreme_pct": round(float(row_i.get("prob_hl_floor_extreme", 0.0)) * 100.0, 1),
+                "full_bar_pct": round(float(row_i.get("prob_hl_floor", 0.0)) * 100.0, 1),
+                "high": hi_val,
+                "low": lo_val,
+                "close": cl_val,
+                "intrabar_trigger_price": det_px,
+                "trigger_prices_by_thr": {str(thr_k): det_px for thr_k in range(20, 86, 5)},
+            })
+
+        if ll_arr[i] >= 20.0:
+            prob_v = round(float(ll_arr[i]), 1)
+            t_touch_str_hi = None
+            if df_5m_tail is not None and not df_5m_tail.empty:
+                sub_5m_b = df_5m_tail.loc[idx_i : close_dt - pd.Timedelta(seconds=1)]
+                if not sub_5m_b.empty:
+                    idx_touch = sub_5m_b["high"].idxmax()
+                    t_touch_str_hi = idx_touch.strftime("%H:%M ET")
+            if not t_touch_str_hi:
+                frac = float(row_i.get("m1_high_time_frac", 0.0))
+                min_off = int(round(frac * (bar_delta.total_seconds() / 60.0)))
+                t_touch_dt = idx_i + pd.Timedelta(minutes=min_off)
+                t_touch_str_hi = t_touch_dt.strftime("%H:%M ET")
+
+            t_badge = f"Touch {t_touch_str_hi}" if is_wickless else f"Close {close_time_str}"
+            det_px = hi_val
+            ll_ceiling_events.append({
+                "date": t_sec,
+                "time_str": t_str,
+                "time_badge": t_badge,
+                "earliest_time": t_touch_str_hi if is_wickless else close_time_str,
+                "earliest_price": det_px,
+                "extreme_price": hi_val,
+                "touch_time": f"Touch {t_touch_str_hi}",
+                "touch_price": hi_val,
+                "reversal_time": f"Close {close_time_str}",
+                "reversal_price": cl_val,
+                "type": "ll_ceiling",
+                "timeframe": tf,
+                "is_active_plan": False,
+                "is_wickless": is_wickless,
+                "prob_pct": prob_v,
+                "at_extreme_pct": round(float(row_i.get("prob_ll_ceiling_extreme", 0.0)) * 100.0, 1),
+                "full_bar_pct": round(float(row_i.get("prob_ll_ceiling", 0.0)) * 100.0, 1),
+                "high": hi_val,
+                "low": lo_val,
+                "close": cl_val,
+                "intrabar_trigger_price": det_px,
+                "trigger_prices_by_thr": {str(thr_k): det_px for thr_k in range(20, 86, 5)},
             })
 
     last_r = df_view.iloc[-1]
@@ -2891,11 +4226,16 @@ def _build_nq_intraday_chart_payload(
     peak5_maj_top = round(float(df_view[maj_top_col].tail(8).max() if maj_top_col in df_view.columns else 0.0) * 100.0, 1)
     peak5_maj_bot = round(float(df_view[maj_bot_col].tail(8).max() if maj_bot_col in df_view.columns else 0.0) * 100.0, 1)
 
+    curr_hl_floor = round(float(last_r.get(hl_col, 0.0)) * 100.0, 1)
+    curr_ll_ceil = round(float(last_r.get(ll_col, 0.0)) * 100.0, 1)
+    peak5_hl_floor = round(float(df_view[hl_col].tail(8).max() if hl_col in df_view.columns else 0.0) * 100.0, 1)
+    peak5_ll_ceil = round(float(df_view[ll_col].tail(8).max() if ll_col in df_view.columns else 0.0) * 100.0, 1)
+
     is_ut_now = float(last_r["close"]) >= float(last_r.get("sma50_px", last_r["close"]))
     default_atr = 0.25 if sym_root == "CL" else (120.0 if sym_root == "BTC" else (5.0 if sym_root == "GC" else (0.20 if sym_root == "SI" else 25.0)))
 
     exhaustion_data = {
-        "model_ver": f"{sym_root.lower()}_{tf}_wickless" if is_wickless else f"{sym_root.lower()}_{tf}",
+        "model_ver": "trendlab" if is_trendlab else (f"{sym_root.lower()}_{tf}_wickless" if is_wickless else f"{sym_root.lower()}_{tf}"),
         "is_wickless": is_wickless,
         "model_mode": "wickless" if is_wickless else "current",
         "is_nq_intraday": True,
@@ -2917,6 +4257,8 @@ def _build_nq_intraday_chart_payload(
             "dt_low": curr_lo,
             "maj_ut_top": curr_maj_top,
             "maj_dt_low": curr_maj_bot,
+            "hl_floor": curr_hl_floor,
+            "ll_ceiling": curr_ll_ceil,
         },
         "pivots_5d_peak": {
             "ut_high": peak5_hi,
@@ -2925,6 +4267,8 @@ def _build_nq_intraday_chart_payload(
             "dt_low": peak5_lo,
             "maj_ut_top": peak5_maj_top,
             "maj_dt_low": peak5_maj_bot,
+            "hl_floor": peak5_hl_floor,
+            "ll_ceiling": peak5_ll_ceil,
         },
         "status": "climax" if peak5_hi >= 50.0 else ("pivot_low" if peak5_lo >= 50.0 else "healthy"),
         "action_label": active_plan.get("trade_plan_text", f"{sym_root} [{tf.upper()}] Intraday Pivot Monitor"),
@@ -2953,6 +4297,8 @@ def _build_nq_intraday_chart_payload(
         "dt_low_events": [],
         "maj_ut_top_events": maj_ut_top_events,
         "maj_dt_low_events": maj_dt_low_events,
+        "hl_floor_events": hl_floor_events,
+        "ll_ceiling_events": ll_ceiling_events,
         "active_trade_plan": active_plan,
         "series": series_data,
     }
@@ -3120,7 +4466,10 @@ def api_chart():
         "1y": 255,
         "2y": 510,
         "5y": 1260,
+        "10y": 2520,
+        "max": len(df_ind),
         "full": len(df_ind),
+        "all": len(df_ind),
     }
     max_bars = window_bars_map.get(history_window, 510)
     if len(df_ind) > max_bars:
@@ -3218,11 +4567,13 @@ def api_chart():
     active_trade_plan = None
     if not is_ratio and nq_ml_engine.is_intraday_futures_symbol(part_a_id):
         try:
+            is_wl = (model_ver == "wickless") or bool(_TWS_STATUS.get("use_wickless", True))
             nq_intraday_summary = nq_ml_engine.evaluate_nq_realtime_multi_tf(
                 live_bar=meta_a.get("developing_bar"),
                 threshold_pct=50.0,
                 horizon_k=horizon_k,
                 symbol=part_a_id,
+                use_wickless=is_wl,
             )
             active_trade_plan = nq_intraday_summary.get("best_trade_plan")
         except Exception:
@@ -3235,6 +4586,39 @@ def api_chart():
             latest_catalyst = ep_catalyst_enricher.get_catalyst(meta_a["key"], ep_events_a[-1]["date"]) or {}
         except Exception:
             latest_catalyst = {}
+
+    # Volatility Contractions detection (DCLadderKernelV7)
+    contractions_payload = None
+    if meta_a.get("type") == "stock" and not is_ratio:
+        try:
+            stock_contraction = dc_contractions.scan_stock_contraction(df_a)
+            df_eval = df_a.tail(300) if len(df_a) > 300 else df_a
+            pivs_raw, atr_raw, dev_raw = dc_contractions.compute_dc_pivots(df_eval)
+            patterns_all = dc_contractions.evaluate_contractions(df_eval, pivs_raw, atr_raw, max_age_bars=35)
+            contractions_payload = {
+                "active": stock_contraction,
+                "patterns": [
+                    {
+                        "type_code": p.type_code,
+                        "type_name": p.type_name,
+                        "age_bars": p.age_bars,
+                        "conf_date": p.conf_date,
+                        "max_ratio": p.max_ratio,
+                        "r_same": p.r_same,
+                        "r_opp": p.r_opp,
+                        "detail": p.detail,
+                        "box": {"start_date": p.box_start_date, "end_date": p.box_end_date, "top": p.box_top, "bottom": p.box_bottom},
+                        "is_active": p.is_active,
+                        "pivots": p.pivots,
+                    }
+                    for p in patterns_all[:5]
+                ],
+                "pivots": [{"bar": p.bar, "date": p.date, "price": p.price, "is_high": p.is_high, "conf_bar": p.conf_bar} for p in pivs_raw[-30:]],
+                "dev_swing": dev_raw,
+            }
+        except Exception as e:
+            logger.warning(f"Error computing contractions in api_chart: {e}")
+            contractions_payload = None
 
     return jsonify({
         "asset": chart_meta,
@@ -3264,6 +4648,7 @@ def api_chart():
         "rs_line": rs_line_data,
         "ep_events": ep_events_a,
         "exhaustion": exhaustion_data,
+        "contractions": contractions_payload,
         "nq_intraday": nq_intraday_summary,
         "active_trade_plan": active_trade_plan,
         "catalyst": latest_catalyst,
@@ -3671,12 +5056,35 @@ def _poll_tws_developing_bars(
                     except Exception:
                         _TWS_NO_HIST_SYMS.add(s)
 
-                cur_px = live_px or ext_close or p_close_prev or mid
+                is_fut_sym = bool(s in _FUT_EXCH_MAP or "=" in s or nq_ml_engine.is_intraday_futures_symbol(s))
+                fut_mkt_open = True
+                if is_fut_sym:
+                    fut_mkt_open, _ = nq_ml_engine.is_futures_market_open(s)
+
+                if is_fut_sym:
+                    # For futures, NEVER use previous day settlement (p_close_prev) as current developing price!
+                    cur_px = live_px or ext_close or mid
+                    if not cur_px:
+                        tail_p = ROOT / "data" / "bars_15m" / f"{s}.parquet"
+                        if tail_p.exists():
+                            try:
+                                df_t = pd.read_parquet(tail_p)
+                                if not df_t.empty:
+                                    cur_px = float(df_t["close"].iloc[-1])
+                            except Exception:
+                                pass
+                else:
+                    cur_px = live_px or ext_close or p_close_prev or mid
+
                 if not cur_px:
                     continue
 
                 has_rth_open = bool(p_open is not None)
-                if has_rth_open:
+                if is_fut_sym and not fut_mkt_open:
+                    o_px = ext_open if ext_open else cur_px
+                    h_px = ext_high if ext_high else cur_px
+                    l_px = ext_low if ext_low else cur_px
+                elif has_rth_open:
                     o_px = p_open
                     h_px = max([x for x in (p_high, o_px, cur_px) if x is not None])
                     l_px = min([x for x in (p_low, o_px, cur_px) if x is not None])
@@ -3705,6 +5113,7 @@ def _poll_tws_developing_bars(
                     "prev_close": round(float(p_close_prev), 4) if p_close_prev else None,
                     "volume": round(float(vol_sh), 0),
                     "has_rth_open": has_rth_open,
+                    "is_live_tick": bool(live_px is not None and (not is_fut_sym or fut_mkt_open)),
                     "source": f"TWS:{connected_port}",
                     "updated_at": dt.datetime.now(ZoneInfo("America/New_York")).strftime("%H:%M:%S ET"),
                 }
@@ -3758,9 +5167,10 @@ def _poll_tws_developing_bars(
                         if fut_rows:
                             df_5m_live = pd.DataFrame(fut_rows).set_index("datetime").sort_index()
                             df_5m_live = df_5m_live[~df_5m_live.index.duplicated(keep="last")]
+                            fut_open_sync, _ = nq_ml_engine.is_futures_market_open(fut_sym)
                             nq_ml_engine.sync_live_nq_intraday_bars(
                                 tws_5m_df=df_5m_live,
-                                live_bar=out_bars.get(fut_pair[0]) or out_bars.get(fut_pair[1]),
+                                live_bar=(out_bars.get(fut_pair[0]) or out_bars.get(fut_pair[1])) if fut_open_sync else None,
                                 persist_parquet=True,
                                 symbol=fut_sym,
                             )
@@ -3850,6 +5260,8 @@ def execute_portfolio_tws_poll_cycle(
     threshold: Optional[float] = None,
     thresholds_by_model: Optional[Dict[str, float]] = None,
     auto_threshold: bool = False,
+    use_wickless: Optional[bool] = None,
+    futures_model_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Executes one complete polling cycle for the Portfolio (or specified) watchlist:
     1. Loads historical daily candles from local datastore for all watchlist symbols (plus SPY & QQQ benchmarks).
@@ -3859,6 +5271,14 @@ def execute_portfolio_tws_poll_cycle(
     4. Emits real-time alerts whenever any ticker crosses its per-model or vol-adaptive ML threshold."""
     if threshold is not None:
         threshold_pct = float(threshold)
+    if use_wickless is None:
+        if futures_model_mode:
+            use_wickless = (str(futures_model_mode).lower().strip() == "wickless")
+        else:
+            with _TWS_LOCK:
+                use_wickless = bool(_TWS_STATUS.get("use_wickless", _TWS_STATUS.get("futures_model_mode") == "wickless"))
+    else:
+        use_wickless = bool(use_wickless)
     t0 = time.time()
     gid, gname, symbols = get_portfolio_watchlist_group(group_id)
     if simulate_tws_bars is not None:
@@ -4128,54 +5548,57 @@ def execute_portfolio_tws_poll_cycle(
             new_pivot_scores[sym] = piv_info
 
             # Check for any model crossing its specific threshold on today's developing bar
-            for meta_entry in _PIVOT_MODEL_META:
-                mk, _, mlbl, mcol, m_is_hi = meta_entry
-                p_val = scores_sym.get(mk, 0.0)
-                mk_thr = float(sym_thr_map.get(mk, threshold_pct))
-                if p_val >= mk_thr:
-                    alert_key = (sym, dev_b["date"], mk)
-                    with _TWS_LOCK:
-                        already_fired = alert_key in _TWS_ALERTED_KEYS
+            is_stale_bar = bool(dev_b.get("stale", False)) and (simulate_tws_bars is None)
+            if not is_stale_bar:
+                for meta_entry in _PIVOT_MODEL_META:
+                    mk, _, mlbl, mcol, m_is_hi = meta_entry
+                    p_val = scores_sym.get(mk, 0.0)
+                    mk_thr = float(sym_thr_map.get(mk, threshold_pct))
+                    if p_val >= mk_thr:
+                        alert_key = (sym, dev_b["date"], mk)
+                        with _TWS_LOCK:
+                            already_fired = alert_key in _TWS_ALERTED_KEYS
+                            if not already_fired:
+                                _TWS_ALERTED_KEYS.add(alert_key)
                         if not already_fired:
-                            _TWS_ALERTED_KEYS.add(alert_key)
-                    if not already_fired:
-                        extreme_px = dev_b["high"] if m_is_hi else dev_b["low"]
-                        thr_tag = f"{mk_thr:.0f}% Auto-Vol" if auto_threshold else f"{mk_thr:.0f}%"
-                        mk_at_ex = round(float(score_arrays[mk][1][idx_r]), 1)
-                        alert_obj = {
-                            "id": f"{sym}_{dev_b['date']}_{mk}_{int(time.time()*1000)}",
-                            "symbol": sym,
-                            "date": dev_b["date"],
-                            "bar_time": f"{dev_b['date']} {now_et_str}",
-                            "time_et": now_et_str,
-                            "timeframe": "1D",
-                            "timeframe_label": "1D",
-                            "model_key": mk,
-                            "pivot_type": mk,
-                            "model_label": mlbl,
-                            "pivot_label": mlbl,
-                            "color": mcol,
-                            "is_high_pivot": m_is_hi,
-                            "direction": "SHORT" if m_is_hi else "LONG",
-                            "prob_pct": p_val,
-                            "at_extreme_pct": mk_at_ex,
-                            "threshold_pct": mk_thr,
-                            "auto_threshold": bool(auto_threshold),
-                            "adr_pct": s_adr_pct,
-                            "current_price": dev_b["close"],
-                            "extreme_price": extreme_px,
-                            "bar_price": extreme_px,
-                            "open": dev_b["open"],
-                            "high": dev_b["high"],
-                            "low": dev_b["low"],
-                            "ret_1d": dev_b["ret_1d"],
-                            "source": dev_b["source"],
-                            "message": (
-                                f"🚨 [{dev_b['date']} {now_et_str}] {sym} Real-Time {mlbl} Detected ({p_val:.1f}% ≥ {thr_tag}) "
-                                f"| Developing {'High' if m_is_hi else 'Low'}: ${extreme_px:.2f} | Last: ${dev_b['close']:.2f} ({dev_b['ret_1d']:+.1f}%)"
-                            ),
-                        }
-                        new_alerts_this_cycle.append(alert_obj)
+                            extreme_px = dev_b["high"] if m_is_hi else dev_b["low"]
+                            thr_tag = f"{mk_thr:.0f}% Auto-Vol" if auto_threshold else f"{mk_thr:.0f}%"
+                            mk_at_ex = round(float(score_arrays[mk][1][idx_r]), 1)
+                            alert_obj = {
+                                "id": f"{sym}_{dev_b['date']}_{mk}_{int(time.time()*1000)}",
+                                "symbol": sym,
+                                "date": dev_b["date"],
+                                "bar_time": f"{dev_b['date']} {now_et_str}",
+                                "time_et": now_et_str,
+                                "timeframe": "1D",
+                                "timeframe_label": "1D",
+                                "model_key": mk,
+                                "pivot_type": mk,
+                                "model_label": mlbl,
+                                "pivot_label": mlbl,
+                                "color": mcol,
+                                "is_high_pivot": m_is_hi,
+                                "direction": "SHORT" if m_is_hi else "LONG",
+                                "prob_pct": p_val,
+                                "at_extreme_pct": mk_at_ex,
+                                "threshold_pct": mk_thr,
+                                "auto_threshold": bool(auto_threshold),
+                                "adr_pct": s_adr_pct,
+                                "current_price": dev_b["close"],
+                                "extreme_price": extreme_px,
+                                "bar_price": extreme_px,
+                                "open": dev_b["open"],
+                                "high": dev_b["high"],
+                                "low": dev_b["low"],
+                                "ret_1d": dev_b["ret_1d"],
+                                "source": dev_b["source"],
+                                "model_ver": model_ver,
+                                "message": (
+                                    f"🚨 [{dev_b['date']} {now_et_str}] {sym} Real-Time {mlbl} Detected ({p_val:.1f}% ≥ {thr_tag}) "
+                                    f"| Developing {'High' if m_is_hi else 'Low'}: ${extreme_px:.2f} | Last: ${dev_b['close']:.2f} ({dev_b['ret_1d']:+.1f}%)"
+                                ),
+                            }
+                            new_alerts_this_cycle.append(alert_obj)
 
             # For NQ=F / MNQ=F and GC=F / MGC=F: evaluate 15m, 1h, and 4h intraday pivot models & emit trade-plan alerts
             if nq_ml_engine.is_intraday_futures_symbol(sym):
@@ -4185,6 +5608,8 @@ def execute_portfolio_tws_poll_cycle(
                         threshold_pct=float(threshold_pct),
                         horizon_k=8,
                         symbol=sym,
+                        use_wickless=bool(use_wickless),
+                        enforce_market_hours=(simulate_tws_bars is None),
                     )
                     piv_info["nq_intraday"] = nq_rt
                     best_nq_plan = nq_rt.get("best_trade_plan")
@@ -4199,35 +5624,48 @@ def execute_portfolio_tws_poll_cycle(
                                 piv_info["Triggered"] = True
                                 piv_info["has_pivot"] = True
 
-                    for nq_al in nq_rt.get("alerts", []):
-                        nq_ak = (sym, str(nq_al.get("bar_time", dev_b["date"])), str(nq_al["model_key"]))
-                        with _TWS_LOCK:
-                            already_fired_nq = nq_ak in _TWS_ALERTED_KEYS
+                    fut_mkt_open_al, _ = nq_ml_engine.is_futures_market_open(sym)
+                    is_live_fut = (fut_mkt_open_al or simulate_tws_bars is not None) and not (bool(dev_b.get("stale", False)) and simulate_tws_bars is None)
+                    if is_live_fut:
+                        for nq_al in nq_rt.get("alerts", []):
+                            if not nq_al.get("is_live_bar_triggered", False):
+                                continue
+                            nq_ak = (sym, str(nq_al.get("bar_time", dev_b["date"])), str(nq_al.get("model_key", "")))
+                            with _TWS_LOCK:
+                                already_fired_nq = nq_ak in _TWS_ALERTED_KEYS
+                                if not already_fired_nq:
+                                    _TWS_ALERTED_KEYS.add(nq_ak)
                             if not already_fired_nq:
-                                _TWS_ALERTED_KEYS.add(nq_ak)
-                        if not already_fired_nq:
-                            nq_alert_obj = dict(nq_al)
-                            nq_alert_obj["id"] = f"{sym}_{nq_al['timeframe']}_{nq_al['direction']}_{int(time.time()*1000)}"
-                            nq_alert_obj["date"] = dev_b["date"]
-                            nq_alert_obj["bar_time"] = str(nq_al.get("bar_time") or f"{dev_b['date']} {now_et_str}")
-                            nq_alert_obj["time_et"] = now_et_str
-                            nq_alert_obj["open"] = dev_b["open"]
-                            nq_alert_obj["high"] = dev_b["high"]
-                            nq_alert_obj["low"] = dev_b["low"]
-                            nq_alert_obj["ret_1d"] = dev_b["ret_1d"]
-                            nq_alert_obj["source"] = dev_b["source"]
-                            new_alerts_this_cycle.append(nq_alert_obj)
+                                nq_alert_obj = dict(nq_al)
+                                nq_alert_obj["id"] = f"{sym}_{nq_al.get('timeframe')}_{nq_al.get('direction')}_{int(time.time()*1000)}"
+                                nq_alert_obj["date"] = dev_b["date"]
+                                nq_alert_obj["bar_time"] = str(nq_al.get("bar_time") or f"{dev_b['date']} {now_et_str}")
+                                nq_alert_obj["time_et"] = now_et_str
+                                nq_alert_obj["open"] = dev_b["open"]
+                                nq_alert_obj["high"] = dev_b["high"]
+                                nq_alert_obj["low"] = dev_b["low"]
+                                nq_alert_obj["ret_1d"] = dev_b["ret_1d"]
+                                nq_alert_obj["source"] = dev_b["source"]
+                                new_alerts_this_cycle.append(nq_alert_obj)
+                                if nq_al.get("is_wickless"):
+                                    tp = nq_al.get("trade_plan") or {}
+                                    log_futures_wickless_detection({
+                                        "symbol": sym,
+                                        "interval": nq_al.get("timeframe", "15m"),
+                                        "pivot_type": "WL High" if nq_al.get("is_high_pivot") else "WL Low",
+                                        "direction": nq_al.get("direction", "SHORT"),
+                                        "exact_detection_level": nq_al.get("trigger_price", nq_al.get("extreme_price", nq_al.get("entry_price"))),
+                                        "touch_time_et": nq_al.get("time_et", now_et_str),
+                                        "bar_time": nq_alert_obj["bar_time"],
+                                        "prob_pct": nq_al.get("prob_pct", 0.0),
+                                        "threshold_pct": threshold_pct,
+                                        "current_price": dev_b.get("close"),
+                                        "mfe_pts": tp.get("mfe_pts", tp.get("pred_mfe_pts")),
+                                        "mae_pts": tp.get("mae_pts", tp.get("pred_mae_pts")),
+                                        "source": "TWS Realtime Engine" if simulate_tws_bars is None else "UnitTest Simulated Detection",
+                                    })
                 except Exception:
                     pass
-
-    if new_alerts_this_cycle and simulate_tws_bars is None:
-        try:
-            import nq_auto_trader
-
-            for al_item in new_alerts_this_cycle:
-                nq_auto_trader.notify_new_realtime_pivot_alert(al_item)
-        except Exception:
-            pass
 
     duration_s = round(time.time() - t0, 2)
     active_set = set(symbols)
@@ -4288,6 +5726,8 @@ def execute_portfolio_tws_poll_cycle(
                 "trading_date": trading_date,
                 "auto_threshold": bool(auto_threshold),
                 "thresholds_by_model": dict(thresholds_by_model) if thresholds_by_model else None,
+                "use_wickless": bool(use_wickless),
+                "futures_model_mode": "wickless" if use_wickless else "current",
             }
         )
         enabled_now = bool(_TWS_POLLING_ENABLED)
@@ -4312,6 +5752,8 @@ def _tws_background_poller_loop() -> None:
             mver = str(_TWS_STATUS.get("model_ver", "v4"))
             thr_map = _TWS_STATUS.get("thresholds_by_model")
             auto_thr = bool(_TWS_STATUS.get("auto_threshold", False))
+            use_wl = bool(_TWS_STATUS.get("use_wickless", True))
+            fut_mode = str(_TWS_STATUS.get("futures_model_mode", "wickless"))
         if not enabled:
             _TWS_WAKE_EVENT.wait(timeout=2.0)
             _TWS_WAKE_EVENT.clear()
@@ -4324,6 +5766,8 @@ def _tws_background_poller_loop() -> None:
                 model_ver=mver,
                 thresholds_by_model=thr_map,
                 auto_threshold=auto_thr,
+                use_wickless=use_wl,
+                futures_model_mode=fut_mode,
             )
             wait_s = compute_tws_poll_interval(
                 int(res["status"].get("watchlist_size", 28)),
@@ -4361,6 +5805,14 @@ def api_tws_live_poll():
         if isinstance(raw_thr_map, dict) and raw_thr_map:
             thr_map = {str(k): float(v) for k, v in raw_thr_map.items() if v is not None}
         auto_thr = bool(body.get("auto_threshold", False))
+        fut_mode = body.get("futures_model_mode")
+        use_wl = body.get("use_wickless")
+        if fut_mode is not None:
+            fut_mode = str(fut_mode).lower().strip()
+            use_wl = (fut_mode == "wickless")
+        elif use_wl is not None:
+            use_wl = bool(use_wl)
+            fut_mode = "wickless" if use_wl else "current"
 
         if action == "clear_alerts":
             with _TWS_LOCK:
@@ -4382,7 +5834,7 @@ def api_tws_live_poll():
             )
 
         if action in ("toggle", "set"):
-            enabled = bool(body.get("enabled", not _TWS_POLLING_ENABLED))
+            enabled = bool(body.get("enabled", _TWS_POLLING_ENABLED if action == "set" else not _TWS_POLLING_ENABLED))
             with _TWS_LOCK:
                 _TWS_POLLING_ENABLED = enabled
                 _TWS_STATUS["enabled"] = enabled
@@ -4390,12 +5842,26 @@ def api_tws_live_poll():
                 _TWS_STATUS["model_ver"] = model_ver
                 _TWS_STATUS["thresholds_by_model"] = thr_map
                 _TWS_STATUS["auto_threshold"] = auto_thr
+                if use_wl is not None:
+                    _TWS_STATUS["use_wickless"] = use_wl
+                    _TWS_STATUS["futures_model_mode"] = fut_mode
                 if group_id:
                     _TWS_STATUS["watchlist_id"] = group_id
                 if not enabled:
                     _TWS_STATUS["source"] = "off"
                     _TWS_STATUS["connected"] = False
                     _TWS_STATUS["tws_connected"] = False
+
+            if action == "set":
+                _TWS_WAKE_EVENT.set()
+                with _TWS_LOCK:
+                    return jsonify({
+                        "enabled": bool(_TWS_POLLING_ENABLED),
+                        "status": dict(_TWS_STATUS),
+                        "developing_bars": dict(_TWS_PORTFOLIO_DEV_BARS),
+                        "pivot_scores": dict(_TWS_PIVOT_SCORES),
+                        "alerts": list(_TWS_ALERTS[-30:]),
+                    })
 
             if enabled:
                 _ensure_tws_thread_started()
@@ -4406,6 +5872,8 @@ def api_tws_live_poll():
                         model_ver=model_ver,
                         thresholds_by_model=thr_map,
                         auto_threshold=auto_thr,
+                        use_wickless=use_wl,
+                        futures_model_mode=fut_mode,
                     )
                     return jsonify(cycle_res)
                 else:
@@ -4420,6 +5888,9 @@ def api_tws_live_poll():
                 _TWS_STATUS["model_ver"] = model_ver
                 _TWS_STATUS["thresholds_by_model"] = thr_map
                 _TWS_STATUS["auto_threshold"] = auto_thr
+                if use_wl is not None:
+                    _TWS_STATUS["use_wickless"] = use_wl
+                    _TWS_STATUS["futures_model_mode"] = fut_mode
                 if group_id:
                     _TWS_STATUS["watchlist_id"] = group_id
             if not _TWS_POLL_EXEC_LOCK.locked():
@@ -4429,6 +5900,8 @@ def api_tws_live_poll():
                     model_ver=model_ver,
                     thresholds_by_model=thr_map,
                     auto_threshold=auto_thr,
+                    use_wickless=use_wl,
+                    futures_model_mode=fut_mode,
                 )
                 return jsonify(cycle_res)
             else:
@@ -4454,87 +5927,61 @@ def api_tws_live_poll():
 
 @app.route("/api/nq_auto_trader", methods=["GET", "POST"])
 def api_nq_auto_trader():
-    """GET returns current 15m 2-MNQ Auto-Trader & Watchdog state and config.
-    POST updates config (`toggle`, `update_config`), runs a watchdog cycle (`run_watchdog`),
-    or sends a test Gmail notification (`test_email`)."""
-    import nq_auto_trader
+    """Auto-trader execution is disabled and removed from the 8789 app."""
+    return jsonify({
+        "ok": True,
+        "status": {
+            "enabled": False,
+            "live_mode": False,
+            "message": "Auto trader removed from 8789 app",
+            "live_net_pos": 0,
+            "mgc_live_net_pos": 0,
+        },
+    })
 
-    nq_auto_trader.ensure_auto_trader_daemon_started()
+
+@app.route("/api/chart_settings", methods=["GET", "POST"])
+def api_chart_settings():
+    """GET returns persistent chart settings; POST saves updated settings."""
     if request.method == "POST":
         body = request.get_json(force=True) or {}
-        act = str(body.get("action", "update_config"))
-        if act in ("toggle", "update_config"):
-            updates = {}
-            for k in (
-                "enabled",
-                "mgc_enabled",
-                "min_prob_pct",
-                "min_pred_ratio",
-                "min_rr_target1",
-                "contracts",
-                "mgc_contracts",
-                "gmail_enabled",
-                "pivot_email_alerts_enabled",
-                "pivot_email_tickers",
-                "pivot_email_timeframes",
-                "gmail_to",
-                "gmail_user",
-                "gmail_app_password",
-            ):
-                if k in body:
-                    updates[k] = body[k]
-            cfg = nq_auto_trader.save_auto_trader_config(updates)
-            if cfg.get("enabled") or cfg.get("mgc_enabled"):
-                nq_auto_trader.run_watchdog_and_execution_cycle()
-            return jsonify(nq_auto_trader.get_auto_trader_status())
-        if act == "run_watchdog":
-            nq_auto_trader.run_watchdog_and_execution_cycle(force_enabled=True, force_mgc_enabled=True)
-            return jsonify(nq_auto_trader.get_auto_trader_status())
-        if act in ("test_email", "test_pivot_email"):
-            cfg = nq_auto_trader.load_auto_trader_config()
-            if body.get("gmail_to"):
-                cfg["gmail_to"] = body["gmail_to"]
-            if body.get("gmail_user"):
-                cfg["gmail_user"] = body["gmail_user"]
-            if body.get("gmail_app_password") and body["gmail_app_password"] != "********":
-                cfg["gmail_app_password"] = body["gmail_app_password"]
-                nq_auto_trader.save_auto_trader_config(
-                    {
-                        "gmail_to": cfg["gmail_to"],
-                        "gmail_user": cfg["gmail_user"],
-                        "gmail_app_password": cfg["gmail_app_password"],
-                    }
-                )
-            res_em = nq_auto_trader.send_realtime_pivot_alert_gmail(
-                {
-                    "symbol": "MNQ=F",
-                    "timeframe": "15m",
-                    "timeframe_label": "15m",
-                    "direction": "SHORT",
-                    "is_high_pivot": True,
-                    "entry_price": 29859.50,
-                    "extreme_price": 29864.00,
-                    "atr_pts": 48.0,
-                    "stop_price": 29917.00,
-                    "target1_price": 29768.25,
-                    "target2_price": 29705.00,
-                    "pred_mfe_atr": 1.85,
-                    "pred_mfe_q70_atr": 2.65,
-                    "pred_mae_atr": 0.92,
-                    "pred_mae_q75_atr": 1.18,
-                    "prob_pct": 61.5,
-                    "at_extreme_pct": 58.4,
-                    "pred_ratio": 2.01,
-                    "bar_time": "15m Real-Time Pivot Test Notification",
-                },
-                cfg=cfg,
-                is_test=True,
-            )
-            status_obj = nq_auto_trader.get_auto_trader_status()
-            status_obj["test_email_result"] = res_em
-            return jsonify(status_obj)
+        saved = save_watchlist_chart_settings(body)
+        return jsonify({"ok": True, "settings": saved})
+    return jsonify({"ok": True, "settings": load_watchlist_chart_settings()})
 
-    return jsonify(nq_auto_trader.get_auto_trader_status())
+
+@app.route("/api/record_futures_wickless_detection", methods=["POST"])
+def api_record_futures_wickless_detection():
+    """Documents an exact real-time wickless pivot detection to file with exact timestamps and price level."""
+    body = request.get_json(force=True) or {}
+    res = log_futures_wickless_detection(body)
+    return jsonify(res)
+
+
+@app.route("/api/futures_wickless_detections", methods=["GET"])
+def api_futures_wickless_detections():
+    """Returns recently documented real-time futures wickless pivot detections from data/futures_wickless_pivot_detections.csv."""
+    limit = int(request.args.get("limit", 100))
+    detections: List[Dict[str, Any]] = []
+    target_csv, target_txt = _get_active_wickless_paths()
+    if target_csv.exists():
+        try:
+            with open(target_csv, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    # In production view, strictly filter out any test rows
+                    if not _is_test_environment() and "unittest" in str(row.get("source", "")).lower():
+                        continue
+                    detections.append(dict(row))
+        except Exception as e:
+            logger.warning(f"Could not read futures wickless detections CSV: {e}")
+    return jsonify({
+        "status": "ok",
+        "file_csv": str(target_csv),
+        "file_log": str(target_txt),
+        "total_count": len(detections),
+        "detections": list(reversed(detections[-limit:])),
+    })
 
 
 
@@ -4550,6 +5997,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EP Universal Chart Viewer, Ratio Analyzer & Watchlist Studio</title>
 <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+<script>window.SERVER_CHART_SETTINGS = __INITIAL_SETTINGS_PLACEHOLDER__;</script>
 <style>
   :root {
     --bg: #080b11;
@@ -4863,6 +6311,47 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-color: var(--accent);
   }
 
+  .perf-filter-btn {
+    background: #111827;
+    border: 1px solid #1f293d;
+    color: #94a3b8;
+    padding: 3px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .perf-filter-btn:hover {
+    color: #fff;
+    border-color: #38bdf8;
+  }
+  .perf-filter-btn.active {
+    background: #1e293b;
+    border-color: #38bdf8;
+    color: #38bdf8;
+  }
+  .sort-chip {
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    color: #64748b;
+    padding: 2px 5px;
+    border-radius: 3px;
+    font-size: 9.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .sort-chip:hover {
+    color: #cbd5e1;
+    border-color: #334155;
+  }
+  .sort-chip.active {
+    background: #1e293b;
+    border-color: #f59e0b;
+    color: #fbbf24;
+  }
+
   /* Watchlist & Explorer Item List */
   .item-list {
     flex: 1;
@@ -4994,15 +6483,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   @media (max-width: 1450px) {
-    #tf_5y, #tf_full { display: none !important; }
-    .chart-main-name { max-width: 80px; }
+    .chart-main-name { max-width: 100px; }
   }
   @media (max-width: 1300px) {
-    #tf_6m, #tf_2y { display: none !important; }
-    .chart-main-name { display: none !important; }
+    .chart-main-name { max-width: 60px; }
   }
-  @media (max-width: 1100px) {
-    #tf_3m, #tf_1y { display: none !important; }
+  @media (max-width: 1150px) {
+    .chart-main-name { display: none !important; }
+    .chart-controls-right { gap: 2px; }
+    .tf-btn { padding: 2px 4px !important; font-size: 9.5px !important; }
+    .btn { padding: 3px 6px !important; font-size: 11px !important; }
   }
   .tf-btn {
     background: #121a29;
@@ -5013,6 +6503,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-size: 10px;
     font-weight: 700;
     cursor: pointer;
+    white-space: nowrap;
   }
   .tf-btn.active, .tf-btn:hover {
     background: #1e2f4d;
@@ -5241,6 +6732,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     outline: none;
     border-color: var(--accent);
   }
+  .wickless-toast {
+    animation: slideInWickless 0.25s ease-out;
+  }
+  .wickless-toast:hover {
+    filter: brightness(1.15);
+  }
+  @keyframes slideInWickless {
+    from { opacity: 0; transform: translateY(16px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
 </style>
 </head>
 <body>
@@ -5357,16 +6858,115 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- UNIVERSE EXPLORER VIEW (STOCKS / SPDR ETFs / SECTORS / THEMES) -->
     <div id="view_explorer" style="display:none; flex-direction:column; flex:1; overflow:hidden;">
-      <div class="explorer-subtabs">
-        <div class="sub-tab active" id="ex_tab_etf" onclick="switchExplorerCategory('etf')">SPDR / ETFs</div>
-        <div class="sub-tab" id="ex_tab_sector" onclick="switchExplorerCategory('sector')">Sectors (154)</div>
-        <div class="sub-tab" id="ex_tab_theme" onclick="switchExplorerCategory('theme')">Themes (187)</div>
-        <div class="sub-tab" id="ex_tab_stock" onclick="switchExplorerCategory('stock')">Stocks (6.2k)</div>
+      <div id="explorer_main_pane" style="display:flex; flex-direction:column; flex:1; overflow:hidden;">
+        <div class="explorer-subtabs">
+          <div class="sub-tab active" id="ex_tab_etf" onclick="switchExplorerCategory('etf')">SPDR / ETFs</div>
+          <div class="sub-tab" id="ex_tab_sector" onclick="switchExplorerCategory('sector')">Sectors (154)</div>
+          <div class="sub-tab" id="ex_tab_theme" onclick="switchExplorerCategory('theme')">Themes (187)</div>
+          <div class="sub-tab" id="ex_tab_stock" onclick="switchExplorerCategory('stock')">Stocks (<span id="stock_tab_count">Active</span>)</div>
+        </div>
+
+        <!-- Performance / Leaderboard Controls (for Sectors & Themes) -->
+        <div id="group_perf_controls" style="display:none; background:#090d16; border-bottom:1px solid var(--border); padding:6px 8px; flex-direction:column; gap:5px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
+            <div style="display:flex; gap:3px;">
+              <button class="perf-filter-btn active" id="btn_grp_view_leaderboard" onclick="setGroupViewFilter('leaderboard')">🏆 Leaderboard</button>
+              <button class="perf-filter-btn" id="btn_grp_view_emerging" onclick="setGroupViewFilter('emerging')" title="Top Emerging with score >= 65">🔥 Top Emerging</button>
+              <button class="perf-filter-btn" id="btn_grp_view_headwind" onclick="setGroupViewFilter('headwind')" title="Severe Headwinds / Vetoes">🚫 Headwinds</button>
+            </div>
+            <div style="font-size:10px; color:#94a3b8; font-weight:700;" id="grp_filter_count_label">154 Sectors</div>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
+            <div style="display:flex; align-items:center; gap:2px; font-size:10px; color:#94a3b8; flex-wrap:wrap;">
+              <span style="font-size:9.5px; font-weight:700; color:#64748b; margin-right:2px;">Sort:</span>
+              <button class="sort-chip active" id="sort_grp_score" onclick="setGroupSortKey('score')">Score</button>
+              <button class="sort-chip" id="sort_grp_ret_1d" onclick="setGroupSortKey('ret_1d')">1D %</button>
+              <button class="sort-chip" id="sort_grp_ret_1w" onclick="setGroupSortKey('ret_1w')">1W %</button>
+              <button class="sort-chip" id="sort_grp_ret_1m" onclick="setGroupSortKey('ret_1m')">1M %</button>
+              <button class="sort-chip" id="sort_grp_ret_3m" onclick="setGroupSortKey('ret_3m')">3M %</button>
+              <button class="sort-chip" id="sort_grp_ret_ytd" onclick="setGroupSortKey('ret_ytd')">YTD %</button>
+            </div>
+            <button class="icon-btn" id="btn_grp_sort_dir" onclick="toggleGroupSortDir()" style="width:20px; height:20px; font-size:10px; font-weight:800;" title="Toggle Ascending / Descending">▼</button>
+          </div>
+        </div>
+
+        <!-- Performance / Contraction Controls (for Stocks) -->
+        <div id="stock_perf_controls" style="display:none; background:#090d16; border-bottom:1px solid var(--border); padding:6px 8px; flex-direction:column; gap:5px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:4px; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:3px;">
+              <button class="perf-filter-btn" id="btn_stock_contracting" onclick="toggleStockContractionFilter()" title="Filter to stocks currently coiling tightly within contraction range (unbroken VCP / Coils)">⚡ Coiling Now</button>
+              <select id="sel_stock_contraction_type" onchange="onStockContractionTypeChange()" style="background:#131b2b; color:#cbd5e1; border:1px solid #26354d; padding:2px 5px; border-radius:4px; font-size:10px; display:none;">
+                <option value="all">All Types</option>
+                <option value="1">Type 1: Symmetrical VCP</option>
+                <option value="2">Type 2: Alternate Funnel</option>
+                <option value="3">Type 3: Ascending Coil</option>
+                <option value="4">Type 4: Descending Coil</option>
+                <option value="5">Type 5: Inside-Bar Coil</option>
+              </select>
+              <select id="sel_stock_contraction_ratio" onchange="onStockContractionRatioChange()" style="background:#131b2b; color:#cbd5e1; border:1px solid #26354d; padding:2px 5px; border-radius:4px; font-size:10px; display:none;">
+                <option value="0.85">Ratio ≤ 0.85x</option>
+                <option value="0.70">Ratio ≤ 0.70x</option>
+                <option value="0.50">Ratio ≤ 0.50x (50% Cut)</option>
+              </select>
+            </div>
+            <div style="font-size:10px; color:#94a3b8; font-weight:700;" id="stock_filter_count_label">1,802 Stocks</div>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
+            <div style="display:flex; align-items:center; gap:2px; font-size:10px; color:#94a3b8; flex-wrap:wrap;">
+              <span style="font-size:9.5px; font-weight:700; color:#64748b; margin-right:2px;">Sort:</span>
+              <button class="sort-chip active" id="sort_stk_rs_score" onclick="setStockSortKey('rs_score')">RS</button>
+              <button class="sort-chip" id="sort_stk_ret_1d" onclick="setStockSortKey('ret_1d')" title="1-Day Return %">1D %</button>
+              <button class="sort-chip" id="sort_stk_ret_3w" onclick="setStockSortKey('ret_3w')" title="3-Week (15 Sessions) Return %">3W %</button>
+              <button class="sort-chip" id="sort_stk_ret_3m" onclick="setStockSortKey('ret_3m')" title="3-Month Return %">3M %</button>
+              <div style="display:inline-flex; align-items:center; gap:2px;">
+                <button class="sort-chip" id="sort_stk_since_date" onclick="setStockSortKey('since_date')" title="Return Since Selected Date">Since</button>
+                <input type="date" id="input_stk_since_date" onchange="onSinceDateChanged(this.value)" style="display:none; background:#131b2b; color:#38bdf8; border:1px solid #26354d; padding:1px 3px; border-radius:3px; font-size:9px; height:18px; outline:none; cursor:pointer;" title="Choose baseline date">
+              </div>
+              <button class="sort-chip" id="sort_stk_max_ratio" onclick="setStockSortKey('max_ratio')" title="Contraction Ratio (Tightest First)">Ratio</button>
+              <button class="sort-chip" id="sort_stk_age_bars" onclick="setStockSortKey('age_bars')" title="Age (Freshest First)">Age</button>
+              <button class="sort-chip" id="sort_stk_adr_pct" onclick="setStockSortKey('adr_pct')">ATR %</button>
+            </div>
+            <button class="icon-btn" id="btn_stk_sort_dir" onclick="toggleStockSortDir()" style="width:20px; height:20px; font-size:10px; font-weight:800;" title="Toggle Ascending / Descending">▼</button>
+          </div>
+        </div>
+
+        <div class="search-box">
+          <input type="text" id="explorer_search" class="search-input" placeholder="Search ticker, SPDR (XBI), sector, or theme..." oninput="onExplorerSearch()">
+        </div>
+        <div class="item-list" id="explorer_items_container"></div>
       </div>
-      <div class="search-box">
-        <input type="text" id="explorer_search" class="search-input" placeholder="Search ticker, SPDR (XBI), sector, or theme..." oninput="onExplorerSearch()">
+
+      <!-- Constituent Stocks Drill-Down View -->
+      <div id="explorer_drilldown_pane" style="display:none; flex-direction:column; flex:1; overflow:hidden; background:#070b12;">
+        <div style="padding:8px 10px; background:#0c121e; border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:6px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+            <button class="btn" onclick="closeExplorerDrilldown()" style="padding:3px 8px; font-size:11px; font-weight:700; color:#38bdf8; background:#162236; border:1px solid rgba(56,189,248,0.4);">← Back</button>
+            <div style="flex:1; min-width:0; text-align:center;">
+              <div id="dd_title" style="font-size:13px; font-weight:800; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Theme Name</div>
+              <div id="dd_subtitle" style="font-size:10px; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Loading...</div>
+            </div>
+            <button class="btn" id="btn_dd_chart" style="padding:3px 8px; font-size:11px; font-weight:700; color:#34d399; background:#064e3b; border:1px solid rgba(52,211,153,0.4);" title="View Synthetic Candlestick Index Chart for this Group">📊 Chart</button>
+          </div>
+          <!-- Constituent stock sort bar -->
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:4px; font-size:10px;">
+            <div style="display:flex; align-items:center; gap:2px; flex-wrap:wrap;">
+              <span style="color:#64748b; font-weight:700; margin-right:2px;">Sort:</span>
+              <button class="sort-chip active" id="dd_sort_w1" onclick="setDdSortKey('w1')">1W %</button>
+              <button class="sort-chip" id="dd_sort_d1" onclick="setDdSortKey('d1')">1D %</button>
+              <button class="sort-chip" id="dd_sort_m1" onclick="setDdSortKey('m1')">1M %</button>
+              <button class="sort-chip" id="dd_sort_m3" onclick="setDdSortKey('m3')">3M %</button>
+              <button class="sort-chip" id="dd_sort_ytd" onclick="setDdSortKey('ytd')">YTD %</button>
+              <button class="sort-chip" id="dd_sort_price" onclick="setDdSortKey('price')">Price</button>
+              <button class="sort-chip" id="dd_sort_dvol_m" onclick="setDdSortKey('dvol_m')">$Vol</button>
+              <button class="sort-chip" id="dd_sort_adr_pct" onclick="setDdSortKey('adr_pct')" title="Daily 20-Day ATR %">ATR%</button>
+              <button class="sort-chip" id="dd_sort_ext_sma50_adr" onclick="setDdSortKey('ext_sma50_adr')" title="50MA ATR Multiple">50MA Ext</button>
+            </div>
+            <button class="icon-btn" id="btn_dd_sort_dir" onclick="toggleDdSortDir()" style="width:20px; height:20px; font-size:10px; font-weight:800;">▼</button>
+          </div>
+          <input type="text" id="dd_search_input" class="search-input" placeholder="Filter constituent stocks by symbol..." oninput="renderDrilldownStocks()">
+        </div>
+        <div class="item-list" id="dd_stocks_container" style="flex:1; overflow-y:auto;"></div>
       </div>
-      <div class="item-list" id="explorer_items_container"></div>
     </div>
 
     <!-- REAL-TIME ML PIVOT ALERTS VIEW -->
@@ -5379,6 +6979,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
           <div style="display:flex; align-items:center; gap:4px;">
             <button class="btn" id="btn_alerts_tab_audio" onclick="toggleTwsAlertAudio()" style="padding:2px 7px; font-size:10px;" title="Toggle Audio Chime">🔊 Audio ON</button>
+            <button class="btn" onclick="testSpecialWicklessSound()" style="padding:2px 7px; font-size:10px; color:#fbbf24; border:1px solid rgba(245,158,11,0.4);" title="Test Real-Time Wickless Pivot Audio Chime">🎵 Test WL Sound</button>
+            <button class="btn" onclick="openWicklessLogModal()" style="padding:2px 7px; font-size:10px; color:#38bdf8; border:1px solid rgba(56,189,248,0.4);" title="View Documented Detections Log (CSV)">📁 WL Log</button>
             <button class="btn" onclick="clearTwsPivotAlerts()" style="padding:2px 7px; font-size:10px; color:#fca5a5;" title="Clear all alerts">✕ Clear</button>
           </div>
         </div>
@@ -5410,7 +7012,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <span class="chart-main-name" id="hdr_asset_name">SPDR S&P 500 ETF Trust</span>
         <span id="hdr_ep_count_badge" style="display:none; background:rgba(16,185,129,0.18); color:#34d399; border:1px solid rgba(16,185,129,0.4); padding:2px 6px; border-radius:4px; font-size:10px; font-weight:700;"></span>
         <span id="hdr_climax_badge" style="display:none; padding:2px 7px; border-radius:4px; font-size:10px; font-weight:800;"></span>
+        <span id="hdr_contraction_badge" style="display:none; padding:2px 7px; border-radius:4px; font-size:10px; font-weight:800; cursor:help;"></span>
         <span id="hdr_dev_bar_badge" style="display:none; padding:2px 7px; border-radius:4px; font-size:10px; font-weight:800; background:rgba(56,189,248,0.16); color:#38bdf8; border:1px solid rgba(56,189,248,0.4);"></span>
+        <span id="hdr_ticker_atr_badge" style="display:none; padding:2px 7px; border-radius:4px; font-size:10px; font-weight:800; background:rgba(56,189,248,0.15); color:#38bdf8; border:1px solid rgba(56,189,248,0.4);" title="Daily ATR% and 50MA Extension"></span>
         <div class="ohlc-legend" id="ohlc_legend"></div>
       </div>
 
@@ -5431,12 +7035,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <!-- Timeframe History Buttons -->
-        <button class="tf-btn" id="tf_3m" onclick="setHistoryWindow('3m')">3M</button>
-        <button class="tf-btn" id="tf_6m" onclick="setHistoryWindow('6m')">6M</button>
-        <button class="tf-btn" id="tf_1y" onclick="setHistoryWindow('1y')">1Y</button>
-        <button class="tf-btn active" id="tf_2y" onclick="setHistoryWindow('2y')">2Y</button>
-        <button class="tf-btn" id="tf_5y" onclick="setHistoryWindow('5y')">5Y</button>
-        <button class="tf-btn" id="tf_full" onclick="setHistoryWindow('full')">MAX</button>
+        <button class="tf-btn" id="tf_3m" onclick="setHistoryWindow('3m')" title="3 Months">3M</button>
+        <button class="tf-btn" id="tf_6m" onclick="setHistoryWindow('6m')" title="6 Months">6M</button>
+        <button class="tf-btn" id="tf_1y" onclick="setHistoryWindow('1y')" title="1 Year">1Y</button>
+        <button class="tf-btn active" id="tf_2y" onclick="setHistoryWindow('2y')" title="2 Years">2Y</button>
+        <button class="tf-btn" id="tf_5y" onclick="setHistoryWindow('5y')" title="5 Years">5Y</button>
+        <button class="tf-btn" id="tf_10y" onclick="setHistoryWindow('10y')" title="10 Years">10Y</button>
+        <button class="tf-btn" id="tf_full" onclick="setHistoryWindow('full')" title="Full Available History (All Bars)">MAX</button>
 
         <button class="btn" onclick="resetChartZoom()" title="Fit chart to window">🎯 Fit</button>
         <button class="btn active" id="btn_settings_bar" onclick="toggleSettingsBar()" title="Toggle Indicators & Larsson Line settings">⚙️ Indicators</button>
@@ -5487,7 +7092,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <input type="number" id="cfg_sma_span_1" value="200" min="2" max="500" class="ma-span-input" onchange="onMaSpanChange()"> SMA
       </span>
 
-      <label class="cfg-label"><input type="checkbox" id="cfg_volume" checked onchange="updateIndicatorVisibility()">📊 Volume + 20MA</label>
+      <label class="cfg-label"><input type="checkbox" id="cfg_volume" onchange="updateIndicatorVisibility()">📊 Volume + 20MA</label>
       <label class="cfg-label"><input type="checkbox" id="cfg_rs_line" checked onchange="updateIndicatorVisibility()"><span class="swatch" style="background:#ec4899;"></span>RS Line vs SPY</label>
       <label class="cfg-label"><input type="checkbox" id="cfg_ep_markers" checked onchange="renderEPMarkers()">⚡ Strong EP Markers</label>
       <span class="cfg-label" title="Toggle Uptrend & Downtrend Pivot-High markers (🔥 UT High / 🔻 DT High) above the probability threshold">
@@ -5499,20 +7104,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <span class="cfg-label" title="Toggle Major Trend Reversal markers (👑 Major Top: Uptrend -> Downtrend Breakdown / 🚀 Major Bottom: Downtrend -> Uptrend Turnaround)">
         <input type="checkbox" id="cfg_major_rev_markers" checked onchange="renderEPMarkers()">👑 Major Reversals
       </span>
+      <span class="cfg-label" title="Toggle Bullish Higher-Low Floor markers (🛡️ HL Floor: candle makes higher low holding dynamic support)">
+        <input type="checkbox" id="cfg_hl_floor_markers" checked onchange="renderEPMarkers()">🛡️ HL Floors
+      </span>
+      <span class="cfg-label" title="Toggle Bearish Lower-Low Ceiling markers (🧱 LL Ceiling: candle bounce ceiling before rollover into lower low)">
+        <input type="checkbox" id="cfg_ll_ceiling_markers" checked onchange="renderEPMarkers()">🧱 LL Ceilings
+      </span>
       <label class="cfg-label" style="background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.35); padding:2px 6px; border-radius:4px; color:#38bdf8; font-weight:700;" title="Volatility-Adaptive Auto Threshold: Automatically sets each ML model's threshold based on ticker ADR% & ATR(14)/ATR(50) expansion (scales Tops UP 48–65% in high vol, Pullback Lows DOWN 42–50%, and Washout Lows to 58% during vol spikes)">
         <input type="checkbox" id="cfg_auto_vol_thresh" onchange="onAutoVolThreshChange()">⚡ Auto Threshold <span id="lbl_auto_vol_regime" style="font-size:9px; color:#fbbf24; font-weight:800;"></span>
       </label>
-      <div id="per_model_thresh_group" style="display:flex; align-items:center; gap:5px; background:#0d1524; border:1px solid #1e293b; border-radius:5px; padding:2px 6px;" title="Separate ML Probability Thresholds (%) for each of the 6 Pivot Models">
-        <span class="cfg-label" style="font-size:10px; color:#94a3b8;" title="Quick-set all 6 model thresholds at once">All:<input type="number" id="cfg_climax_thresh" value="50" min="20" max="90" step="5" class="ma-span-input" style="width:36px;" onchange="onMasterClimaxThreshChange()" oninput="onMasterClimaxThreshChange()">%</span>
+      <div id="per_model_thresh_group" style="display:flex; align-items:center; gap:5px; background:#0d1524; border:1px solid #1e293b; border-radius:5px; padding:2px 6px;" title="Separate ML Probability Thresholds (%) for each of the 8 Pivot Models">
+        <span class="cfg-label" style="font-size:10px; color:#94a3b8;" title="Quick-set all 8 model thresholds at once">All:<input type="number" id="cfg_climax_thresh" value="50" min="20" max="90" step="5" class="ma-span-input" style="width:36px;" onchange="onMasterClimaxThreshChange()" oninput="onMasterClimaxThreshChange()">%</span>
         <span class="cfg-label" style="font-size:10px; color:#fb923c;" title="Model 1: Uptrend Pivot High (🔥 UT High) threshold % (Empirical Default: 55%)">🔥UT-H<input type="number" id="cfg_thr_ut_high" value="55" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('ut_high')" oninput="onModelThreshInput('ut_high')"></span>
         <span class="cfg-label" style="font-size:10px; color:#38bdf8;" title="Model 2: Uptrend Pivot Low (💎 UT Low) threshold % (Empirical Default: 45%)">💎UT-L<input type="number" id="cfg_thr_ut_low" value="45" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('ut_low')" oninput="onModelThreshInput('ut_low')"></span>
         <span class="cfg-label" style="font-size:10px; color:#c084fc;" title="Model 3: Downtrend Pivot High (🔻 DT High) threshold % (Empirical Default: 55%)">🔻DT-H<input type="number" id="cfg_thr_dt_high" value="55" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('dt_high')" oninput="onModelThreshInput('dt_high')"></span>
         <span class="cfg-label" style="font-size:10px; color:#4ade80;" title="Model 4: Downtrend Pivot Low (🟢 DT Low) threshold % (Empirical Default: 50%)">🟢DT-L<input type="number" id="cfg_thr_dt_low" value="50" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('dt_low')" oninput="onModelThreshInput('dt_low')"></span>
         <span class="cfg-label" style="font-size:10px; color:#fbbf24;" title="Model 5: Major Uptrend Reversal Top (👑 Major Top) threshold % (Empirical Default: 50%)">👑Maj-T<input type="number" id="cfg_thr_maj_ut_top" value="50" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('maj_ut_top')" oninput="onModelThreshInput('maj_ut_top')"></span>
         <span class="cfg-label" style="font-size:10px; color:#10b981;" title="Model 6: Major Downtrend Reversal Bottom (🚀 Major Bottom) threshold % (Empirical Default: 50%)">🚀Maj-B<input type="number" id="cfg_thr_maj_dt_low" value="50" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('maj_dt_low')" oninput="onModelThreshInput('maj_dt_low')"></span>
+        <span class="cfg-label" style="font-size:10px; color:#34d399;" title="Model 7: Bullish Higher-Low Floor (🛡️ HL Floor) threshold % (Empirical Default: 55%)">🛡️HL-F<input type="number" id="cfg_thr_hl_floor" value="55" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('hl_floor')" oninput="onModelThreshInput('hl_floor')"></span>
+        <span class="cfg-label" style="font-size:10px; color:#f43f5e;" title="Model 8: Bearish Lower-Low Ceiling (🧱 LL Ceiling) threshold % (Empirical Default: 55%)">🧱LL-C<input type="number" id="cfg_thr_ll_ceiling" value="55" min="20" max="90" step="1" class="ma-span-input" style="width:36px;" onchange="onModelThreshInput('ll_ceiling')" oninput="onModelThreshInput('ll_ceiling')"></span>
       </div>
       <span class="cfg-label" title="Display the lowest intrabar price that classifies a Pivot High and the highest intrabar price that classifies a Pivot Low">
         <input type="checkbox" id="cfg_pivot_intrabar_price" checked onchange="renderEPMarkers()">🎯 Intrabar Trigger $
+      </span>
+      <span class="cfg-label" title="Auto-hide pivot marker text when zoomed out showing more candles (&gt;70 candles) to keep chart clean. Only shows full text when zoomed in.">
+        <input type="checkbox" id="cfg_pivot_zoom_text" checked onchange="onPivotZoomTextToggle()">🔍 Text Only When Zoomed In
       </span>
       <span class="cfg-label" title="Switch between V3 Baseline (Daily OHLCV) and V4 Enhanced (B1–B5: Swings, 60D AVWAP, SPY/QQQ RS Sync, Weekly W-FRI, 5m Sub-Model A+, Inverse-RSI & Isotonic Calibration)">
         🤖 Model:
@@ -5520,11 +7136,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <option value="v3">V3 Current (Baseline)</option>
           <option value="v4">V4 Enhanced (B1–B5 + Inv-RSI)</option>
           <option value="wickless">⚡ Wickless (Intrabar Touch)</option>
+          <option value="trendlab">🎯 TrendLab Pine Swings (ML Causal)</option>
         </select>
       </span>
+      <button class="btn" id="btn_test_wl_sound" onclick="testSpecialWicklessSound()" title="Play special real-time Wickless Pivot audio alert chime" style="background:rgba(245,158,11,0.18); border:1px solid rgba(245,158,11,0.45); color:#fbbf24; font-size:10px; font-weight:700; padding:2px 7px; border-radius:4px;">
+        🎵 Test WL Sound
+      </button>
+      <button class="btn" onclick="openWicklessLogModal()" title="View Documented Real-Time Wickless Detections Log (CSV)" style="background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.45); color:#38bdf8; font-size:10px; font-weight:700; padding:2px 7px; border-radius:4px;">
+        📁 WL Log
+      </button>
 
       <label class="cfg-label" title="Enable/disable Gmail notifications when a futures ticker (NQ, GC, CL, BTC, SI) detects a new Wickless ML Pivot" style="background:rgba(192,132,252,0.12); border:1px solid rgba(192,132,252,0.35); padding:2px 6px; border-radius:4px; color:#c084fc; font-weight:700;">
-        <input type="checkbox" id="cfg_futures_pivot_email" checked onchange="toggleFuturesPivotEmail(this.checked)">📧 Futures Pivot Email Alerts
+        <input type="checkbox" id="cfg_futures_pivot_email" checked onchange="toggleFuturesPivotEmail(this.checked)">📧 Futures Pivot Emails
+      </label>
+      <label class="cfg-label" title="Enable/disable Gmail notifications when a stock or ETF detects a new ML Pivot High or Pivot Low" style="background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.35); padding:2px 6px; border-radius:4px; color:#38bdf8; font-weight:700;">
+        <input type="checkbox" id="cfg_stock_pivot_email" onchange="toggleStockPivotEmail(this.checked)">📧 Stock Pivot Emails
       </label>
 
       <div style="display:flex; align-items:center; gap:6px; border-left:1px solid #26354d; padding-left:10px;">
@@ -5627,16 +7253,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <textarea id="info_item_notes" rows="2" placeholder="Add trading notes, trigger levels, or thesis for this symbol..." style="width:100%; background:#0b1019; border:1px solid #1e293b; color:#e2e8f0; padding:6px; border-radius:5px; font-size:11px; resize:vertical;" onchange="saveItemNotes()"></textarea>
     </div>
 
-    <!-- 1B. NQ / GC Intraday (15m / 1h / 4h) Pivot Detection & Actionable Trade Plan Card -->
+    <!-- 1B. NQ / GC Intraday (5m / 15m / 1h / 4h) ML Pivot Telemetry Card -->
     <div class="info-card" id="nq_intraday_trade_card" style="display:none; flex-direction:column; gap:6px; border-color:rgba(251,191,36,0.45); background:linear-gradient(180deg, rgba(15,23,42,0.96), rgba(11,16,25,0.98));">
       <div class="card-title">
-        <span id="nq_intraday_card_title" style="color:#fbbf24;">⚡ NQ Intraday (15m / 1h / 4h) Trade Plan</span>
-        <span class="rs-badge" id="nq_intraday_active_badge" style="background:rgba(56,189,248,0.18); color:#38bdf8; border:1px solid #38bdf8;">8-BAR HORIZON</span>
+        <span id="nq_intraday_card_title" style="color:#fbbf24;">⚡ NQ Intraday (5m / 15m / 1h / 4h) ML Pivot Telemetry</span>
+        <span class="rs-badge" id="nq_intraday_active_badge" style="background:rgba(56,189,248,0.18); color:#38bdf8; border:1px solid #38bdf8;">ML PIVOT TELEMETRY</span>
       </div>
-      <div id="nq_intraday_tf_strip" style="display:grid; grid-template-columns:repeat(3, 1fr); gap:5px;"></div>
+      <div id="nq_intraday_tf_strip" style="display:grid; grid-template-columns:repeat(4, 1fr); gap:5px;"></div>
       <div id="nq_intraday_plan_box" style="background:#080c14; border:1px solid #1e2d45; border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:4px; font-size:11px;"></div>
-      <div id="nq_auto_trader_box" style="background:#070c17; border:1px solid rgba(56,189,248,0.35); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:5px; font-size:10.5px;"></div>
-      <div id="nq_intraday_rules_box" style="background:#0b111e; border:1px solid #1e293b; border-radius:6px; padding:7px 8px; display:flex; flex-direction:column; gap:3px; font-size:10px; color:#94a3b8; line-height:1.35;"></div>
     </div>
 
     <!-- 2. Universal 6-Model Structural & Major Reversal Swing-Pivot Suite Card -->
@@ -5695,6 +7319,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- 2b. DC Volatility Contraction Card (DCLadderKernelV7) -->
+    <div class="info-card" id="dc_contraction_card" style="display:none; border-color:rgba(52,211,153,0.35);">
+      <div class="card-title">
+        <span>🌀 DC Volatility Contraction</span>
+        <span class="rs-badge" id="contr_status_badge" style="background:#064e3b; color:#34d399; border:1px solid rgba(52,211,153,0.4);">ACTIVE</span>
+      </div>
+      <div style="font-size:11px; font-weight:700; color:#f8fafc; margin-bottom:4px;" id="contr_title">--</div>
+      <div style="font-size:10px; color:#94a3b8; line-height:1.4; margin-bottom:6px;" id="contr_detail">--</div>
+      <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:5px;">
+        <div class="perf-cell" title="Maximum Contraction Ratio">
+          <div class="k">MAX RATIO</div>
+          <div class="v" id="contr_ratio_val" style="color:#34d399;">--</div>
+        </div>
+        <div class="perf-cell" title="Contraction Age in Trading Days">
+          <div class="k">AGE</div>
+          <div class="v" id="contr_age_val" style="color:#38bdf8;">--</div>
+        </div>
+        <div class="perf-cell" title="Pattern Consolidation Box Range">
+          <div class="k">BOX RANGE</div>
+          <div class="v" id="contr_box_val" style="font-size:9.5px; color:#cbd5e1;">--</div>
+        </div>
+      </div>
+    </div>
+
     <!-- 3. Multi-Timeframe Performance Matrix -->
     <div class="info-card">
       <div class="card-title">
@@ -5704,11 +7352,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="perf-grid">
         <div class="perf-cell"><div class="k">1D</div><div class="v" id="pf_1d">--</div></div>
         <div class="perf-cell"><div class="k">1W</div><div class="v" id="pf_1w">--</div></div>
+        <div class="perf-cell"><div class="k">3W</div><div class="v" id="pf_3w">--</div></div>
         <div class="perf-cell"><div class="k">1M</div><div class="v" id="pf_1m">--</div></div>
         <div class="perf-cell"><div class="k">3M</div><div class="v" id="pf_3m">--</div></div>
         <div class="perf-cell"><div class="k">6M</div><div class="v" id="pf_6m">--</div></div>
         <div class="perf-cell"><div class="k">YTD</div><div class="v" id="pf_ytd">--</div></div>
-        <div class="perf-cell"><div class="k">1Y</div><div class="v" id="pf_1y">--</div></div>
         <div class="perf-cell"><div class="k">ADR %</div><div class="v neu" id="pf_adr">--</div></div>
       </div>
       <div style="margin-top:4px; border-top:1px solid #1e293b; padding-top:6px;">
@@ -5718,6 +7366,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="kv-row"><span class="k">20D Avg Dollar Vol:</span><span class="v" id="pf_dvol">--</span></div>
         <div class="kv-row"><span class="k">Trend / MA Alignment:</span><span class="v" id="pf_stage2">--</span></div>
         <div class="kv-row"><span class="k">Dist from 10 EMA / 21 EMA / 50 SMA:</span><span class="v" id="pf_ma_dists">--</span></div>
+        <div class="kv-row"><span class="k">50 SMA Extension (ATR Multiple):</span><span class="v" id="pf_ext_sma50_adr">--</span></div>
       </div>
     </div>
 
@@ -5774,6 +7423,34 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- REAL-TIME WICKLESS PIVOT DETECTION LOG MODAL -->
+<div class="modal-backdrop" id="wickless_log_modal" style="display:none;" onclick="if(event.target.id==='wickless_log_modal') closeWicklessLogModal()">
+  <div class="modal-box" style="max-width:980px; max-height:85vh; display:flex; flex-direction:column;">
+    <div class="modal-top">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span style="font-size:16px;">⚡</span>
+        <div>
+          <div style="font-size:14px; font-weight:800; color:#fbbf24;">Documented Real-Time Wickless Pivot Detections</div>
+          <div style="font-size:10px; color:#94a3b8;">Persisted to <code>data/futures_wickless_pivot_detections.csv</code> and <code>logs/futures_wickless_pivots.log</code></div>
+        </div>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button class="btn btn-sm" onclick="testSpecialWicklessSound()" title="Test audio alert">🎵 Test Sound</button>
+        <button class="btn btn-sm" onclick="loadWicklessLogData()" title="Refresh log from CSV">🔄 Refresh</button>
+        <button class="btn btn-sm" onclick="closeWicklessLogModal()">✕ Close</button>
+      </div>
+    </div>
+    <div style="padding:10px 14px; background:#0b1019; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; font-size:11px;">
+      <span id="wl_log_summary_text" style="color:#cbd5e1;">Loading documented detections...</span>
+      <span style="color:#64748b; font-size:10px;">Exact real-time timestamp &amp; price level recorded at extreme touch</span>
+    </div>
+    <div class="modal-list" id="wl_log_table_container" style="flex:1; overflow-y:auto; padding:0;"></div>
+  </div>
+</div>
+
+<!-- Floating Real-Time Wickless Toast Notifications Container -->
+<div id="wickless_toast_container" style="position:fixed; bottom:20px; right:20px; z-index:999999; display:flex; flex-direction:column-reverse; gap:8px; pointer-events:none; max-width:440px;"></div>
+
 <script>
 // ============================================================================
 // Application State
@@ -5817,7 +7494,7 @@ let drawings = [];
 let isDrawing = false;
 let currentDrawing = null;
 
-const PIVOT_MODEL_KEYS = ['ut_high', 'ut_low', 'dt_high', 'dt_low', 'maj_ut_top', 'maj_dt_low'];
+const PIVOT_MODEL_KEYS = ['ut_high', 'ut_low', 'dt_high', 'dt_low', 'maj_ut_top', 'maj_dt_low', 'hl_floor', 'll_ceiling'];
 const DEFAULT_PIVOT_THRESHOLDS = {
   ut_high: 55,
   ut_low: 45,
@@ -5825,6 +7502,8 @@ const DEFAULT_PIVOT_THRESHOLDS = {
   dt_low: 50,
   maj_ut_top: 50,
   maj_dt_low: 50,
+  hl_floor: 55,
+  ll_ceiling: 55,
 };
 let savedManualModelThresholds = { ...DEFAULT_PIVOT_THRESHOLDS };
 let lastMasterClimaxVal = '50';
@@ -5844,6 +7523,8 @@ function computeVolAdaptiveThresholds(adrPct, atrRatio = 1.0) {
   const thrDtLow = ar > 1.20 ? 58 : clip(Math.round(56.0 - 1.0 * adr), 45, 55);
   const thrMajTop = clip(Math.round(43.0 + 1.8 * adr + bump), 45, 58);
   const thrMajBot = ar > 1.20 ? 58 : clip(Math.round(55.0 - 1.2 * adr), 45, 55);
+  const thrHlFloor = clip(Math.round(50.0 + 1.2 * (adr - 3.0)), 45, 62);
+  const thrLlCeil = clip(Math.round(52.0 + 1.5 * (adr - 3.0) + (ar > 1.2 ? 1.5 : 0)), 48, 65);
 
   return {
     ut_high: thrTop,
@@ -5852,6 +7533,8 @@ function computeVolAdaptiveThresholds(adrPct, atrRatio = 1.0) {
     dt_low: thrDtLow,
     maj_ut_top: thrMajTop,
     maj_dt_low: thrMajBot,
+    hl_floor: thrHlFloor,
+    ll_ceiling: thrLlCeil,
   };
 }
 
@@ -5983,83 +7666,232 @@ function onAutoVolThreshChange() {
 // ============================================================================
 // Initialization & Data Fetching
 // ============================================================================
-function restoreSavedMaSpans() {
+function restoreSavedChartSettings() {
+  let s = window.SERVER_CHART_SETTINGS || {};
   try {
-    const savedEma = JSON.parse(localStorage.getItem('ep_wl_ema_spans') || 'null');
-    if (Array.isArray(savedEma) && savedEma.length === 4) {
-      savedEma.forEach((v, i) => {
-        const el = document.getElementById(`cfg_ema_span_${i}`);
-        if (el && Number(v) >= 2) el.value = Number(v);
-      });
-    }
-    const savedSma = JSON.parse(localStorage.getItem('ep_wl_sma_spans') || 'null');
-    if (Array.isArray(savedSma) && savedSma.length === 2) {
-      savedSma.forEach((v, i) => {
-        const el = document.getElementById(`cfg_sma_span_${i}`);
-        if (el && Number(v) >= 2) el.value = Number(v);
-      });
-    }
-    const savedThresh = parseFloat(localStorage.getItem('ep_wl_climax_thresh') || 'NaN');
-    if (!isNaN(savedThresh) && savedThresh >= 20 && savedThresh <= 90) {
-      const thEl = document.getElementById('cfg_climax_thresh');
-      if (thEl) {
-        thEl.value = savedThresh;
-        lastMasterClimaxVal = String(savedThresh);
-      }
-    }
-    const savedPerModel = JSON.parse(localStorage.getItem('ep_wl_model_thresholds') || 'null');
-    if (savedPerModel && typeof savedPerModel === 'object') {
-      PIVOT_MODEL_KEYS.forEach(k => {
-        const v = parseFloat(savedPerModel[k]);
-        if (!isNaN(v) && v >= 20 && v <= 90) {
-          savedManualModelThresholds[k] = v;
-        }
-      });
-    }
-    setModelThresholdInputsUI(savedManualModelThresholds, false);
-    const savedAutoThr = localStorage.getItem('ep_wl_auto_vol_thresh');
-    if (savedAutoThr !== null) {
-      const autoEl = document.getElementById('cfg_auto_vol_thresh');
-      if (autoEl) autoEl.checked = savedAutoThr === '1';
-    }
-    const savedIntrabar = localStorage.getItem('ep_wl_pivot_intrabar');
-    if (savedIntrabar !== null) {
-      const ibEl = document.getElementById('cfg_pivot_intrabar_price');
-      if (ibEl) ibEl.checked = savedIntrabar !== '0';
-    }
-    const savedModelVer = localStorage.getItem('ep_wl_pivot_model_ver');
-    if (savedModelVer === 'v3' || savedModelVer === 'v4' || savedModelVer === 'wickless') {
-      const mvEl = document.getElementById('cfg_pivot_model_ver');
-      if (mvEl) mvEl.value = savedModelVer;
-      if (savedModelVer === 'wickless') {
-        futuresModelMode = 'wickless';
-      }
-    }
-    const savedFutMode = localStorage.getItem('ep_futures_model_mode');
-    if (savedFutMode) {
-      futuresModelMode = savedFutMode;
-    }
-    const savedFutEmail = localStorage.getItem('cfg_futures_pivot_email');
-    if (savedFutEmail !== null) {
-      const feEl = document.getElementById('cfg_futures_pivot_email');
-      if (feEl) feEl.checked = savedFutEmail !== '0';
+    const ls = JSON.parse(localStorage.getItem('watchlist_chart_settings') || 'null');
+    if (ls && typeof ls === 'object') {
+      s = Object.assign({}, s, ls);
     }
   } catch (e) {}
+
+  // 1. Indicators visibility
+  if (Array.isArray(s.ema_visible)) {
+    ['cfg_ema8', 'cfg_ema10', 'cfg_ema20', 'cfg_ema21'].forEach((id, i) => {
+      const el = document.getElementById(id);
+      if (el && s.ema_visible[i] !== undefined) el.checked = !!s.ema_visible[i];
+    });
+  }
+  if (Array.isArray(s.sma_visible)) {
+    ['cfg_sma50', 'cfg_sma200'].forEach((id, i) => {
+      const el = document.getElementById(id);
+      if (el && s.sma_visible[i] !== undefined) el.checked = !!s.sma_visible[i];
+    });
+  }
+  if (s.volume_visible !== undefined) {
+    const el = document.getElementById('cfg_volume');
+    if (el) el.checked = !!s.volume_visible;
+  }
+  if (s.rs_line_visible !== undefined) {
+    const el = document.getElementById('cfg_rs_line');
+    if (el) el.checked = !!s.rs_line_visible;
+  }
+  if (s.larsson_visible !== undefined) {
+    const el = document.getElementById('cfg_larsson');
+    if (el) el.checked = !!s.larsson_visible;
+  }
+  if (s.larsson_span !== undefined) {
+    const el = document.getElementById('cfg_larsson_span');
+    if (el) el.value = s.larsson_span;
+  }
+
+  // 2. MA Spans
+  if (Array.isArray(s.ema_spans) && s.ema_spans.length === 4) {
+    s.ema_spans.forEach((v, i) => {
+      const el = document.getElementById(`cfg_ema_span_${i}`);
+      if (el && Number(v) >= 2) el.value = Number(v);
+    });
+  }
+  if (Array.isArray(s.sma_spans) && s.sma_spans.length === 2) {
+    s.sma_spans.forEach((v, i) => {
+      const el = document.getElementById(`cfg_sma_span_${i}`);
+      if (el && Number(v) >= 2) el.value = Number(v);
+    });
+  }
+
+  // 3. Markers visibility
+  if (s.ep_markers_visible !== undefined) {
+    const el = document.getElementById('cfg_ep_markers');
+    if (el) el.checked = !!s.ep_markers_visible;
+  }
+  if (s.climax_markers_visible !== undefined) {
+    const el = document.getElementById('cfg_climax_markers');
+    if (el) el.checked = !!s.climax_markers_visible;
+  }
+  if (s.pivot_low_markers_visible !== undefined) {
+    const el = document.getElementById('cfg_pivot_low_markers');
+    if (el) el.checked = !!s.pivot_low_markers_visible;
+  }
+  if (s.major_rev_markers_visible !== undefined) {
+    const el = document.getElementById('cfg_major_rev_markers');
+    if (el) el.checked = !!s.major_rev_markers_visible;
+  }
+  if (s.hl_floor_markers_visible !== undefined) {
+    const el = document.getElementById('cfg_hl_floor_markers');
+    if (el) el.checked = !!s.hl_floor_markers_visible;
+  }
+  if (s.ll_ceiling_markers_visible !== undefined) {
+    const el = document.getElementById('cfg_ll_ceiling_markers');
+    if (el) el.checked = !!s.ll_ceiling_markers_visible;
+  }
+  if (s.pivot_intrabar_price_visible !== undefined) {
+    const el = document.getElementById('cfg_pivot_intrabar_price');
+    if (el) el.checked = !!s.pivot_intrabar_price_visible;
+  }
+  if (s.pivot_zoom_text_visible !== undefined) {
+    const el = document.getElementById('cfg_pivot_zoom_text');
+    if (el) el.checked = !!s.pivot_zoom_text_visible;
+  }
+
+  // 4. Thresholds
+  if (s.climax_thresh !== undefined && !isNaN(Number(s.climax_thresh))) {
+    const thEl = document.getElementById('cfg_climax_thresh');
+    if (thEl) {
+      thEl.value = Number(s.climax_thresh);
+      lastMasterClimaxVal = String(s.climax_thresh);
+    }
+  }
+  if (s.per_model_thresholds && typeof s.per_model_thresholds === 'object') {
+    PIVOT_MODEL_KEYS.forEach(k => {
+      const v = parseFloat(s.per_model_thresholds[k]);
+      if (!isNaN(v) && v >= 20 && v <= 90) {
+        savedManualModelThresholds[k] = v;
+      }
+    });
+  }
+  setModelThresholdInputsUI(savedManualModelThresholds, false);
+
+  if (s.auto_vol_thresh !== undefined) {
+    const autoEl = document.getElementById('cfg_auto_vol_thresh');
+    if (autoEl) autoEl.checked = !!s.auto_vol_thresh;
+  }
+
+  // 5. Model version
+  if (s.pivot_model_ver) {
+    const mvEl = document.getElementById('cfg_pivot_model_ver');
+    if (mvEl) mvEl.value = s.pivot_model_ver;
+    if (s.pivot_model_ver === 'wickless') {
+      futuresModelMode = 'wickless';
+    }
+  }
+  if (s.futures_model_mode) {
+    futuresModelMode = s.futures_model_mode;
+  }
+
+  // 6. Emails
+  if (s.futures_pivot_email !== undefined) {
+    const feEl = document.getElementById('cfg_futures_pivot_email');
+    if (feEl) feEl.checked = !!s.futures_pivot_email;
+  }
+  if (s.stock_pivot_email !== undefined) {
+    const seEl = document.getElementById('cfg_stock_pivot_email');
+    if (seEl) seEl.checked = !!s.stock_pivot_email;
+  }
+
+  // 7. History window
+  if (s.history_window) {
+    historyWindow = s.history_window;
+    ['3m', '6m', '1y', '2y', '5y', '10y', 'full'].forEach(w => {
+      document.getElementById(`tf_${w}`)?.classList.toggle('active', (w === historyWindow || (w === 'full' && (historyWindow === 'max' || historyWindow === 'all'))));
+    });
+  }
+
+  // Sync initial model mode to server
+  const isWlInit = (futuresModelMode === 'wickless');
+  fetch('/api/tws_live_poll', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'set',
+      futures_model_mode: futuresModelMode,
+      use_wickless: isWlInit,
+    }),
+  }).catch(() => {});
+}
+
+let _persistChartSettingsTimer = null;
+function persistChartSettings() {
+  const settings = {
+    ema_visible: [
+      document.getElementById('cfg_ema8')?.checked ?? false,
+      document.getElementById('cfg_ema10')?.checked ?? true,
+      document.getElementById('cfg_ema20')?.checked ?? true,
+      document.getElementById('cfg_ema21')?.checked ?? false,
+    ],
+    ema_spans: getConfiguredEmaSpans(),
+    sma_visible: [
+      document.getElementById('cfg_sma50')?.checked ?? true,
+      document.getElementById('cfg_sma200')?.checked ?? true,
+    ],
+    sma_spans: getConfiguredSmaSpans(),
+    volume_visible: document.getElementById('cfg_volume')?.checked ?? false,
+    rs_line_visible: document.getElementById('cfg_rs_line')?.checked ?? true,
+    larsson_visible: document.getElementById('cfg_larsson')?.checked ?? true,
+    larsson_span: parseInt(document.getElementById('cfg_larsson_span')?.value || '32', 10),
+    ep_markers_visible: document.getElementById('cfg_ep_markers')?.checked ?? true,
+    climax_markers_visible: document.getElementById('cfg_climax_markers')?.checked ?? true,
+    pivot_low_markers_visible: document.getElementById('cfg_pivot_low_markers')?.checked ?? true,
+    major_rev_markers_visible: document.getElementById('cfg_major_rev_markers')?.checked ?? true,
+    hl_floor_markers_visible: document.getElementById('cfg_hl_floor_markers')?.checked ?? true,
+    ll_ceiling_markers_visible: document.getElementById('cfg_ll_ceiling_markers')?.checked ?? true,
+    pivot_intrabar_price_visible: document.getElementById('cfg_pivot_intrabar_price')?.checked ?? true,
+    pivot_zoom_text_visible: document.getElementById('cfg_pivot_zoom_text')?.checked ?? true,
+    auto_vol_thresh: document.getElementById('cfg_auto_vol_thresh')?.checked ?? false,
+    climax_thresh: parseFloat(document.getElementById('cfg_climax_thresh')?.value || '50'),
+    per_model_thresholds: { ...savedManualModelThresholds },
+    pivot_model_ver: document.getElementById('cfg_pivot_model_ver')?.value || 'wickless',
+    futures_model_mode: futuresModelMode || 'wickless',
+    futures_pivot_email: document.getElementById('cfg_futures_pivot_email')?.checked ?? true,
+    stock_pivot_email: document.getElementById('cfg_stock_pivot_email')?.checked ?? false,
+    history_window: historyWindow || '2y',
+  };
+
+  try {
+    localStorage.setItem('watchlist_chart_settings', JSON.stringify(settings));
+  } catch (e) {}
+
+  clearTimeout(_persistChartSettingsTimer);
+  _persistChartSettingsTimer = setTimeout(() => {
+    fetch('/api/chart_settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    }).catch(() => {});
+  }, 250);
 }
 
 function onPivotModelVerChange() {
   const mvEl = document.getElementById('cfg_pivot_model_ver');
   const val = mvEl ? mvEl.value : 'v3';
-  if (val === 'wickless') {
-    futuresModelMode = 'wickless';
-  } else {
-    futuresModelMode = 'current';
-  }
+  futuresModelMode = (val === 'wickless') ? 'wickless' : (val === 'trendlab' ? 'trendlab' : 'current');
   try {
-    localStorage.setItem('ep_wl_pivot_model_ver', val);
     localStorage.setItem('ep_futures_model_mode', futuresModelMode);
+    localStorage.setItem('ep_wl_pivot_model_ver', val);
   } catch (e) {}
   syncFuturesModelModeUI();
+  const isWl = (val === 'wickless');
+  fetch('/api/tws_live_poll', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'set',
+      futures_model_mode: futuresModelMode,
+      use_wickless: isWl,
+    }),
+  }).then(r => r.json()).then(data => {
+    if (data) applyTwsLivePollPayload(data, true);
+  }).catch(() => {});
+  persistChartSettings();
   loadChart(false, true);
 }
 
@@ -6078,13 +7910,8 @@ function getConfiguredSmaSpans() {
 }
 
 function onMaSpanChange() {
-  const emaSpans = getConfiguredEmaSpans();
-  const smaSpans = getConfiguredSmaSpans();
-  try {
-    localStorage.setItem('ep_wl_ema_spans', JSON.stringify(emaSpans));
-    localStorage.setItem('ep_wl_sma_spans', JSON.stringify(smaSpans));
-  } catch (e) {}
-  loadChart(false, true);
+  persistChartSettings();
+  loadChart(false);
 }
 
 // TWS Live Developing Daily Bar & Real-Time ML Pivot Alert State
@@ -6106,10 +7933,26 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
     twsLiveState.alertsHidden = localStorage.getItem('ep_wl_hide_tws_alerts') === '1';
   } catch (e) {}
-  restoreSavedMaSpans();
+  restoreSavedChartSettings();
   initChartEngine();
-  await Promise.all([loadCatalog(), loadWatchlists(), syncTwsLivePollStatus()]);
-  loadChart();
+
+  // 1. Immediately load watchlists so left pane and group selector populate instantaneously
+  try {
+    await loadWatchlists();
+  } catch (e) {
+    console.error('Failed to load watchlists:', e);
+  }
+
+  // 2. Immediately load active chart without waiting for universe catalog
+  try {
+    loadChart();
+  } catch (e) {
+    console.error('Failed to load initial chart:', e);
+  }
+
+  // 3. Load catalog and sync TWS poll status asynchronously in parallel without blocking chart
+  loadCatalog().catch(e => console.error('Failed to load catalog:', e));
+  syncTwsLivePollStatus().catch(e => console.error('Failed to sync TWS live poll status:', e));
 });
 
 function toggleHideTwsAlerts(forceHide) {
@@ -6150,6 +7993,352 @@ function playPivotAlertSound(isMajor = false) {
       osc.stop(ctx.currentTime + idx * 0.13 + 0.26);
     });
   } catch (e) {}
+}
+
+let _wicklessAudioCtx = null;
+let _testWicklessDirToggle = false;
+let _seenWicklessDetections = new Set();
+let _clientRecordedWicklessKeys = new Set();
+
+function getWicklessAudioContext() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!_wicklessAudioCtx) {
+      _wicklessAudioCtx = new AudioCtx();
+    }
+    if (_wicklessAudioCtx.state === 'suspended') {
+      _wicklessAudioCtx.resume().catch(() => {});
+    }
+    return _wicklessAudioCtx;
+  } catch (e) {
+    return null;
+  }
+}
+
+function playSpecialWicklessSound(direction = 'LONG') {
+  if (!twsLiveState.audioEnabled || twsLiveState.alertsHidden) return;
+  try {
+    const ctx = getWicklessAudioContext();
+    if (!ctx) return;
+
+    const isLong = String(direction || '').toUpperCase().includes('LONG') || String(direction || '').toLowerCase().includes('low');
+
+    // Distinct institutional audio profiles:
+    // LONG / Low Pivot (support bounce): Ascending chime arpeggio [523.25, 659.25, 783.99, 1046.50] (C5 -> E5 -> G5 -> C6)
+    // SHORT / High Pivot (resistance rejection): Descending cascade [1046.50, 880.00, 698.46, 523.25] (C6 -> A5 -> F5 -> C5)
+    const notes = isLong
+      ? [
+          { f: 523.25, t: 0.00, d: 0.22, type: 'triangle', g: 0.16 },
+          { f: 659.25, t: 0.09, d: 0.24, type: 'sine', g: 0.18 },
+          { f: 783.99, t: 0.18, d: 0.28, type: 'sine', g: 0.20 },
+          { f: 1046.50, t: 0.27, d: 0.45, type: 'triangle', g: 0.22 },
+        ]
+      : [
+          { f: 1046.50, t: 0.00, d: 0.22, type: 'triangle', g: 0.22 },
+          { f: 880.00, t: 0.09, d: 0.24, type: 'sine', g: 0.20 },
+          { f: 698.46, t: 0.18, d: 0.26, type: 'sine', g: 0.18 },
+          { f: 523.25, t: 0.27, d: 0.45, type: 'triangle', g: 0.16 },
+        ];
+
+    const baseT = ctx.currentTime;
+    notes.forEach(n => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = n.type;
+      osc.frequency.setValueAtTime(n.f, baseT + n.t);
+
+      gain.gain.setValueAtTime(0.001, baseT + n.t);
+      gain.gain.linearRampToValueAtTime(n.g, baseT + n.t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, baseT + n.t + n.d);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+
+      osc.start(baseT + n.t);
+      osc.stop(baseT + n.t + n.d + 0.02);
+    });
+  } catch (e) {
+    console.warn('Wickless audio playback error:', e);
+  }
+}
+
+function testSpecialWicklessSound() {
+  _testWicklessDirToggle = !_testWicklessDirToggle;
+  const testDir = _testWicklessDirToggle ? 'LONG' : 'SHORT';
+  playSpecialWicklessSound(testDir);
+  showWicklessToastNotification('NQ=F', '15m', {
+    pivot_type: testDir === 'SHORT' ? 'WL High' : 'WL Low',
+    earliest_price: testDir === 'SHORT' ? 21425.50 : 21310.25,
+    earliest_time: new Date().toLocaleTimeString('en-US', { hour12: false, timeZone: 'America/New_York' }) + ' ET',
+    prob_pct: testDir === 'SHORT' ? 74.2 : 68.9,
+    mfe_pts: testDir === 'SHORT' ? 52.5 : 48.0,
+    mae_pts: testDir === 'SHORT' ? 14.5 : 12.0,
+    is_test: true,
+  }, testDir);
+}
+
+function showWicklessToastNotification(symbol, interval, ev, dir) {
+  const container = document.getElementById('wickless_toast_container');
+  if (!container) return;
+
+  const isLong = String(dir || '').toUpperCase().includes('LONG') || String(dir || '').toLowerCase().includes('low');
+  const pivName = ev.pivot_type || (isLong ? 'WL Low' : 'WL High');
+  const detLvl = ev.exact_detection_level || ev.earliest_price || ev.trigger_price || ev.extreme_price || 0.0;
+  const prob = (Number(ev.prob_pct) || 0).toFixed(1);
+  const touchTime = ev.touch_time_et || ev.earliest_time || '';
+  const accentColor = isLong ? '#10b981' : '#f43f5e';
+  const badgeBg = isLong ? 'rgba(16,185,129,0.18)' : 'rgba(244,63,94,0.18)';
+  const borderCol = isLong ? 'rgba(16,185,129,0.5)' : 'rgba(244,63,94,0.5)';
+  const localTimeStr = new Date().toLocaleTimeString();
+
+  const toast = document.createElement('div');
+  toast.className = 'wickless-toast';
+  toast.style.cssText = `
+    background: #0f172a;
+    border: 1px solid ${borderCol};
+    box-shadow: 0 10px 25px -5px rgba(0,0,0,0.6), 0 0 16px ${isLong ? 'rgba(16,185,129,0.25)' : 'rgba(244,63,94,0.25)'};
+    border-radius: 8px;
+    padding: 10px 14px;
+    color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    pointer-events: auto;
+    cursor: pointer;
+    transition: opacity 0.3s ease, transform 0.3s ease;
+  `;
+
+  toast.innerHTML = `
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+      <div style="display:flex; align-items:center; gap:6px;">
+        <span style="font-size:14px; color:#fbbf24;">⚡</span>
+        <span style="font-weight:800; font-size:13px; color:#f8fafc;">${symbol} <span style="font-size:11px; color:#94a3b8;">${interval.toUpperCase()}</span></span>
+        <span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px; background:${badgeBg}; color:${accentColor}; border:1px solid ${borderCol};">
+          ${pivName} (${dir})
+        </span>
+      </div>
+      <div style="font-size:10px; color:#94a3b8;">${localTimeStr}</div>
+    </div>
+    <div style="display:flex; align-items:baseline; justify-content:space-between; gap:10px; margin-top:2px;">
+      <div>
+        <span style="font-size:11px; color:#94a3b8;">Detection Level:</span>
+        <span style="font-size:14px; font-weight:800; color:#38bdf8; font-family:monospace; margin-left:4px;">$${Number(detLvl).toFixed(2)}</span>
+      </div>
+      <div style="font-size:11px;">
+        <span style="color:#94a3b8;">Prob:</span>
+        <span style="font-weight:800; color:${accentColor};">${prob}%</span>
+      </div>
+    </div>
+    ${touchTime ? `<div style="font-size:10px; color:#64748b;">Exact Touch: ${touchTime} • Documented to CSV</div>` : `<div style="font-size:10px; color:#64748b;">Documented to CSV &amp; Log file</div>`}
+  `;
+
+  toast.onclick = () => {
+    openWicklessLogModal();
+  };
+
+  container.appendChild(toast);
+
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(10px)';
+    setTimeout(() => {
+      toast.remove();
+    }, 350);
+  }, 6500);
+}
+
+async function recordFuturesWicklessDetection(payload) {
+  if (!payload || !payload.symbol) return;
+  const dedupKey = `${payload.symbol}_${payload.interval}_${payload.bar_time}_${payload.direction}_${payload.exact_detection_level}`;
+  if (_clientRecordedWicklessKeys.has(dedupKey)) {
+    return;
+  }
+  _clientRecordedWicklessKeys.add(dedupKey);
+
+  try {
+    const res = await fetch('/api/record_futures_wickless_detection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await res.json();
+  } catch (e) {
+    console.error('Failed to document wickless detection:', e);
+  }
+}
+
+function openWicklessLogModal() {
+  const modal = document.getElementById('wickless_log_modal');
+  if (modal) modal.style.display = 'flex';
+  loadWicklessLogData();
+}
+
+function closeWicklessLogModal() {
+  const modal = document.getElementById('wickless_log_modal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function loadWicklessLogData() {
+  const container = document.getElementById('wl_log_table_container');
+  const summary = document.getElementById('wl_log_summary_text');
+  if (!container) return;
+
+  if (summary) summary.textContent = 'Loading documented wickless detections from CSV...';
+  try {
+    const res = await fetch('/api/futures_wickless_detections?limit=100');
+    const data = await res.json();
+    const rows = data.detections || [];
+    const count = data.total_count || rows.length;
+
+    if (summary) {
+      summary.innerHTML = `Showing <b>${rows.length}</b> most recent of <b>${count}</b> total documented detections (<code style="color:#fbbf24;">${data.file_csv || 'data/futures_wickless_pivot_detections.csv'}</code>)`;
+    }
+
+    if (!rows.length) {
+      container.innerHTML = `
+        <div style="padding:40px 20px; text-align:center; color:#64748b; font-size:12px;">
+          <div style="font-size:28px; margin-bottom:8px;">⚡</div>
+          No real-time wickless pivot detections documented yet.<br>
+          When a real-time wickless pivot is detected on an intraday futures chart, it will automatically play a special sound and record the exact timestamp and detection level here.
+        </div>
+      `;
+      return;
+    }
+
+    let html = `
+      <table style="width:100%; border-collapse:collapse; font-size:11px; text-align:left;">
+        <thead>
+          <tr style="border-bottom:1px solid #1e293b; background:#0f172a; color:#94a3b8; font-size:10px; text-transform:uppercase;">
+            <th style="padding:8px 10px;">Detection Time (Local / ET)</th>
+            <th style="padding:8px 10px;">Symbol</th>
+            <th style="padding:8px 10px;">TF</th>
+            <th style="padding:8px 10px;">Type / Dir</th>
+            <th style="padding:8px 10px; text-align:right;">Exact Detection Level</th>
+            <th style="padding:8px 10px; text-align:right;">Prob (≥ Thr)</th>
+            <th style="padding:8px 10px;">Bar Time / Touch</th>
+            <th style="padding:8px 10px; text-align:right;">MFE / MAE</th>
+            <th style="padding:8px 10px;">Source</th>
+          </tr>
+        </thead>
+        <tbody>
+    `;
+
+    rows.forEach((r, idx) => {
+      const isLong = String(r.direction || '').toUpperCase() === 'LONG';
+      const dirCol = isLong ? '#10b981' : '#f43f5e';
+      const dirBg = isLong ? 'rgba(16,185,129,0.12)' : 'rgba(244,63,94,0.12)';
+      const bg = idx % 2 === 0 ? 'transparent' : 'rgba(15,23,42,0.4)';
+      const detLvl = parseFloat(r.exact_detection_level || 0);
+      const mfe = r.mfe_pts ? `<span style="color:#10b981;">+${r.mfe_pts}</span>` : '-';
+      const mae = r.mae_pts ? `<span style="color:#f43f5e;">${r.mae_pts}</span>` : '-';
+
+      html += `
+        <tr style="border-bottom:1px solid #1e293b; background:${bg};">
+          <td style="padding:8px 10px; font-family:monospace; color:#cbd5e1;">
+            <div>${r.detection_time_local || '-'}</div>
+            <div style="font-size:9px; color:#64748b;">${r.detection_time_et || ''}</div>
+          </td>
+          <td style="padding:8px 10px; font-weight:800; color:#f8fafc;">${r.symbol || '-'}</td>
+          <td style="padding:8px 10px;"><span style="background:#1e293b; padding:2px 5px; border-radius:3px; font-size:10px;">${(r.interval || '').toUpperCase()}</span></td>
+          <td style="padding:8px 10px;">
+            <span style="color:${dirCol}; background:${dirBg}; padding:2px 6px; border-radius:4px; font-weight:700; font-size:10px;">
+              ${r.pivot_type || (isLong ? 'WL Low' : 'WL High')} (${r.direction || (isLong ? 'LONG' : 'SHORT')})
+            </span>
+          </td>
+          <td style="padding:8px 10px; text-align:right; font-family:monospace; font-weight:700; color:#38bdf8; font-size:12px;">
+            $${isNaN(detLvl) ? r.exact_detection_level : detLvl.toFixed(2)}
+          </td>
+          <td style="padding:8px 10px; text-align:right;">
+            <span style="color:${dirCol}; font-weight:700;">${r.prob_pct || '-'}%</span>
+            <span style="color:#64748b; font-size:9px;">(≥ ${r.threshold_pct || 50}%)</span>
+          </td>
+          <td style="padding:8px 10px; color:#94a3b8; font-size:10px;">
+            <div>${r.bar_time || '-'}</div>
+            ${r.touch_time_et ? `<div style="color:#64748b; font-size:9px;">Touch: ${r.touch_time_et}</div>` : ''}
+          </td>
+          <td style="padding:8px 10px; text-align:right; font-family:monospace; font-size:10px;">
+            ${mfe} / ${mae}
+          </td>
+          <td style="padding:8px 10px; color:#64748b; font-size:10px;">${r.source || 'Realtime'}</td>
+        </tr>
+      `;
+    });
+
+    html += `</tbody></table>`;
+    container.innerHTML = html;
+  } catch (e) {
+    if (summary) summary.textContent = 'Error loading wickless detection log.';
+    container.innerHTML = `<div style="padding:20px; color:#f43f5e;">Failed to load wickless detections: ${e.message}</div>`;
+  }
+}
+
+function checkRealtimeWicklessChartDetection(data) {
+  if (!data || !data.is_intraday || isRatioMode || !isNqSymbol(partA)) return;
+  if (futuresModelMode !== 'wickless') return;
+  if (twsLiveState.isInitialSync) return;
+
+  const bars = data.bars || [];
+  if (!bars.length) return;
+  const lastBar = bars[bars.length - 1];
+  const lastBarTime = String(lastBar.time);
+
+  const devBar = (twsLiveState.developing_bars || {})[partA];
+  if (devBar && devBar.stale) return;
+  const stepSec = chartInterval === '5m' ? 300 : (chartInterval === '15m' ? 900 : (chartInterval === '1h' ? 3600 : 14400));
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const isRecent = (devBar && !devBar.stale && devBar.source !== 'Datastore-EOD') || (Number(lastBar.time) > 0 && (nowUnix - Number(lastBar.time)) <= stepSec * 3);
+
+  if (!isRecent) return;
+
+  const exh = data.exhaustion || {};
+  const thrMap = getEffectivePivotThresholds(exh, data.performance || {});
+
+  const candidateLists = [
+    { events: exh.ut_high_events || exh.climax_events || [], thr: thrMap.ut_high ?? 55, dir: 'SHORT', type: 'WL High' },
+    { events: exh.dt_high_events || [], thr: thrMap.dt_high ?? 55, dir: 'SHORT', type: 'WL High' },
+    { events: exh.ut_low_events || [], thr: thrMap.ut_low ?? 45, dir: 'LONG', type: 'WL Low' },
+    { events: exh.dt_low_events || [], thr: thrMap.dt_low ?? 50, dir: 'LONG', type: 'WL Low' },
+  ];
+
+  candidateLists.forEach(grp => {
+    (grp.events || []).forEach(ev => {
+      if (!ev.is_wickless) return;
+      if (String(ev.date) !== lastBarTime) return;
+      if (ev.prob_pct < grp.thr) return;
+
+      const detLvl = ev.exact_detection_level || ev.earliest_price || ev.trigger_price || ev.extreme_price || (grp.dir === 'SHORT' ? lastBar.high : lastBar.low);
+      const dedupKey = `chart_${partA}_${chartInterval}_${lastBarTime}_${grp.dir}_${Number(detLvl).toFixed(2)}`;
+
+      if (_seenWicklessDetections.has(dedupKey)) return;
+      _seenWicklessDetections.add(dedupKey);
+
+      playSpecialWicklessSound(grp.dir);
+
+      showWicklessToastNotification(partA, chartInterval, {
+        ...ev,
+        pivot_type: grp.type,
+        exact_detection_level: detLvl,
+      }, grp.dir);
+
+      recordFuturesWicklessDetection({
+        symbol: partA,
+        interval: chartInterval,
+        pivot_type: grp.type,
+        direction: grp.dir,
+        exact_detection_level: detLvl,
+        touch_time_et: ev.earliest_time || '',
+        bar_time: lastBarTime,
+        prob_pct: ev.prob_pct,
+        threshold_pct: grp.thr,
+        current_price: lastBar.close,
+        mfe_pts: ev.mfe_pts,
+        mae_pts: ev.mae_pts,
+        source: 'Realtime Intraday Chart Detection'
+      });
+    });
+  });
 }
 
 function toggleTwsAlertAudio() {
@@ -6276,8 +8465,23 @@ function switchCenterView(view) {
   }
 }
 
-function loadAlertItem(symbol, tf) {
+function loadAlertItem(symbol, tf, modelMode, probPct) {
   if (centerView !== 'chart') switchCenterView('chart');
+  if (modelMode && ['wickless', 'current'].includes(modelMode)) {
+    setFuturesModelMode(modelMode);
+  }
+  if (probPct && !isNaN(probPct)) {
+    const curThr = getEffectivePivotThresholds().ut_high || 50;
+    if (probPct < curThr) {
+      const pRounded = Math.floor(probPct);
+      ['cfg_thr_ut_high', 'cfg_thr_dt_high', 'cfg_thr_ut_low', 'cfg_thr_dt_low'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && parseFloat(el.value) > pRounded) el.value = pRounded;
+      });
+      const allEl = document.getElementById('cfg_climax_thresh');
+      if (allEl && parseFloat(allEl.value) > pRounded) allEl.value = pRounded;
+    }
+  }
   if (tf && ['5m', '15m', '1h', '4h'].includes(String(tf).toLowerCase())) {
     partA = symbol;
     isRatioMode = false;
@@ -6394,9 +8598,9 @@ function renderTwsAlertTab() {
     const card = document.createElement('div');
     const isHi = a.is_high_pivot;
     const isMaj = a.pivot_type === 'maj_ut_top' || a.pivot_type === 'maj_dt_low';
-    const hasPlan = !!(a.trade_plan || a.entry_price);
-    const borderColor = hasPlan ? (isHi ? '#f43f5e' : '#10b981') : (isMaj ? '#fbbf24' : (isHi ? '#fb923c' : '#38bdf8'));
-    const bg = hasPlan
+    const isHighProb = Number(a.prob_pct) >= 55;
+    const borderColor = isHighProb ? (isHi ? '#f43f5e' : '#10b981') : (isMaj ? '#fbbf24' : (isHi ? '#fb923c' : '#38bdf8'));
+    const bg = isHighProb
       ? (isHi ? 'rgba(244,63,94,0.12)' : 'rgba(16,185,129,0.12)')
       : (isMaj ? 'rgba(251,191,36,0.10)' : (isHi ? 'rgba(251,146,60,0.10)' : 'rgba(56,189,248,0.10)'));
 
@@ -6415,33 +8619,42 @@ function renderTwsAlertTab() {
     const rawBarTime = (tp.bar_time || a.bar_time || a.time_et || a.date || '').replace(/^\d{4}-/, '');
     const detSfx = (a.time_et && !rawBarTime.includes(a.time_et)) ? ` (${a.time_et})` : '';
     const timeTag = rawBarTime ? `${rawBarTime}${detSfx}` : '';
-    const trigSfx = a.trigger_price ? ` · Trig $${Number(a.trigger_price).toFixed(2)}` : '';
+    const detPrice = tp.trigger_price || tp.entry_px || tp.entry_price || a.trigger_price;
+    const trigSfx = detPrice ? ` · Trig $${Number(detPrice).toFixed(2)}` : '';
     const tfBadge = a.timeframe ? String(a.timeframe).toUpperCase() : '1D';
+    const isWl = !!(a.is_wickless || a.model_mode === 'wickless');
+    const isFut = !!(a.timeframe || isNqSymbol(a.symbol));
+    const wlBadge = isFut
+      ? (isWl
+          ? `<span style="font-size:9px; font-weight:800; padding:1px 4px; border-radius:3px; background:rgba(245,158,11,0.22); color:#fbbf24; border:1px solid rgba(245,158,11,0.45);" title="Wickless Model (Intrabar Touch — 0 Wick Lag)">⚡ WICKLESS</span>`
+          : `<span style="font-size:9px; font-weight:800; padding:1px 4px; border-radius:3px; background:rgba(100,116,139,0.22); color:#94a3b8; border:1px solid rgba(100,116,139,0.45);" title="Current Model (Rejection Wick at Close)">CURRENT</span>`)
+      : '';
 
     card.innerHTML = `
       <div style="display:flex; align-items:center; justify-content:space-between;">
         <div style="display:flex; align-items:center; gap:6px;">
           <span style="font-weight:900; font-size:13px; color:#fff;">${a.symbol}</span>
           <span style="font-size:9px; font-weight:800; padding:1px 5px; border-radius:3px; background:#1e293b; color:#38bdf8; border:1px solid rgba(56,189,248,0.3);">${tfBadge}</span>
+          ${wlBadge}
           <span style="font-size:10px; color:#94a3b8;">${timeTag}</span>
         </div>
         <span style="font-size:11px; font-weight:800; color:${borderColor};">${a.pivot_label} ${Number(a.prob_pct).toFixed(0)}%</span>
       </div>
       <div style="display:flex; align-items:center; justify-content:space-between; font-size:11px;">
-        <span style="color:#cbd5e1;">Bar: <b style="color:#fff;">$${Number(a.bar_price).toFixed(2)}</b>${trigSfx}</span>
-        ${hasPlan && tp.rr_target1 ? `<span style="color:#38bdf8; font-weight:800;">R:R ${tp.rr_target1}R</span>` : ''}
+        <span style="color:#cbd5e1;">Price: <b style="color:#fff;">$${Number(a.bar_price).toFixed(2)}</b>${trigSfx}</span>
+        ${tp.pred_ratio ? `<span style="color:#38bdf8; font-weight:800;">Ratio ${Number(tp.pred_ratio).toFixed(1)}x</span>` : ''}
       </div>
-      ${hasPlan ? `
+      ${(tp.pred_mfe_pts !== undefined || a.extreme_price !== undefined || detPrice) ? `
       <div style="display:flex; gap:6px; font-size:10px; background:#080c14; padding:4px 6px; border-radius:4px; border:1px solid #1e293b; color:#94a3b8; justify-content:space-between;">
-        <span>Entry: <b style="color:#e2e8f0;">${Number(tp.entry_price).toFixed(1)}</b></span>
-        <span>Stop: <b style="color:#f87171;">${Number(tp.stop_price).toFixed(1)}</b></span>
-        <span>TP1: <b style="color:#34d399;">${Number(tp.target1_price).toFixed(1)}</b></span>
-        ${tp.target2_price ? `<span>TP2: <b style="color:#a7f3d0;">${Number(tp.target2_price).toFixed(1)}</b></span>` : ''}
+        ${detPrice ? `<span>Trigger: <b style="color:#38bdf8;">$${Number(detPrice).toFixed(1)}</b></span>` : ''}
+        ${(tp.extreme_price || a.extreme_price) ? `<span>Extreme: <b style="color:#fbbf24;">$${Number(tp.extreme_price || a.extreme_price).toFixed(1)}</b></span>` : ''}
+        ${tp.pred_mfe_pts ? `<span>MFE: <b style="color:#34d399;">+${Number(tp.pred_mfe_pts).toFixed(1)}pt</b></span>` : ''}
+        ${tp.pred_mae_pts ? `<span>MAE: <b style="color:#f87171;">-${Number(tp.pred_mae_pts).toFixed(1)}pt</b></span>` : ''}
       </div>` : ''}
     `;
 
-    card.title = `${a.message} — Click to view ${a.symbol} [${tfBadge}] chart and trade plan`;
-    card.onclick = () => loadAlertItem(a.symbol, a.timeframe);
+    card.title = `${a.message} — Click to view ${a.symbol} [${tfBadge}] chart and ML pivot signals`;
+    card.onclick = () => loadAlertItem(a.symbol, a.timeframe, isWl ? 'wickless' : 'current', a.prob_pct);
 
     container.appendChild(card);
   });
@@ -6512,7 +8725,7 @@ function renderCenterAlertsView() {
           <th style="padding:10px 12px;">Pivot Signal</th>
           <th style="padding:10px 12px;">Conviction</th>
           <th style="padding:10px 12px;">Current Price</th>
-          <th style="padding:10px 12px;">Trigger / Trade Plan</th>
+          <th style="padding:10px 12px;">Trigger & Telemetry</th>
           <th style="padding:10px 12px; text-align:right;">Action</th>
         </tr>
       </thead>
@@ -6522,8 +8735,8 @@ function renderCenterAlertsView() {
   filtered.forEach((a, idx) => {
     const isHi = a.is_high_pivot;
     const isMaj = a.pivot_type === 'maj_ut_top' || a.pivot_type === 'maj_dt_low';
-    const hasPlan = !!(a.trade_plan || a.entry_price);
-    const badgeColor = hasPlan ? (isHi ? '#f43f5e' : '#10b981') : (isMaj ? '#fbbf24' : (isHi ? '#fb923c' : '#38bdf8'));
+    const isHighProb = Number(a.prob_pct) >= 55;
+    const badgeColor = isHighProb ? (isHi ? '#f43f5e' : '#10b981') : (isMaj ? '#fbbf24' : (isHi ? '#fb923c' : '#38bdf8'));
     const rowBg = idx % 2 === 0 ? 'rgba(11,17,30,0.6)' : 'rgba(15,23,42,0.6)';
 
     const tp = a.trade_plan || a;
@@ -6533,21 +8746,25 @@ function renderCenterAlertsView() {
     const tf = a.timeframe ? String(a.timeframe).toUpperCase() : '1D';
 
     let planSnippet = '';
-    if (hasPlan) {
-      planSnippet = `
-        <span style="color:#e2e8f0;">Entry: <b>${Number(tp.entry_price).toFixed(1)}</b></span> ·
-        <span style="color:#f87171;">Stop: <b>${Number(tp.stop_price).toFixed(1)}</b></span> ·
-        <span style="color:#34d399;">TP1: <b>${Number(tp.target1_price).toFixed(1)}</b> (${tp.rr_target1 || '1.0'}R)</span>
-        ${tp.target2_price ? ` · <span style="color:#a7f3d0;">TP2: <b>${Number(tp.target2_price).toFixed(1)}</b></span>` : ''}
-      `;
-    } else if (a.trigger_price) {
-      planSnippet = `<span style="color:#94a3b8;">Trigger Price: <b style="color:#38bdf8;">$${Number(a.trigger_price).toFixed(2)}</b></span>`;
+    const detP = tp.trigger_price || tp.entry_px || tp.entry_price || a.trigger_price;
+    const extP = tp.extreme_price || a.extreme_price;
+    const mfeP = tp.pred_mfe_pts;
+    const maeP = tp.pred_mae_pts;
+    const parts = [];
+    if (detP) parts.push(`Trigger: <b style="color:#38bdf8;">$${Number(detP).toFixed(1)}</b>`);
+    if (extP) parts.push(`Extreme: <b style="color:#fbbf24;">$${Number(extP).toFixed(1)}</b>`);
+    if (mfeP) parts.push(`MFE: <b style="color:#34d399;">+${Number(mfeP).toFixed(1)}pt</b>`);
+    if (maeP) parts.push(`MAE: <b style="color:#f87171;">-${Number(maeP).toFixed(1)}pt</b>`);
+    if (parts.length > 0) {
+      planSnippet = parts.join(' · ');
     } else {
       planSnippet = `<span style="color:#64748b;">${a.message || 'Real-time pivot extreme reached'}</span>`;
     }
 
+    const isWlRow = !!(a.is_wickless || a.model_mode === 'wickless');
+    const rowMode = isWlRow ? 'wickless' : 'current';
     html += `
-      <tr style="background:${rowBg}; border-bottom:1px solid #162236; cursor:pointer;" onclick="loadAlertItem('${a.symbol}', '${a.timeframe || ''}')">
+      <tr style="background:${rowBg}; border-bottom:1px solid #162236; cursor:pointer;" onclick="loadAlertItem('${a.symbol}', '${a.timeframe || ''}', '${rowMode}', ${Number(a.prob_pct) || 0})">
         <td style="padding:10px 12px; color:#94a3b8; font-family:monospace; white-space:nowrap;">${timeTag}</td>
         <td style="padding:10px 12px; font-weight:900; color:#fff; font-size:13px;">${a.symbol}</td>
         <td style="padding:10px 12px;"><span style="font-size:10px; font-weight:800; padding:2px 6px; border-radius:4px; background:#1e293b; color:#38bdf8; border:1px solid rgba(56,189,248,0.3);">${tf}</span></td>
@@ -6556,7 +8773,7 @@ function renderCenterAlertsView() {
         <td style="padding:10px 12px; font-weight:700; color:#f1f5f9;">$${Number(a.bar_price).toFixed(2)}</td>
         <td style="padding:10px 12px; font-size:11px;">${planSnippet}</td>
         <td style="padding:10px 12px; text-align:right;">
-          <button class="btn btn-emerald" style="padding:3px 9px; font-size:10px; font-weight:800;" onclick="event.stopPropagation(); loadAlertItem('${a.symbol}', '${a.timeframe || ''}')">📈 View Chart</button>
+          <button class="btn btn-emerald" style="padding:3px 9px; font-size:10px; font-weight:800;" onclick="event.stopPropagation(); loadAlertItem('${a.symbol}', '${a.timeframe || ''}', '${rowMode}', ${Number(a.prob_pct) || 0})">📈 View Chart</button>
         </td>
       </tr>
     `;
@@ -6727,22 +8944,49 @@ function applyTwsLivePollPayload(data, allowSound = true) {
   twsLiveState.pivot_scores = data.pivot_scores || {};
   twsLiveState.alerts = data.alerts || [];
 
-  let hasNewAlert = false;
+  let hasRegularAlert = false;
+  let hasWicklessAlert = false;
   let hasMajorAlert = false;
   (twsLiveState.alerts || []).forEach(a => {
     if (a && a.id && !twsLiveState.seenAlertIds.has(a.id)) {
       twsLiveState.seenAlertIds.add(a.id);
       if (!twsLiveState.isInitialSync) {
-        hasNewAlert = true;
-        if (a.pivot_type === 'maj_ut_top' || a.pivot_type === 'maj_dt_low' || a.timeframe) {
-          hasMajorAlert = true;
+        const devB = (twsLiveState.developing_bars || {})[a.symbol || partA];
+        if (devB && devB.stale) return;
+        if (a.is_live_bar_triggered === false || a.is_current_bar === false) return;
+        const isWicklessAlert = !!(a.is_wickless || (a.pivot_type && String(a.pivot_type).includes('WL')) || (String(a.message || '').includes('Wickless')));
+        if (isWicklessAlert) {
+          hasWicklessAlert = true;
+          const dir = a.direction || (a.is_high_pivot || String(a.pivot_type || '').includes('High') ? 'SHORT' : 'LONG');
+          if (allowSound) {
+            playSpecialWicklessSound(dir);
+          }
+          showWicklessToastNotification(a.symbol || partA, a.timeframe || chartInterval, a, dir);
+          recordFuturesWicklessDetection({
+            symbol: a.symbol || partA,
+            interval: a.timeframe || chartInterval,
+            pivot_type: a.pivot_type || (dir === 'SHORT' ? 'WL High' : 'WL Low'),
+            direction: dir,
+            exact_detection_level: a.trigger_price || a.extreme_price || a.entry_price || a.close,
+            touch_time_et: a.time_et || a.earliest_time || '',
+            bar_time: a.bar_time || a.date,
+            prob_pct: a.prob_pct,
+            threshold_pct: a.threshold_pct,
+            current_price: a.close,
+            source: 'TWS Live Stream Alert'
+          });
+        } else {
+          hasRegularAlert = true;
+          if (a.pivot_type === 'maj_ut_top' || a.pivot_type === 'maj_dt_low' || a.timeframe) {
+            hasMajorAlert = true;
+          }
         }
       }
     }
   });
   twsLiveState.isInitialSync = false;
 
-  if (hasNewAlert && allowSound) {
+  if (hasRegularAlert && !hasWicklessAlert && allowSound) {
     playPivotAlertSound(hasMajorAlert);
     try {
       if ('Notification' in window && Notification.permission === 'granted' && twsLiveState.alerts.length > 0) {
@@ -6867,11 +9111,16 @@ async function triggerTwsPollNow() {
 }
 
 async function loadCatalog(query = '') {
-  const url = query ? `/api/catalog?q=${encodeURIComponent(query)}&limit=400` : '/api/catalog?limit=400';
+  const url = query ? `/api/catalog?q=${encodeURIComponent(query)}&limit=2500` : '/api/catalog?limit=2500';
   const res = await fetch(url);
   const data = await res.json();
   if (!query) {
     catalogData = data;
+    const stockTabCountEl = document.getElementById('stock_tab_count');
+    if (stockTabCountEl && data && data.counts) {
+      const n = data.counts.stocks || (data.stocks ? data.stocks.length : 0);
+      stockTabCountEl.textContent = n >= 1000 ? (n / 1000).toFixed(1) + 'k' : n;
+    }
   }
   renderExplorerItems();
   return data;
@@ -7036,16 +9285,21 @@ function renderWatchlistItems() {
       selectChartIdentifier(it.id);
     };
 
+    const adrBadge = it.adr_pct != null ? `<span style="background:rgba(56,189,248,0.12); color:#38bdf8; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="Daily 20-Day ATR: ${it.adr_pct.toFixed(1)}%">ATR ${it.adr_pct.toFixed(1)}%</span>` : '';
+    const ext50Badge = it.ext_sma50_adr != null ? `<span style="background:${it.ext_sma50_adr >= 0 ? 'rgba(52,211,153,0.12)' : 'rgba(244,63,94,0.12)'}; color:${it.ext_sma50_adr >= 0 ? '#34d399' : '#f87171'}; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="50MA ATR Extension: ${it.ext_sma50_adr >= 0 ? '+' : ''}${it.ext_sma50_adr.toFixed(1)}x">${it.ext_sma50_adr >= 0 ? '+' : ''}${it.ext_sma50_adr.toFixed(1)}x 50MA</span>` : '';
+
     row.innerHTML = `
       <div style="display:flex; align-items:center; gap:7px; min-width:0; flex:1;">
         <span class="flag-dot ${flagCls}"></span>
         <div style="min-width:0; flex:1;">
           <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
             <span class="type-tag ${typeCls}">${(it.type || 'stk').slice(0,3)}</span>
-            <strong style="color:#fff; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${it.short_label || it.id}</strong>
+            <strong style="color:#fff; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.short_label || it.id}">${it.short_label || it.id}</strong>
             ${pivotBadgeHtml}
+            ${adrBadge}
+            ${ext50Badge}
           </div>
-          <div style="color:var(--muted); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+          <div style="color:var(--muted); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.notes ? 'Notes: ' + it.notes : (it.name || '')}">
             ${livePriceHtml ? livePriceHtml + ' · ' : ''}${it.notes ? '📝 ' + it.notes : (it.name || '')}
           </div>
         </div>
@@ -7220,14 +9474,210 @@ function exportWatchlistTradingView() {
 }
 
 // ============================================================================
-// Universe Explorer (SPDR ETFs / Sectors / Themes / Stocks)
+// Universe Explorer (SPDR ETFs / Sectors / Themes / Stocks) & Group Drilldown
 // ============================================================================
+let groupViewFilter = 'leaderboard'; // 'leaderboard' | 'emerging' | 'headwind'
+let groupSortKey = 'score'; // 'score' | 'ret_1d' | 'ret_1w' | 'ret_1m' | 'ret_3m' | 'ret_ytd'
+let groupSortAsc = false;
+
+let currentDdGroup = '';
+let currentDdKind = 'theme';
+let currentDdStocks = [];
+let currentDdInfo = {};
+let ddSortKey = 'w1';
+let ddSortAsc = false;
+
+let stockContractionFilter = false;
+let stockContractionType = 'all';
+let stockContractionMaxRatio = 0.85;
+let stockSortKey = 'rs_score'; // 'rs_score' | 'ret_1d' | 'ret_3w' | 'ret_3m' | 'since_date' | 'max_ratio' | 'age_bars' | 'adr_pct'
+let stockSortAsc = false;
+let selectedSinceDate = '';
+let activeBaselineDate = '';
+let sinceReturnsData = null;
+let isFetchingSinceReturns = false;
+
+function toggleStockContractionFilter() {
+  stockContractionFilter = !stockContractionFilter;
+  const btn = document.getElementById('btn_stock_contracting');
+  if (btn) btn.classList.toggle('active', stockContractionFilter);
+  const selType = document.getElementById('sel_stock_contraction_type');
+  const selRatio = document.getElementById('sel_stock_contraction_ratio');
+  if (selType) selType.style.display = stockContractionFilter ? 'inline-block' : 'none';
+  if (selRatio) selRatio.style.display = stockContractionFilter ? 'inline-block' : 'none';
+  if (stockContractionFilter && stockSortKey === 'rs_score') {
+    stockSortKey = 'max_ratio';
+    stockSortAsc = true;
+    updateStockSortUi();
+  } else if (!stockContractionFilter && (stockSortKey === 'max_ratio' || stockSortKey === 'age_bars')) {
+    stockSortKey = 'rs_score';
+    stockSortAsc = false;
+    updateStockSortUi();
+  }
+  renderExplorerItems();
+}
+
+function onStockContractionTypeChange() {
+  const el = document.getElementById('sel_stock_contraction_type');
+  if (el) stockContractionType = el.value;
+  renderExplorerItems();
+}
+
+function onStockContractionRatioChange() {
+  const el = document.getElementById('sel_stock_contraction_ratio');
+  if (el) stockContractionMaxRatio = parseFloat(el.value) || 1.0;
+  renderExplorerItems();
+}
+
+function setStockSortKey(k) {
+  if (k === 'since_date') {
+    const dateInput = document.getElementById('input_stk_since_date');
+    if (dateInput) {
+      dateInput.style.display = 'inline-block';
+      if (!dateInput.value) {
+        const d = new Date();
+        d.setDate(d.getDate() - 21);
+        dateInput.value = d.toISOString().split('T')[0];
+      }
+      selectedSinceDate = dateInput.value;
+    }
+    if (stockSortKey === 'since_date') {
+      stockSortAsc = !stockSortAsc;
+      updateStockSortUi();
+      renderExplorerItems();
+      return;
+    }
+    stockSortKey = 'since_date';
+    stockSortAsc = false;
+    updateStockSortUi();
+    fetchSinceDateReturns(selectedSinceDate);
+    return;
+  }
+
+  if (stockSortKey === k) {
+    stockSortAsc = !stockSortAsc;
+  } else {
+    stockSortKey = k;
+    stockSortAsc = (k === 'max_ratio' || k === 'age_bars');
+  }
+  updateStockSortUi();
+  renderExplorerItems();
+}
+
+function onSinceDateChanged(val) {
+  if (!val) return;
+  selectedSinceDate = val;
+  stockSortKey = 'since_date';
+  stockSortAsc = false;
+  updateStockSortUi();
+  fetchSinceDateReturns(val);
+}
+
+function fetchSinceDateReturns(dateStr) {
+  if (!dateStr || isFetchingSinceReturns) return;
+  isFetchingSinceReturns = true;
+  const sinceBtn = document.getElementById('sort_stk_since_date');
+  if (sinceBtn) sinceBtn.textContent = '⏳...';
+
+  fetch(`/api/returns_since?date=${encodeURIComponent(dateStr)}`)
+    .then(r => r.json())
+    .then(data => {
+      isFetchingSinceReturns = false;
+      if (data && data.status === 'ok') {
+        activeBaselineDate = data.baseline_date || dateStr;
+        sinceReturnsData = data.returns || {};
+        if (catalogData && catalogData.stocks) {
+          catalogData.stocks.forEach(stk => {
+            stk.ret_since = (sinceReturnsData[stk.symbol] != null) ? sinceReturnsData[stk.symbol] : null;
+          });
+        }
+        if (sinceBtn) {
+          const shortDate = activeBaselineDate.slice(5);
+          sinceBtn.textContent = `Since ${shortDate}`;
+        }
+        renderExplorerItems();
+      } else {
+        if (sinceBtn) sinceBtn.textContent = 'Since';
+        console.warn('Failed to load returns since:', data ? data.error : 'Unknown error');
+      }
+    })
+    .catch(err => {
+      isFetchingSinceReturns = false;
+      if (sinceBtn) sinceBtn.textContent = 'Since';
+      console.error('Error fetching since date returns:', err);
+    });
+}
+
+function toggleStockSortDir() {
+  stockSortAsc = !stockSortAsc;
+  updateStockSortUi();
+  renderExplorerItems();
+}
+
+function updateStockSortUi() {
+  ['rs_score', 'ret_1d', 'ret_3w', 'ret_3m', 'since_date', 'max_ratio', 'age_bars', 'adr_pct'].forEach(k => {
+    const btn = document.getElementById(`sort_stk_${k}`);
+    if (btn) btn.classList.toggle('active', k === stockSortKey);
+  });
+  const dateInput = document.getElementById('input_stk_since_date');
+  if (dateInput) {
+    dateInput.style.display = (stockSortKey === 'since_date' || selectedSinceDate) ? 'inline-block' : 'none';
+  }
+  const dirBtn = document.getElementById('btn_stk_sort_dir');
+  if (dirBtn) dirBtn.textContent = stockSortAsc ? '▲' : '▼';
+}
+
 function switchExplorerCategory(cat) {
   explorerCategory = cat;
   ['etf', 'sector', 'theme', 'stock'].forEach(c => {
-    document.getElementById(`ex_tab_${c}`).classList.toggle('active', c === cat);
+    const el = document.getElementById(`ex_tab_${c}`);
+    if (el) el.classList.toggle('active', c === cat);
+  });
+  const grpControls = document.getElementById('group_perf_controls');
+  if (grpControls) {
+    grpControls.style.display = (cat === 'sector' || cat === 'theme') ? 'flex' : 'none';
+  }
+  const stkControls = document.getElementById('stock_perf_controls');
+  if (stkControls) {
+    stkControls.style.display = (cat === 'stock') ? 'flex' : 'none';
+  }
+  closeExplorerDrilldown();
+  renderExplorerItems();
+}
+
+function setGroupViewFilter(v) {
+  groupViewFilter = v;
+  ['leaderboard', 'emerging', 'headwind'].forEach(f => {
+    const btn = document.getElementById(`btn_grp_view_${f}`);
+    if (btn) btn.classList.toggle('active', f === v);
   });
   renderExplorerItems();
+}
+
+function setGroupSortKey(k) {
+  if (groupSortKey === k) {
+    groupSortAsc = !groupSortAsc;
+  } else {
+    groupSortKey = k;
+    groupSortAsc = false;
+  }
+  updateGroupSortUi();
+  renderExplorerItems();
+}
+
+function toggleGroupSortDir() {
+  groupSortAsc = !groupSortAsc;
+  updateGroupSortUi();
+  renderExplorerItems();
+}
+
+function updateGroupSortUi() {
+  ['score', 'ret_1d', 'ret_1w', 'ret_1m', 'ret_3m', 'ret_ytd'].forEach(k => {
+    const btn = document.getElementById(`sort_grp_${k}`);
+    if (btn) btn.classList.toggle('active', k === groupSortKey);
+  });
+  const dirBtn = document.getElementById('btn_grp_sort_dir');
+  if (dirBtn) dirBtn.textContent = groupSortAsc ? '▲' : '▼';
 }
 
 let explorerSearchTimer = null;
@@ -7236,7 +9686,11 @@ function onExplorerSearch() {
   const q = document.getElementById('explorer_search').value.trim();
   if (explorerCategory === 'stock' && q.length >= 1) {
     explorerSearchTimer = setTimeout(async () => {
-      const data = await fetch(`/api/catalog?q=${encodeURIComponent(q)}&type=stock&limit=200`).then(r => r.json());
+      let url = `/api/catalog?q=${encodeURIComponent(q)}&type=stock&limit=300`;
+      if (stockContractionFilter) {
+        url += `&contracting=1&contraction_type=${stockContractionType}&max_ratio=${stockContractionMaxRatio}`;
+      }
+      const data = await fetch(url).then(r => r.json());
       renderExplorerListData(data.stocks || []);
     }, 150);
   } else {
@@ -7253,6 +9707,68 @@ function renderExplorerItems() {
   else if (explorerCategory === 'theme') list = catalogData.themes || [];
   else list = catalogData.stocks || [];
 
+  if (explorerCategory === 'sector' || explorerCategory === 'theme') {
+    // 1. Filter by groupViewFilter (Leaderboard vs Emerging vs Headwind)
+    if (groupViewFilter === 'emerging') {
+      list = list.filter(it => (it.score >= 65 && it.badge_type !== 'veto') || (it.archetype && (it.archetype.includes('Surge') || it.archetype.includes('Power') || it.archetype.includes('Persistence'))));
+    } else if (groupViewFilter === 'headwind') {
+      list = list.filter(it => it.badge_type === 'veto' || (it.archetype && it.archetype.includes('Headwind')) || it.score < 35);
+    }
+
+    // 2. Sort by groupSortKey
+    list = [...list].sort((a, b) => {
+      let vA = a[groupSortKey];
+      let vB = b[groupSortKey];
+      if (typeof vA === 'string') {
+        return groupSortAsc ? (vA || '').localeCompare(vB || '') : (vB || '').localeCompare(vA || '');
+      }
+      vA = vA != null ? vA : -999999;
+      vB = vB != null ? vB : -999999;
+      return groupSortAsc ? vA - vB : vB - vA;
+    });
+
+    const countLabel = document.getElementById('grp_filter_count_label');
+    if (countLabel) {
+      countLabel.textContent = `${list.length} ${explorerCategory === 'sector' ? 'Sectors' : 'Themes'}`;
+    }
+  } else if (explorerCategory === 'stock') {
+    if (stockContractionFilter) {
+      list = list.filter(it => it.contraction && it.contraction.is_contracting && it.contraction.is_active);
+      if (stockContractionType !== 'all') {
+        list = list.filter(it => String(it.contraction.type_code) === stockContractionType);
+      }
+      list = list.filter(it => (it.contraction.max_ratio || 1.0) <= stockContractionMaxRatio);
+    }
+
+    list = [...list].sort((a, b) => {
+      let vA, vB;
+      if (stockSortKey === 'max_ratio') {
+        vA = a.contraction ? a.contraction.max_ratio : 999;
+        vB = b.contraction ? b.contraction.max_ratio : 999;
+      } else if (stockSortKey === 'age_bars') {
+        vA = a.contraction ? a.contraction.age_bars : 999;
+        vB = b.contraction ? b.contraction.age_bars : 999;
+      } else if (stockSortKey === 'since_date') {
+        vA = a.ret_since;
+        vB = b.ret_since;
+      } else {
+        vA = a[stockSortKey];
+        vB = b[stockSortKey];
+      }
+      if (typeof vA === 'string') {
+        return stockSortAsc ? (vA || '').localeCompare(vB || '') : (vB || '').localeCompare(vA || '');
+      }
+      vA = vA != null ? vA : -999999;
+      vB = vB != null ? vB : -999999;
+      return stockSortAsc ? vA - vB : vB - vA;
+    });
+
+    const countLabel = document.getElementById('stock_filter_count_label');
+    if (countLabel) {
+      countLabel.textContent = `${list.length} Stocks (${stockContractionFilter ? 'Coiling Now' : 'Active'})`;
+    }
+  }
+
   if (q) {
     list = list.filter(it => {
       const idUp = (it.id || '').toUpperCase();
@@ -7263,41 +9779,318 @@ function renderExplorerItems() {
       return idUp.includes(q) || idUp.includes(qEq) || nameUp.includes(q) || nameUp.includes(qEq) || focusUp.includes(q) || secUp.includes(q) || thmUp.includes(q);
     });
   }
-  renderExplorerListData(list.slice(0, 200));
+  renderExplorerListData(list.slice(0, 300));
 }
 
 function renderExplorerListData(list) {
   const container = document.getElementById('explorer_items_container');
+  if (!container) return;
   container.innerHTML = '';
   const activeId = getActiveChartIdentifier();
 
   list.forEach(it => {
     const row = document.createElement('div');
     row.className = 'wl-item' + (it.id === activeId ? ' active' : '');
-    const r1m = it.ret_1m || 0;
-    const r3m = it.ret_3m || 0;
+    const isGroup = it.type === 'sector' || it.type === 'theme';
+
     row.onclick = (e) => {
-      if (e.target.closest('.quick-add-btn')) return;
+      if (e.target.closest('.quick-add-btn') || e.target.closest('.grp-stocks-btn')) return;
       selectChartIdentifier(it.id);
     };
+
+    if (isGroup) {
+      const scoreCol = (it.score || 50) >= 80 ? '#10b981' : ((it.score || 50) >= 65 ? '#38bdf8' : ((it.score || 50) >= 50 ? '#f59e0b' : '#ef4444'));
+      const archBg = it.badge_type === 'veto' ? 'rgba(239,68,68,0.2)' : (it.badge_type === 'power' ? '#2e1065' : (it.badge_type === 'surge' ? '#064e3b' : '#1e293b'));
+      const archCol = it.badge_type === 'veto' ? '#f87171' : (it.badge_type === 'power' ? '#c4b5fd' : (it.badge_type === 'surge' ? '#6ee7b7' : '#94a3b8'));
+      const d1 = it.ret_1d != null ? it.ret_1d : 0;
+      const w1 = it.ret_1w != null ? it.ret_1w : 0;
+      const m1 = it.ret_1m != null ? it.ret_1m : 0;
+      const m3 = it.ret_3m != null ? it.ret_3m : 0;
+
+      row.innerHTML = `
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:5px; margin-bottom:2px;">
+            <span class="type-tag type-${it.type}">${it.type.toUpperCase()}</span>
+            <strong style="color:#fff; font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.name}">${it.name}</strong>
+            <span style="background:${scoreCol}22; color:${scoreCol}; border:1px solid ${scoreCol}44; font-size:9px; font-weight:800; padding:1px 4px; border-radius:3px;" title="Relative Strength / Performance Score: ${it.score || 50}">${it.score || 50}</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:4px; font-size:9.5px; flex-wrap:nowrap; overflow:hidden;">
+            <span style="background:${archBg}; color:${archCol}; font-size:8.5px; padding:1px 4px; border-radius:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:140px;" title="${it.archetype || ''}">${it.archetype || ''}</span>
+            <span style="color:#64748b; font-size:9px;">·</span>
+            <span class="${d1 >= 0 ? 'pos' : 'neg'}" style="font-size:9px; font-weight:600;" title="1-Day Return">1D:${d1 >= 0 ? '+' : ''}${d1.toFixed(1)}%</span>
+            <span class="${w1 >= 0 ? 'pos' : 'neg'}" style="font-size:9px; font-weight:600;" title="1-Week Return">1W:${w1 >= 0 ? '+' : ''}${w1.toFixed(1)}%</span>
+            <span class="${m1 >= 0 ? 'pos' : 'neg'}" style="font-size:9px;" title="1-Month Return">1M:${m1 >= 0 ? '+' : ''}${m1.toFixed(1)}%</span>
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
+          <button class="btn grp-stocks-btn" style="padding:2px 6px; font-size:10px; font-weight:700; background:#162236; color:#38bdf8; border:1px solid rgba(56,189,248,0.4); border-radius:4px; white-space:nowrap;" onclick="event.stopPropagation(); openExplorerGroupStocks('${it.name.replace(/'/g, "\\'")}', '${it.type}')" title="Inspect constituent stocks ranked by performance">🔍 Stocks (${it.member_count || 0})</button>
+          <button class="icon-btn quick-add-btn" style="width:22px; height:22px;" title="Add to active Watchlist" onclick="event.stopPropagation(); quickAddItemToWatchlist('${it.id.replace(/'/g, "\\'")}', '${(it.name || '').replace(/'/g, "\\'")}')">⭐</button>
+        </div>
+      `;
+    } else if (it.type === 'etf') {
+      const r3w = it.ret_3w != null ? it.ret_3w : (it.ret_1m || 0);
+      const r3m = it.ret_3m || 0;
+      const adrBadge = it.adr_pct != null ? `<span style="background:rgba(56,189,248,0.12); color:#38bdf8; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="Daily 20-Day ATR: ${it.adr_pct.toFixed(1)}%">ATR ${it.adr_pct.toFixed(1)}%</span>` : '';
+      const ext50Badge = it.ext_sma50_adr != null ? `<span style="background:${it.ext_sma50_adr >= 0 ? 'rgba(52,211,153,0.12)' : 'rgba(244,63,94,0.12)'}; color:${it.ext_sma50_adr >= 0 ? '#34d399' : '#f87171'}; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="50MA ATR Extension: ${it.ext_sma50_adr >= 0 ? '+' : ''}${it.ext_sma50_adr.toFixed(1)}x">${it.ext_sma50_adr >= 0 ? '+' : ''}${it.ext_sma50_adr.toFixed(1)}x 50MA</span>` : '';
+      const sectorFocus = it.focus || it.sector || it.category || 'ETF';
+
+      row.innerHTML = `
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-bottom:2px;">
+            <span class="type-tag type-${it.type}">${it.type.toUpperCase()}</span>
+            <strong style="color:#fff; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.symbol}">${it.symbol}</strong>
+            <span class="etf-sector-badge" style="background:#131c2e; color:#38bdf8; border:1px solid rgba(56,189,248,0.35); font-size:9.5px; font-weight:700; padding:1px 6px; border-radius:3px; cursor:pointer;" onclick="event.stopPropagation(); openExplorerGroupStocks('${it.symbol}', 'etf')" title="Click to view constituent stocks in ${sectorFocus}">
+              Sector: ${sectorFocus} ↗
+            </span>
+            ${adrBadge}
+            ${ext50Badge}
+          </div>
+          <div style="color:var(--muted); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.name || ''}">
+            ${it.name || ''}
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
+          ${(it.member_count && it.member_count > 0) ? `
+            <button class="btn grp-stocks-btn" style="padding:2px 6px; font-size:10px; font-weight:700; background:#162236; color:#38bdf8; border:1px solid rgba(56,189,248,0.4); border-radius:4px; white-space:nowrap;" onclick="event.stopPropagation(); openExplorerGroupStocks('${it.symbol}', 'etf')" title="Inspect ${it.member_count} constituent stocks">
+              🔍 Stocks (${it.member_count})
+            </button>
+          ` : ''}
+          <span class="rs-badge ${(it.rs_score || 0) >= 85 ? 'elite' : ''}">RS ${it.rs_score || 50}</span>
+          <div style="text-align:right; min-width:50px;">
+            <div class="${r3w >= 0 ? 'pos' : 'neg'}" style="font-weight:700; font-size:11px;">3W: ${r3w >= 0 ? '+' : ''}${r3w.toFixed(1)}%</div>
+            <div class="${r3m >= 0 ? 'pos' : 'neg'}" style="font-size:9px;">3M: ${r3m >= 0 ? '+' : ''}${r3m.toFixed(1)}%</div>
+          </div>
+          <button class="icon-btn quick-add-btn" style="width:22px; height:22px;" title="Add to active Watchlist" onclick="event.stopPropagation(); quickAddItemToWatchlist('${it.id.replace(/'/g, "\\'")}', '${(it.name || '').replace(/'/g, "\\'")}')">⭐</button>
+        </div>
+      `;
+    } else {
+      const r1d = it.ret_1d != null ? it.ret_1d : 0;
+      const r3w = it.ret_3w != null ? it.ret_3w : (it.ret_1m || 0);
+      const r3m = it.ret_3m != null ? it.ret_3m : 0;
+      const rSince = it.ret_since;
+
+      let topMetricHtml = '';
+      let botMetricHtml = '';
+
+      if (stockSortKey === 'ret_1d') {
+        topMetricHtml = `<div class="${r1d >= 0 ? 'pos' : 'neg'}" style="font-weight:800; font-size:11px;">1D: ${r1d >= 0 ? '+' : ''}${r1d.toFixed(1)}%</div>`;
+        botMetricHtml = `<div class="${r3w >= 0 ? 'pos' : 'neg'}" style="font-size:9px;">3W: ${r3w >= 0 ? '+' : ''}${r3w.toFixed(1)}%</div>`;
+      } else if (stockSortKey === 'since_date' && rSince != null) {
+        topMetricHtml = `<div class="${rSince >= 0 ? 'pos' : 'neg'}" style="font-weight:800; font-size:11px;" title="Return since ${activeBaselineDate}">Since: ${rSince >= 0 ? '+' : ''}${rSince.toFixed(1)}%</div>`;
+        botMetricHtml = `<div class="${r3w >= 0 ? 'pos' : 'neg'}" style="font-size:9px;">3W: ${r3w >= 0 ? '+' : ''}${r3w.toFixed(1)}%</div>`;
+      } else if (stockSortKey === 'ret_3m') {
+        topMetricHtml = `<div class="${r3m >= 0 ? 'pos' : 'neg'}" style="font-weight:800; font-size:11px;">3M: ${r3m >= 0 ? '+' : ''}${r3m.toFixed(1)}%</div>`;
+        botMetricHtml = `<div class="${r3w >= 0 ? 'pos' : 'neg'}" style="font-size:9px;">3W: ${r3w >= 0 ? '+' : ''}${r3w.toFixed(1)}%</div>`;
+      } else {
+        topMetricHtml = `<div class="${r3w >= 0 ? 'pos' : 'neg'}" style="font-weight:800; font-size:11px;">3W: ${r3w >= 0 ? '+' : ''}${r3w.toFixed(1)}%</div>`;
+        botMetricHtml = `<div class="${r3m >= 0 ? 'pos' : 'neg'}" style="font-size:9px;">3M: ${r3m >= 0 ? '+' : ''}${r3m.toFixed(1)}%</div>`;
+      }
+
+      const adrBadge = it.adr_pct != null ? `<span style="background:rgba(56,189,248,0.12); color:#38bdf8; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="Daily 20-Day ATR: ${it.adr_pct.toFixed(1)}%">ATR ${it.adr_pct.toFixed(1)}%</span>` : '';
+      const ext50Badge = it.ext_sma50_adr != null ? `<span style="background:${it.ext_sma50_adr >= 0 ? 'rgba(52,211,153,0.12)' : 'rgba(244,63,94,0.12)'}; color:${it.ext_sma50_adr >= 0 ? '#34d399' : '#f87171'}; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="50MA ATR Extension: ${it.ext_sma50_adr >= 0 ? '+' : ''}${it.ext_sma50_adr.toFixed(1)}x">${it.ext_sma50_adr >= 0 ? '+' : ''}${it.ext_sma50_adr.toFixed(1)}x 50MA</span>` : '';
+
+      const c = it.contraction;
+      let contrBadge = '';
+      if (c && c.is_contracting) {
+        const cCol = c.type_code === 1 ? '#10b981' : (c.type_code === 3 ? '#38bdf8' : (c.type_code === 4 ? '#f43f5e' : (c.type_code === 2 ? '#f59e0b' : '#a855f7')));
+        const shortName = c.type_code === 1 ? `VCP ${c.max_ratio}x` : (c.type_code === 3 ? 'Asc Coil' : (c.type_code === 4 ? 'Desc Coil' : (c.type_code === 2 ? `Funnel ${c.max_ratio}x` : 'Inside Coil')));
+        contrBadge = `<span style="background:${cCol}22; color:${cCol}; border:1px solid ${cCol}66; font-size:8.5px; font-weight:800; padding:1px 4px; border-radius:3px; cursor:help;" title="${c.type_name}: ${c.detail} (${c.age_bars}b ago)">🌀 ${shortName}</span>`;
+      }
+
+      row.innerHTML = `
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+            <span class="type-tag type-${it.type}">${it.type.toUpperCase()}</span>
+            <strong style="color:#fff; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.symbol}">${it.symbol}</strong>
+            ${it.member_count ? `<span style="color:var(--muted); font-size:10px;">(${it.member_count})</span>` : ''}
+            ${contrBadge}
+            ${adrBadge}
+            ${ext50Badge}
+          </div>
+          <div style="color:var(--muted); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${it.name || ''}">
+            ${it.name || ''}
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+          <span class="rs-badge ${(it.rs_score || 0) >= 85 ? 'elite' : ''}">RS ${it.rs_score || 50}</span>
+          <div style="text-align:right; min-width:52px;">
+            ${topMetricHtml}
+            ${botMetricHtml}
+          </div>
+          <button class="icon-btn quick-add-btn" style="width:22px; height:22px;" title="Add to active Watchlist" onclick="event.stopPropagation(); quickAddItemToWatchlist('${it.id.replace(/'/g, "\\'")}', '${(it.name || '').replace(/'/g, "\\'")}')">⭐</button>
+        </div>
+      `;
+    }
+    container.appendChild(row);
+  });
+}
+
+function openExplorerGroupStocks(name, kind) {
+  currentDdGroup = name;
+  currentDdKind = kind;
+  const mainPane = document.getElementById('explorer_main_pane');
+  const ddPane = document.getElementById('explorer_drilldown_pane');
+  if (mainPane) mainPane.style.display = 'none';
+  if (ddPane) ddPane.style.display = 'flex';
+
+  const titleEl = document.getElementById('dd_title');
+  const subEl = document.getElementById('dd_subtitle');
+  if (titleEl) {
+    if (kind === 'etf') {
+      const etfItem = (catalogData.etfs || []).find(e => e.symbol === name || e.id === name);
+      const focusStr = etfItem && (etfItem.focus || etfItem.sector) ? ` - ${etfItem.focus || etfItem.sector}` : '';
+      titleEl.textContent = `${name}${focusStr} (ETF / SECTOR)`;
+    } else {
+      titleEl.textContent = `${name} (${kind.toUpperCase()})`;
+    }
+  }
+  if (subEl) subEl.textContent = 'Loading constituent stocks...';
+
+  const btnChart = document.getElementById('btn_dd_chart');
+  if (btnChart) {
+    btnChart.onclick = () => selectChartIdentifier(kind === 'sector' ? ('SECTOR:' + name) : (kind === 'theme' ? ('THEME:' + name) : name));
+  }
+
+  const container = document.getElementById('dd_stocks_container');
+  if (container) {
+    container.innerHTML = '<div style="padding:24px; text-align:center; color:#94a3b8; font-size:11px;">Fetching constituent stocks & performance history...</div>';
+  }
+
+  fetch(`/api/group_stocks?group=${encodeURIComponent(name)}&kind=${kind}`)
+    .then(r => r.json())
+    .then(data => {
+      if (!data || !data.stocks) {
+        if (container) container.innerHTML = `<div style="padding:20px; color:#f87171;">No constituent stocks found for ${name}.</div>`;
+        return;
+      }
+      currentDdStocks = data.stocks || [];
+      currentDdInfo = data.info || {};
+      const info = currentDdInfo;
+      const scoreCol = (info.score || 50) >= 80 ? '#10b981' : ((info.score || 50) >= 65 ? '#38bdf8' : ((info.score || 50) >= 50 ? '#f59e0b' : '#ef4444'));
+      if (subEl) {
+        subEl.innerHTML = `Score: <b style="color:${scoreCol};">${info.score || '·'}</b> · ${info.primary_archetype || ''} · <b>${data.count} Stocks</b>`;
+      }
+      renderDrilldownStocks();
+    })
+    .catch(e => {
+      if (container) container.innerHTML = `<div style="padding:20px; color:#f87171;">Error loading stocks: ${e.message}</div>`;
+    });
+}
+
+function closeExplorerDrilldown() {
+  const mainPane = document.getElementById('explorer_main_pane');
+  const ddPane = document.getElementById('explorer_drilldown_pane');
+  if (mainPane) mainPane.style.display = 'flex';
+  if (ddPane) ddPane.style.display = 'none';
+}
+
+function setDdSortKey(k) {
+  if (ddSortKey === k) {
+    ddSortAsc = !ddSortAsc;
+  } else {
+    ddSortKey = k;
+    ddSortAsc = false;
+  }
+  updateDdSortUi();
+  renderDrilldownStocks();
+}
+
+function toggleDdSortDir() {
+  ddSortAsc = !ddSortAsc;
+  updateDdSortUi();
+  renderDrilldownStocks();
+}
+
+function updateDdSortUi() {
+  ['w1', 'd1', 'm1', 'm3', 'ytd', 'price', 'dvol_m', 'adr_pct', 'ext_sma50_adr'].forEach(k => {
+    const btn = document.getElementById(`dd_sort_${k}`);
+    if (btn) btn.classList.toggle('active', k === ddSortKey);
+  });
+  const dirBtn = document.getElementById('btn_dd_sort_dir');
+  if (dirBtn) dirBtn.textContent = ddSortAsc ? '▲' : '▼';
+}
+
+function renderDrilldownStocks() {
+  const container = document.getElementById('dd_stocks_container');
+  if (!container) return;
+  const q = (document.getElementById('dd_search_input')?.value || '').trim().toUpperCase();
+
+  let list = [...currentDdStocks];
+  if (q) {
+    list = list.filter(s => (s.symbol || '').toUpperCase().includes(q) || (s.name || '').toUpperCase().includes(q));
+  }
+
+  list.sort((a, b) => {
+    let vA = a[ddSortKey];
+    let vB = b[ddSortKey];
+    if (typeof vA === 'string') {
+      return ddSortAsc ? (vA || '').localeCompare(vB || '') : (vB || '').localeCompare(vA || '');
+    }
+    vA = vA != null ? vA : -999999;
+    vB = vB != null ? vB : -999999;
+    return ddSortAsc ? vA - vB : vB - vA;
+  });
+
+  if (!list.length) {
+    container.innerHTML = '<div style="padding:20px; text-align:center; color:#64748b; font-size:11px;">No matching stocks.</div>';
+    return;
+  }
+
+  container.innerHTML = '';
+  const activeId = getActiveChartIdentifier();
+
+  list.forEach((s, idx) => {
+    const row = document.createElement('div');
+    row.className = 'wl-item' + (s.symbol === activeId ? ' active' : '');
+    row.onclick = (e) => {
+      if (e.target.closest('.quick-add-btn')) return;
+      selectChartIdentifier(s.symbol);
+    };
+
+    const d1 = s.d1 != null ? s.d1 : null;
+    const w1 = s.w1 != null ? s.w1 : null;
+    const m1 = s.m1 != null ? s.m1 : null;
+    const m3 = s.m3 != null ? s.m3 : null;
+    const ytd = s.ytd != null ? s.ytd : null;
+
+    const fmtP = (val, lbl) => {
+      if (val == null) return `<span style="color:#64748b;">${lbl}: ·</span>`;
+      const c = val >= 0 ? 'pos' : 'neg';
+      return `<span class="${c}" style="font-weight:600;">${lbl}: ${val >= 0 ? '+' : ''}${val.toFixed(1)}%</span>`;
+    };
+
+    const epBadge = s.ep_count > 0 
+      ? `<span style="background:rgba(16,185,129,0.2); color:#34d399; border:1px solid rgba(16,185,129,0.4); font-size:9px; font-weight:800; padding:1px 5px; border-radius:3px;">${s.ep_count} EPs</span>`
+      : '';
+
+    const adrBadge = s.adr_pct != null 
+      ? `<span style="background:rgba(56,189,248,0.12); color:#38bdf8; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="Daily 20-Day ATR: ${s.adr_pct.toFixed(1)}%">ATR ${s.adr_pct.toFixed(1)}%</span>` 
+      : '';
+    const ext50Badge = s.ext_sma50_adr != null 
+      ? `<span style="background:${s.ext_sma50_adr >= 0 ? 'rgba(52,211,153,0.12)' : 'rgba(244,63,94,0.12)'}; color:${s.ext_sma50_adr >= 0 ? '#34d399' : '#f87171'}; font-size:8.5px; font-weight:700; padding:1px 4px; border-radius:3px;" title="50MA ATR Extension: ${s.ext_sma50_adr >= 0 ? '+' : ''}${s.ext_sma50_adr.toFixed(1)}x">${s.ext_sma50_adr >= 0 ? '+' : ''}${s.ext_sma50_adr.toFixed(1)}x 50MA</span>` 
+      : '';
+
     row.innerHTML = `
       <div style="min-width:0; flex:1;">
-        <div style="display:flex; align-items:center; gap:5px;">
-          <span class="type-tag type-${it.type}">${it.type.toUpperCase()}</span>
-          <strong style="color:#fff; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${it.type === 'sector' || it.type === 'theme' ? it.name : it.symbol}</strong>
-          ${it.member_count ? `<span style="color:var(--muted); font-size:10px;">(${it.member_count})</span>` : ''}
+        <div style="display:flex; align-items:center; gap:5px; margin-bottom:2px; flex-wrap:wrap;">
+          <span style="color:#64748b; font-size:9.5px; width:16px;">${idx + 1}</span>
+          <strong style="color:#fff; font-size:12px;" title="${s.name || s.symbol}">${s.symbol}</strong>
+          ${s.price != null ? `<span style="color:#cbd5e1; font-size:11px; font-weight:600;">$${s.price.toFixed(2)}</span>` : ''}
+          ${epBadge}
+          ${adrBadge}
+          ${ext50Badge}
         </div>
-        <div style="color:var(--muted); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
-          ${it.type === 'sector' || it.type === 'theme' ? (it.archetype || '') : (it.name || '')}
+        <div style="display:flex; align-items:center; gap:6px; font-size:9.5px; flex-wrap:wrap;">
+          ${fmtP(d1, '1D')}
+          ${fmtP(w1, '1W')}
+          ${fmtP(m1, '1M')}
+          ${fmtP(m3, '3M')}
+          ${fmtP(ytd, 'YTD')}
         </div>
       </div>
-      <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-        <span class="rs-badge ${(it.rs_score || 0) >= 85 ? 'elite' : ''}">RS ${it.rs_score || 50}</span>
-        <div style="text-align:right; min-width:48px;">
-          <div class="${r1m >= 0 ? 'pos' : 'neg'}" style="font-weight:700; font-size:11px;">1M: ${r1m >= 0 ? '+' : ''}${r1m.toFixed(1)}%</div>
-          <div class="${r3m >= 0 ? 'pos' : 'neg'}" style="font-size:9px;">3M: ${r3m >= 0 ? '+' : ''}${r3m.toFixed(1)}%</div>
-        </div>
-        <button class="icon-btn quick-add-btn" style="width:22px; height:22px;" title="Add to active Watchlist" onclick="quickAddItemToWatchlist('${it.id.replace(/'/g, "\\'")}', '${(it.name || '').replace(/'/g, "\\'")}')">⭐</button>
+      <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
+        ${s.dvol_m ? `<span style="color:#64748b; font-size:9px;">$${s.dvol_m.toFixed(0)}M</span>` : ''}
+        <button class="icon-btn quick-add-btn" style="width:22px; height:22px;" title="Add to active Watchlist" onclick="event.stopPropagation(); quickAddItemToWatchlist('${s.symbol}', '${(s.name || s.symbol).replace(/'/g, "\\'")}')">⭐</button>
       </div>
     `;
     container.appendChild(row);
@@ -7355,7 +10148,7 @@ function isNqSymbol(sym) {
   return s === 'NQ=F' || s === 'MNQ=F' || s === 'NQ' || s === 'MNQ' || isGcSymbol(s) || isClSymbol(s) || isBtcSymbol(s) || isSiSymbol(s);
 }
 
-let futuresModelMode = localStorage.getItem('ep_futures_model_mode') || 'current';
+let futuresModelMode = localStorage.getItem('ep_futures_model_mode') || 'wickless';
 
 function setFuturesModelMode(mode) {
   futuresModelMode = mode || 'current';
@@ -7364,12 +10157,32 @@ function setFuturesModelMode(mode) {
   } catch (e) {}
   const mvEl = document.getElementById('cfg_pivot_model_ver');
   if (mvEl) {
-    mvEl.value = (futuresModelMode === 'wickless') ? 'wickless' : 'v3';
+    if (futuresModelMode === 'wickless') {
+      mvEl.value = 'wickless';
+    } else if (futuresModelMode === 'trendlab') {
+      mvEl.value = 'trendlab';
+    } else if (mvEl.value === 'wickless') {
+      mvEl.value = 'v3';
+    }
     try {
       localStorage.setItem('ep_wl_pivot_model_ver', mvEl.value);
     } catch (e) {}
   }
   syncFuturesModelModeUI();
+
+  const isWl = (futuresModelMode === 'wickless');
+  fetch('/api/tws_live_poll', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'set',
+      futures_model_mode: futuresModelMode,
+      use_wickless: isWl,
+    }),
+  }).then(r => r.json()).then(data => {
+    if (data) applyTwsLivePollPayload(data, true);
+  }).catch(() => {});
+
   loadChart(false, true);
 }
 
@@ -7547,7 +10360,7 @@ function initChartEngine() {
       timeVisible: false,
       secondsVisible: false,
       borderColor: '#1e293b',
-      rightOffset: 8,
+      rightOffset: 14,
       barSpacing: 7,
       minBarSpacing: 0.15,
     },
@@ -7649,6 +10462,9 @@ function initChartEngine() {
   chart.timeScale().subscribeVisibleTimeRangeChange(() => {
     scheduleLarssonRender();
     renderAllDrawings();
+  });
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+    applyMarkerTextVisibility(false);
   });
 
   chart.subscribeCrosshairMove(param => {
@@ -7776,7 +10592,8 @@ function fitYAxisToVisibleBars(bars) {
     } catch (e) {}
   }
 
-  // Always reset Y-axis autoScale to true so switching tickers immediately scales to the new ticker's visible bars
+  // Always reset Y-axis autoScale to true (toggle false -> true) so switching tickers immediately scales to the new ticker's visible bars
+  chart.priceScale('right').applyOptions({ autoScale: false });
   chart.priceScale('right').applyOptions({
     autoScale: true,
     scaleMargins: { top: 0.08, bottom: 0.24 },
@@ -7792,24 +10609,48 @@ function fitYAxisToVisibleBars(bars) {
         chart.timeScale().setVisibleLogicalRange({ from: 0, to: Math.max(10, nBars - 1) + 6 });
       } catch (e) {}
     }
+    chart.priceScale('right').applyOptions({ autoScale: false });
     chart.priceScale('right').applyOptions({ autoScale: true });
     scheduleLarssonRender();
     renderAllDrawings();
+    applyMarkerTextVisibility(true);
   });
 }
 
+let lastLoadedSymbol = '';
+let lastLoadedIsRatio = false;
+let lastLoadedPartB = '';
+let lastLoadedInterval = '';
+let lastLoadedHistoryWindow = '2y';
 let lastLoadedChartKey = '';
 
 async function loadChart(forceFullTimeFit = false, preserveViewport = false) {
   syncNqIntervalToolbarUI();
   let modelVer = document.getElementById('cfg_pivot_model_ver')?.value || 'v3';
-  if (!isRatioMode && isNqSymbol(partA) && futuresModelMode === 'wickless') {
+  if (!isRatioMode && isNqSymbol(partA) && futuresModelMode === 'wickless' && modelVer !== 'trendlab') {
     modelVer = 'wickless';
   }
   const activeKey = `${partA}|${isRatioMode ? partB : ''}|${historyWindow}|${chartInterval}|${modelVer}`;
-  const canPreserve = !!(preserveViewport && !forceFullTimeFit && chart && activeKey === lastLoadedChartKey);
+
+  const isSameAssetAndInterval = chart &&
+    (lastLoadedSymbol === partA) &&
+    (lastLoadedIsRatio === isRatioMode) &&
+    (lastLoadedPartB === (isRatioMode ? partB : '')) &&
+    (lastLoadedInterval === chartInterval) &&
+    (lastLoadedHistoryWindow === historyWindow);
+
   const prevBarsLen = (currentChartData && currentChartData.bars) ? currentChartData.bars.length : 0;
-  const savedLogicalRange = canPreserve ? chart.timeScale().getVisibleLogicalRange() : null;
+  let savedLogicalRange = null;
+  if (!forceFullTimeFit && chart && prevBarsLen > 0) {
+    try {
+      const lr = chart.timeScale().getVisibleLogicalRange();
+      if (lr && Number.isFinite(lr.from) && Number.isFinite(lr.to) && lr.to > lr.from) {
+        savedLogicalRange = lr;
+      }
+    } catch (e) {
+      savedLogicalRange = null;
+    }
+  }
 
   const larssonSpan = document.getElementById('cfg_larsson_span').value || '32';
   const emaSpans = getConfiguredEmaSpans().join(',');
@@ -7830,6 +10671,11 @@ async function loadChart(forceFullTimeFit = false, preserveViewport = false) {
     data.exhaustion._byDate = map;
   }
   currentChartData = data;
+  lastLoadedSymbol = partA;
+  lastLoadedIsRatio = isRatioMode;
+  lastLoadedPartB = isRatioMode ? partB : '';
+  lastLoadedInterval = chartInterval;
+  lastLoadedHistoryWindow = historyWindow;
   lastLoadedChartKey = activeKey;
 
   if (chart) {
@@ -7861,22 +10707,27 @@ async function loadChart(forceFullTimeFit = false, preserveViewport = false) {
   document.getElementById('hdr_asset_sym').textContent = asset.key || asset.id;
   document.getElementById('hdr_asset_name').textContent = asset.name || '';
 
+  const hdrAtr = document.getElementById('hdr_ticker_atr_badge');
+  const pf = data.performance || {};
+  if (hdrAtr) {
+    if (pf.adr_pct) {
+      hdrAtr.style.display = 'inline-block';
+      const extStr = pf.ext_sma50_adr != null ? ` · ${pf.ext_sma50_adr >= 0 ? '+' : ''}${pf.ext_sma50_adr.toFixed(1)}x 50MA` : '';
+      hdrAtr.textContent = `ATR: ${pf.adr_pct.toFixed(1)}%${extStr}`;
+      hdrAtr.title = `Daily 20-Day ATR: ${pf.adr_pct.toFixed(2)}% | 50 SMA Distance: ${pf.ext_sma50_adr != null ? pf.ext_sma50_adr.toFixed(2) : '--'} ATR multiples`;
+    } else {
+      hdrAtr.style.display = 'none';
+    }
+  }
+
   if (data.larsson_spans) {
     document.getElementById('lbl_larsson_spans').textContent = `(${data.larsson_spans.join(', ')})`;
   }
 
-  // Clear markers, price lines, and all series first so LightweightCharts v4 DataLayer cleanly transitions
-  // between 1D BusinessDay string timestamps and 15M/1H/4H UTCTimestamp integers without throwing in Series.Yl
+  // Clear markers and price lines
   try {
     candleSeries.setMarkers([]);
     clearNqTradePlanLinesOnChart();
-    [
-      candleSeries, volumeSeries, volMa20Series,
-      ema8Series, ema10Series, ema20Series, ema21Series,
-      sma50Series, sma200Series,
-      larssonFastSeries, larssonSlowSeries,
-      rsLineSeries, rsMaSeries,
-    ].forEach(s => { if (s) s.setData([]); });
   } catch (e) {}
 
   // Feed Series
@@ -7904,15 +10755,30 @@ async function loadChart(forceFullTimeFit = false, preserveViewport = false) {
 
   updateIndicatorVisibility();
   renderEPMarkers();
-  if (canPreserve && savedLogicalRange) {
-    const newBarsLen = (data.bars || []).length;
-    const deltaBars = (prevBarsLen > 0 && newBarsLen > prevBarsLen) ? (newBarsLen - prevBarsLen) : 0;
-    try {
-      chart.timeScale().setVisibleLogicalRange({
-        from: savedLogicalRange.from + deltaBars,
-        to: savedLogicalRange.to + deltaBars,
-      });
-    } catch (e) {}
+  const newBarsLen = (data.bars || []).length;
+  const WL_MIN_RIGHT = 14;
+  if (!forceFullTimeFit && savedLogicalRange && newBarsLen > 0) {
+    const span = savedLogicalRange.to - savedLogicalRange.from;
+    const offsetFromRight = (prevBarsLen - 1) - savedLogicalRange.to;
+    const adjOffset = (offsetFromRight <= 2) ? Math.min(offsetFromRight, -WL_MIN_RIGHT) : offsetFromRight;
+    const newTo = (newBarsLen - 1) - offsetFromRight + (offsetFromRight - adjOffset);
+    const newFrom = newTo - span;
+    requestAnimationFrame(() => {
+      if (!chart) return;
+      try {
+        chart.timeScale().setVisibleLogicalRange({ from: newFrom, to: newTo });
+      } catch (e) {}
+      try {
+        chart.priceScale('right').applyOptions({ autoScale: false });
+        chart.priceScale('right').applyOptions({
+          autoScale: true,
+          scaleMargins: { top: 0.08, bottom: 0.24 },
+        });
+      } catch (e) {}
+      scheduleLarssonRender();
+      renderAllDrawings();
+      applyMarkerTextVisibility(true);
+    });
   } else {
     fitYAxisToVisibleBars(data.bars || [], forceFullTimeFit);
   }
@@ -7927,14 +10793,16 @@ async function loadChart(forceFullTimeFit = false, preserveViewport = false) {
 }
 
 function reloadChart() {
-  loadChart(false, true);
+  persistChartSettings();
+  loadChart(false);
 }
 
 function setHistoryWindow(win) {
   historyWindow = win;
-  ['3m', '6m', '1y', '2y', '5y', 'full'].forEach(w => {
-    document.getElementById(`tf_${w}`)?.classList.toggle('active', w === win);
+  ['3m', '6m', '1y', '2y', '5y', '10y', 'full'].forEach(w => {
+    document.getElementById(`tf_${w}`)?.classList.toggle('active', (w === win || (w === 'full' && (win === 'max' || win === 'all'))));
   });
+  persistChartSettings();
   loadChart(true);
 }
 
@@ -7964,17 +10832,51 @@ function resolvePivotTriggerPrice(ce, thr) {
 
 function fmtPivotIntrabarSuffix(ce, thr, showIntrabar) {
   if (!showIntrabar) return '';
-  if (ce.trade_plan && ce.trade_plan.entry_px) {
-    const tp = ce.trade_plan;
-    const tShort = ((tp.bar_time || ce.time_str || '').replace(/^\d{4}-/, '').replace(/\s*LIVE$/i, '')).trim();
-    const tBadge = tShort ? ` [${tShort}]` : '';
-    const dec = Number(tp.entry_px) < 100 ? 2 : (Number(tp.entry_px) < 1000 ? 1 : 0);
-    return `${tBadge} @${Number(tp.entry_px).toFixed(dec)} [SL ${Number(tp.stop_px).toFixed(dec)} | TP1 ${Number(tp.target1_px).toFixed(dec)}]`;
+  const isHi = ce.type === 'ut_high' || ce.type === 'dt_high' || ce.type === 'maj_ut_top' || ce.is_high_pivot;
+  const isWl = !!ce.is_wickless;
+
+  let timeBadge = '';
+  if (ce.time_badge) {
+    timeBadge = ce.time_badge;
+  } else if (isWl) {
+    timeBadge = ce.touch_time || 'Touch';
+  } else {
+    timeBadge = ce.earliest_time || (ce.trade_plan && ce.trade_plan.time_badge) || '';
   }
-  const numP = resolvePivotTriggerPrice(ce, thr);
-  if (isNaN(numP)) return '';
-  const pStr = Math.abs(numP) < 10 ? numP.toFixed(3) : numP.toFixed(2);
-  return ` @$${pStr}`;
+  if (!timeBadge && ce.trade_plan && ce.trade_plan.bar_time) {
+    timeBadge = (ce.trade_plan.bar_time || '').replace(/^\d{4}-/, '').trim();
+  }
+
+  let detectP = NaN;
+  if (isWl) {
+    detectP = (ce.touch_trigger_price !== undefined && ce.touch_trigger_price !== null)
+      ? Number(ce.touch_trigger_price)
+      : (ce.touch_price !== undefined ? Number(ce.touch_price) : (isHi ? Number(ce.high) : Number(ce.low)));
+  } else {
+    if (ce.earliest_price !== undefined && ce.earliest_price !== null && !isNaN(Number(ce.earliest_price))) {
+      detectP = Number(ce.earliest_price);
+    } else if (ce.trade_plan && ce.trade_plan.entry_px && !isNaN(Number(ce.trade_plan.entry_px))) {
+      detectP = Number(ce.trade_plan.entry_px);
+    } else {
+      detectP = resolvePivotTriggerPrice(ce, thr);
+    }
+  }
+
+  if (isNaN(detectP) || detectP <= 0) return '';
+
+  const extP = (ce.extreme_price !== undefined && ce.extreme_price !== null && !isNaN(Number(ce.extreme_price)))
+    ? Number(ce.extreme_price)
+    : (isHi ? Number(ce.high) : Number(ce.low));
+
+  const isFutures = Math.abs(detectP) >= 1000;
+  const dec = isFutures ? (detectP % 1 === 0 ? 0 : 2) : (Math.abs(detectP) < 10 ? 3 : 2);
+  const pStr = detectP.toFixed(dec);
+  const extDiff = !isNaN(extP) ? Math.abs(extP - detectP) : 0;
+  const extStr = extDiff > (isFutures ? 0.5 : 0.05)
+    ? ` (${isHi ? 'Hi' : 'Lo'} ${isFutures ? '' : '$'}${extP.toFixed(dec)})`
+    : '';
+  const tStr = timeBadge ? ` [${timeBadge}]` : '';
+  return `${tStr} @${isFutures ? '' : '$'}${pStr}${extStr}`;
 }
 
 function updateIntrabarTriggerRow(exh) {
@@ -7988,17 +10890,34 @@ function updateIntrabarTriggerRow(exh) {
     ...(exh.dt_low_events || []),
     ...(exh.maj_ut_top_events || []),
     ...(exh.maj_dt_low_events || []),
+    ...(exh.hl_floor_events || []),
+    ...(exh.ll_ceiling_events || []),
   ].filter(e => {
     const mThr = thrMap[e.type] !== undefined ? thrMap[e.type] : 50;
     return e.prob_pct >= mThr;
   }).sort((a, b) => compareChartTime(a.date, b.date));
   if (allEvs.length > 0) {
     const lastEv = allEvs[allEvs.length - 1];
-    const isHi = lastEv.type === 'ut_high' || lastEv.type === 'dt_high' || lastEv.type === 'maj_ut_top';
+    const isHi = lastEv.type === 'ut_high' || lastEv.type === 'dt_high' || lastEv.type === 'maj_ut_top' || lastEv.type === 'll_ceiling' || lastEv.is_high_pivot;
+    const isWl = !!lastEv.is_wickless;
     const mThr = thrMap[lastEv.type] !== undefined ? thrMap[lastEv.type] : 50;
-    const trigP = resolvePivotTriggerPrice(lastEv, mThr);
-    const extP = isHi ? lastEv.high : lastEv.low;
-    const dec = Math.abs(Number(trigP)) < 10 ? 3 : 2;
+    let detectP = NaN;
+    if (isWl) {
+      detectP = (lastEv.touch_trigger_price !== undefined && lastEv.touch_trigger_price !== null)
+        ? Number(lastEv.touch_trigger_price)
+        : (lastEv.touch_price !== undefined ? Number(lastEv.touch_price) : (isHi ? Number(lastEv.high) : Number(lastEv.low)));
+    } else {
+      if (lastEv.earliest_price !== undefined && lastEv.earliest_price !== null && !isNaN(Number(lastEv.earliest_price))) {
+        detectP = Number(lastEv.earliest_price);
+      } else {
+        detectP = resolvePivotTriggerPrice(lastEv, mThr);
+      }
+    }
+    const extP = (lastEv.extreme_price !== undefined && lastEv.extreme_price !== null && !isNaN(Number(lastEv.extreme_price)))
+      ? Number(lastEv.extreme_price)
+      : (isHi ? Number(lastEv.high) : Number(lastEv.low));
+    const isFutures = Math.abs(detectP) >= 1000;
+    const dec = isFutures ? (detectP % 1 === 0 ? 0 : 2) : (Math.abs(detectP) < 10 ? 3 : 2);
     const lblMap = {
       ut_high: 'UT High',
       ut_low: 'UT Low',
@@ -8006,9 +10925,17 @@ function updateIntrabarTriggerRow(exh) {
       dt_low: 'DT Low',
       maj_ut_top: '👑 Major Top',
       maj_dt_low: '🚀 Major Bottom',
+      hl_floor: '🛡️ HL Floor',
+      ll_ceiling: '🧱 LL Ceiling',
     };
     const dtStr = lastEv.date_str || fmtChartTimeLabel(lastEv.date);
-    trigRowEl.textContent = `${dtStr} ${lblMap[lastEv.type] || lastEv.type} (≥${Math.round(mThr)}%): @$${Number(trigP).toFixed(dec)} (${isHi ? 'Hi' : 'Lo'} $${Number(extP).toFixed(dec)})`;
+    const tBadge = lastEv.time_badge || lastEv.earliest_time || '';
+    const tBadgeStr = tBadge ? ` [${tBadge}]` : '';
+    const extDiff = !isNaN(extP) ? Math.abs(extP - detectP) : 0;
+    const extStr = extDiff > (isFutures ? 0.5 : 0.05)
+      ? ` (${isHi ? 'Hi' : 'Lo'} ${isFutures ? '' : '$'}${Number(extP).toFixed(dec)})`
+      : '';
+    trigRowEl.textContent = `${dtStr}${tBadgeStr} ${lblMap[lastEv.type] || lastEv.type} (≥${Math.round(mThr)}%): @${isFutures ? '' : '$'}${Number(detectP).toFixed(dec)}${extStr}`;
   } else {
     trigRowEl.textContent = 'None in view';
   }
@@ -8026,32 +10953,71 @@ function clearNqTradePlanLinesOnChart() {
 
 function renderNqTradePlanLinesOnChart(plan, showLines = true) {
   clearNqTradePlanLinesOnChart();
-  if (!candleSeries || !plan || !showLines) return;
-  const tfTag = (plan.tf || '').toUpperCase();
-  const dirTag = plan.direction || 'LONG';
-  const barTimeShort = (plan.bar_time || '').replace(/^\d{4}-/, '');
-  const timeBadge = barTimeShort ? ` [🕒 ${barTimeShort}]` : '';
-  const specs = [
-    { price: Number(plan.entry_px), color: '#38bdf8', lineStyle: 0, lineWidth: 2, title: `🎯 ${tfTag} ${dirTag} Entry${timeBadge}` },
-    { price: Number(plan.stop_px), color: '#f43f5e', lineStyle: 2, lineWidth: 2, title: `🛑 ${tfTag} Stop (-${Number(plan.stop_dist_pts || 0).toFixed(1)}pt)` },
-    { price: Number(plan.target1_px), color: '#10b981', lineStyle: 0, lineWidth: 2, title: `✅ ${tfTag} TP1 50% (+${Number(plan.target1_dist_pts || 0).toFixed(1)}pt)` },
-    { price: Number(plan.target2_px), color: '#a855f7', lineStyle: 2, lineWidth: 1, title: `🚀 ${tfTag} TP2 Runner (+${Number(plan.target2_dist_pts || 0).toFixed(1)}pt)` },
-  ];
-  specs.forEach(s => {
-    if (!isNaN(s.price) && s.price > 0) {
-      try {
-        const pl = candleSeries.createPriceLine({
-          price: s.price,
-          color: s.color,
-          lineWidth: s.lineWidth,
-          lineStyle: s.lineStyle,
-          axisLabelVisible: true,
-          title: s.title,
-        });
-        nqTradePlanPriceLines.push(pl);
-      } catch (e) {}
+  // Simulated entries, stoplosses, targets markings removed from charts per requirements
+}
+
+let _rawChartMarkers = [];
+let _markersTextVisible = null;
+const PIVOT_TEXT_ZOOM_THRESHOLD = 70; // Show text when visible candles <= 70, hide text when > 70 candles
+
+function getVisibleCandlesCount() {
+  if (!chart) return 999;
+  try {
+    const range = chart.timeScale().getVisibleLogicalRange();
+    if (range && Number.isFinite(range.from) && Number.isFinite(range.to)) {
+      const count = range.to - range.from;
+      if (count > 0) return count;
     }
+  } catch (e) {}
+  if (currentChartData && Array.isArray(currentChartData.bars)) {
+    return currentChartData.bars.length;
+  }
+  return 999;
+}
+
+function applyMarkerTextVisibility(force = false) {
+  if (!candleSeries) return;
+  if (!_rawChartMarkers || !_rawChartMarkers.length) {
+    if (_markersTextVisible !== null) {
+      candleSeries.setMarkers([]);
+      _markersTextVisible = null;
+    }
+    return;
+  }
+  const autoHide = document.getElementById('cfg_pivot_zoom_text')?.checked ?? true;
+  const visibleCandles = getVisibleCandlesCount();
+  const shouldShowText = !autoHide || (visibleCandles <= PIVOT_TEXT_ZOOM_THRESHOLD);
+
+  if (!force && _markersTextVisible === shouldShowText) {
+    return; // State unchanged, debounces zoom/pan events
+  }
+  _markersTextVisible = shouldShowText;
+
+  const markers = _rawChartMarkers.map(m => {
+    if (m.isPivot) {
+      return {
+        time: m.time,
+        position: m.position,
+        color: m.color,
+        shape: m.shape,
+        text: shouldShowText ? (m.fullText || m.text || '') : '',
+      };
+    }
+    return {
+      time: m.time,
+      position: m.position,
+      color: m.color,
+      shape: m.shape,
+      text: m.fullText || m.text || '',
+    };
   });
+
+  candleSeries.setMarkers(markers);
+}
+
+function onPivotZoomTextToggle() {
+  persistChartSettings();
+  applyMarkerTextVisibility(true);
 }
 
 function renderEPMarkers() {
@@ -8060,6 +11026,8 @@ function renderEPMarkers() {
   const showPivotHighs = document.getElementById('cfg_climax_markers')?.checked;
   const showPivotLows = document.getElementById('cfg_pivot_low_markers')?.checked;
   const showMajorRev = document.getElementById('cfg_major_rev_markers')?.checked ?? true;
+  const showHlFloor = document.getElementById('cfg_hl_floor_markers')?.checked ?? true;
+  const showLlCeiling = document.getElementById('cfg_ll_ceiling_markers')?.checked ?? true;
   const showIntrabarPrice = document.getElementById('cfg_pivot_intrabar_price')?.checked ?? true;
   try {
     localStorage.setItem('ep_wl_pivot_intrabar', showIntrabarPrice ? '1' : '0');
@@ -8074,6 +11042,8 @@ function renderEPMarkers() {
   const thrDtLow = thrMap.dt_low ?? 50;
   const thrMajUtTop = thrMap.maj_ut_top ?? 50;
   const thrMajDtLow = thrMap.maj_dt_low ?? 50;
+  const thrHlFloor = thrMap.hl_floor ?? 55;
+  const thrLlCeiling = thrMap.ll_ceiling ?? 55;
 
   const utHighEvents = (exh.ut_high_events || exh.climax_events || []).filter(ce => ce.prob_pct >= thrUtHigh);
   const utLowEvents = (exh.ut_low_events || []).filter(ce => ce.prob_pct >= thrUtLow);
@@ -8081,6 +11051,8 @@ function renderEPMarkers() {
   const dtLowEvents = (exh.dt_low_events || []).filter(ce => ce.prob_pct >= thrDtLow);
   const majUtTopEvents = (exh.maj_ut_top_events || []).filter(ce => ce.prob_pct >= thrMajUtTop);
   const majDtLowEvents = (exh.maj_dt_low_events || []).filter(ce => ce.prob_pct >= thrMajDtLow);
+  const hlFloorEvents = (exh.hl_floor_events || []).filter(ce => ce.prob_pct >= thrHlFloor);
+  const llCeilingEvents = (exh.ll_ceiling_events || []).filter(ce => ce.prob_pct >= thrLlCeiling);
   const badge = document.getElementById('hdr_ep_count_badge');
 
   if (eps.length > 0) {
@@ -8112,15 +11084,20 @@ function renderEPMarkers() {
           color: '#38bdf8',
           shape: 'arrowUp',
           text: lbl,
+          fullText: lbl,
+          isPivot: false,
         });
       } else {
         const isT1 = top.tier_badge === 'Tier 1 Ultra';
+        const txt = `${isT1 ? '🔥 T1 EP' : '⚡ EP'} +${top.gap_pct}% (${top.rvol}x)`;
         allMarkers.push({
           time: dt,
           position: 'belowBar',
           color: isT1 ? '#f59e0b' : (top.is_strong ? '#10b981' : '#38bdf8'),
           shape: 'arrowUp',
-          text: `${isT1 ? '🔥 T1 EP' : '⚡ EP'} +${top.gap_pct}% (${top.rvol}x)`,
+          text: txt,
+          fullText: txt,
+          isPivot: false,
         });
       }
     });
@@ -8128,55 +11105,71 @@ function renderEPMarkers() {
 
   // 1. Uptrend Pivot Highs (🔥 UT High) & 3. Downtrend Pivot Highs (🔻 DT High)
   if (showPivotHighs) {
+    const isTrendlab = (document.getElementById('cfg_pivot_model_ver')?.value === 'trendlab') || (exh.model_ver === 'trendlab');
     utHighEvents.forEach(ce => {
       const isExtreme = ce.prob_pct >= 65.0;
       const trigSfx = fmtPivotIntrabarSuffix(ce, thrUtHigh, showIntrabarPrice);
-      const actPfx = ce.is_active_plan ? '🎯 ' : '';
-      const pivName = currentChartData.is_intraday ? (ce.is_wickless ? 'WL High' : 'Piv High') : 'UT High';
-      const icon = ce.is_wickless ? '⚡ ' : '🔥 ';
+      const pivName = currentChartData.is_intraday ? (ce.is_wickless ? 'WL High' : (isTrendlab ? 'TL High' : 'Piv High')) : (isTrendlab ? 'TL High' : 'UT High');
+      const icon = isTrendlab ? '🎯 ' : (ce.is_wickless ? '⚡ ' : '🔥 ');
+      const txt = `${icon}${pivName} ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
       allMarkers.push({
         time: ce.date,
         position: 'aboveBar',
-        color: ce.is_active_plan ? '#f43f5e' : (isExtreme ? '#f43f5e' : '#fb923c'),
+        color: isExtreme ? '#f43f5e' : (isTrendlab ? '#f97316' : '#fb923c'),
         shape: 'arrowDown',
-        text: `${actPfx}${icon}${pivName} ${ce.prob_pct.toFixed(0)}%${trigSfx}`,
+        text: txt,
+        fullText: txt,
+        isPivot: true,
       });
     });
     dtHighEvents.forEach(ce => {
       const trigSfx = fmtPivotIntrabarSuffix(ce, thrDtHigh, showIntrabarPrice);
+      const pivName = isTrendlab ? 'TL Bear-High' : 'DT High';
+      const icon = isTrendlab ? '🎯 ' : '🔻 ';
+      const txt = `${icon}${pivName} ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
       allMarkers.push({
         time: ce.date,
         position: 'aboveBar',
         color: '#c084fc',
         shape: 'arrowDown',
-        text: `🔻 DT High ${ce.prob_pct.toFixed(0)}%${trigSfx}`,
+        text: txt,
+        fullText: txt,
+        isPivot: true,
       });
     });
   }
 
   // 2. Uptrend Pivot Lows (💎 UT Low) & 4. Downtrend Pivot Lows (🟢 DT Low)
   if (showPivotLows) {
+    const isTrendlab = (document.getElementById('cfg_pivot_model_ver')?.value === 'trendlab') || (exh.model_ver === 'trendlab');
     utLowEvents.forEach(ce => {
       const trigSfx = fmtPivotIntrabarSuffix(ce, thrUtLow, showIntrabarPrice);
-      const actPfx = ce.is_active_plan ? '🎯 ' : '';
-      const pivName = currentChartData.is_intraday ? (ce.is_wickless ? 'WL Low' : 'Piv Low') : 'UT Low';
-      const icon = ce.is_wickless ? '⚡ ' : '💎 ';
+      const pivName = currentChartData.is_intraday ? (ce.is_wickless ? 'WL Low' : (isTrendlab ? 'TL Low' : 'Piv Low')) : (isTrendlab ? 'TL Low' : 'UT Low');
+      const icon = isTrendlab ? '🎯 ' : (ce.is_wickless ? '⚡ ' : '💎 ');
+      const txt = `${icon}${pivName} ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
       allMarkers.push({
         time: ce.date,
         position: 'belowBar',
-        color: ce.is_active_plan ? '#10b981' : '#38bdf8',
+        color: isTrendlab ? '#06b6d4' : '#38bdf8',
         shape: 'arrowUp',
-        text: `${actPfx}${icon}${pivName} ${ce.prob_pct.toFixed(0)}%${trigSfx}`,
+        text: txt,
+        fullText: txt,
+        isPivot: true,
       });
     });
     dtLowEvents.forEach(ce => {
       const trigSfx = fmtPivotIntrabarSuffix(ce, thrDtLow, showIntrabarPrice);
+      const pivName = isTrendlab ? 'TL Wash-Low' : 'DT Low';
+      const icon = isTrendlab ? '🎯 ' : '🟢 ';
+      const txt = `${icon}${pivName} ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
       allMarkers.push({
         time: ce.date,
         position: 'belowBar',
         color: '#22c55e',
         shape: 'arrowUp',
-        text: `🟢 DT Low ${ce.prob_pct.toFixed(0)}%${trigSfx}`,
+        text: txt,
+        fullText: txt,
+        isPivot: true,
       });
     });
   }
@@ -8185,38 +11178,75 @@ function renderEPMarkers() {
   if (showMajorRev) {
     majUtTopEvents.forEach(ce => {
       const trigSfx = fmtPivotIntrabarSuffix(ce, thrMajUtTop, showIntrabarPrice);
+      const txt = `👑 Major Top ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
       allMarkers.push({
         time: ce.date,
         position: 'aboveBar',
         color: '#fbbf24',
         shape: 'arrowDown',
-        text: `👑 Major Top ${ce.prob_pct.toFixed(0)}%${trigSfx}`,
+        text: txt,
+        fullText: txt,
+        isPivot: true,
       });
     });
     majDtLowEvents.forEach(ce => {
       const trigSfx = fmtPivotIntrabarSuffix(ce, thrMajDtLow, showIntrabarPrice);
+      const txt = `🚀 Major Bottom ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
       allMarkers.push({
         time: ce.date,
         position: 'belowBar',
         color: '#10b981',
         shape: 'arrowUp',
-        text: `🚀 Major Bottom ${ce.prob_pct.toFixed(0)}%${trigSfx}`,
+        text: txt,
+        fullText: txt,
+        isPivot: true,
+      });
+    });
+  }
+
+  // 7. Bullish Higher-Low Floors (🛡️ HL Floor)
+  if (showHlFloor) {
+    hlFloorEvents.forEach(ce => {
+      const trigSfx = fmtPivotIntrabarSuffix(ce, thrHlFloor, showIntrabarPrice);
+      const txt = `🛡️ HL Floor ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
+      allMarkers.push({
+        time: ce.date,
+        position: 'belowBar',
+        color: '#34d399',
+        shape: 'arrowUp',
+        text: txt,
+        fullText: txt,
+        isPivot: true,
+      });
+    });
+  }
+
+  // 8. Bearish Lower-Low Ceilings (🧱 LL Ceiling)
+  if (showLlCeiling) {
+    llCeilingEvents.forEach(ce => {
+      const trigSfx = fmtPivotIntrabarSuffix(ce, thrLlCeiling, showIntrabarPrice);
+      const txt = `🧱 LL Ceiling ${ce.prob_pct.toFixed(0)}%${trigSfx}`;
+      allMarkers.push({
+        time: ce.date,
+        position: 'aboveBar',
+        color: '#f43f5e',
+        shape: 'arrowDown',
+        text: txt,
+        fullText: txt,
+        isPivot: true,
       });
     });
   }
 
   allMarkers.sort((a, b) => compareChartTime(a.time, b.time));
-  candleSeries.setMarkers(allMarkers);
+  _rawChartMarkers = allMarkers;
+  applyMarkerTextVisibility(true);
   updateIntrabarTriggerRow(exh);
+  checkRealtimeWicklessChartDetection(currentChartData);
 
-  // Draw active NQ trade plan price lines when viewing futures only if plan meets user-selected threshold or is triggered
-  const activeNqPlan = currentChartData.active_trade_plan || (currentChartData.nq_intraday && currentChartData.nq_intraday.best_trade_plan);
-  const planThr = activeNqPlan ? (activeNqPlan.is_high_pivot ? thrUtHigh : thrUtLow) : 50;
-  if (!isRatioMode && isNqSymbol(partA) && activeNqPlan && (activeNqPlan.prob_pct >= planThr || activeNqPlan.is_triggered)) {
-    renderNqTradePlanLinesOnChart(activeNqPlan, showIntrabarPrice);
-  } else {
-    clearNqTradePlanLinesOnChart();
-  }
+  // Clear any simulated trade lines on chart
+  clearNqTradePlanLinesOnChart();
+  persistChartSettings();
 }
 
 // ============================================================================
@@ -8286,6 +11316,7 @@ function updateIndicatorVisibility() {
   larssonFastSeries.applyOptions({ visible: showL });
   larssonSlowSeries.applyOptions({ visible: showL });
   scheduleLarssonRender();
+  persistChartSettings();
 }
 
 // ============================================================================
@@ -8330,23 +11361,20 @@ function renderNqIntradayTradeCard(data) {
 
   const titleEl = document.getElementById('nq_intraday_card_title');
   if (titleEl) {
-    titleEl.textContent = `⚡ ${symRoot} Intraday (5m / 15m / 1h / 4h) Trade Plan${isWickless ? ' · ⚡ WICKLESS (INTRABAR TOUCH)' : ''}`;
+    titleEl.textContent = `⚡ ${symRoot} Intraday (5m / 15m / 1h / 4h) ML Pivot Telemetry${isWickless ? ' · ⚡ WICKLESS (TOUCH)' : ''}`;
   }
 
   const badge = document.getElementById('nq_intraday_active_badge');
   if (badge) {
-    const isAct = !!plan.is_valid_trade;
+    const isShort = plan.direction === 'SHORT' || (Number(tfObj.prob_high_pct || 0) >= Number(tfObj.prob_low_pct || 0));
+    const probVal = Number(plan.prob_pct || (isShort ? tfObj.prob_high_pct : tfObj.prob_low_pct) || 0);
     const shortPlanTime = ((plan.bar_time || tfObj.last_bar_time || '').replace(/^\d{4}-/, '')).trim();
     const timeSuffix = shortPlanTime ? ` · 🕒 ${shortPlanTime}` : '';
     const wlTag = isWickless ? ' ⚡WL' : '';
-    badge.textContent = `${(plan.tf || activeTfKey).toUpperCase()}${wlTag} · ${isAct ? '✅ VALID' : '⏸️ WATCH'} ${plan.direction || 'SETUP'} (${Number(plan.prob_pct || 0).toFixed(0)}%)${timeSuffix}`;
-    badge.style.background = isAct
-      ? (plan.direction === 'SHORT' ? 'rgba(244,63,94,0.22)' : 'rgba(16,185,129,0.22)')
-      : 'rgba(100,116,139,0.22)';
-    badge.style.color = isAct
-      ? (plan.direction === 'SHORT' ? '#fda4af' : '#6ee7b7')
-      : '#cbd5e1';
-    badge.style.border = `1px solid ${isAct ? (plan.direction === 'SHORT' ? '#f43f5e' : '#10b981') : '#64748b'}`;
+    badge.textContent = `${(plan.tf || activeTfKey).toUpperCase()}${wlTag} · ${isShort ? '🔻 HIGH PIVOT' : '💎 LOW PIVOT'} ${probVal.toFixed(0)}%${timeSuffix}`;
+    badge.style.background = isShort ? 'rgba(244,63,94,0.18)' : 'rgba(56,189,248,0.18)';
+    badge.style.color = isShort ? '#fda4af' : '#7dd3fc';
+    badge.style.border = `1px solid ${isShort ? '#f43f5e' : '#38bdf8'}`;
   }
 
   const stripEl = document.getElementById('nq_intraday_tf_strip');
@@ -8381,342 +11409,54 @@ function renderNqIntradayTradeCard(data) {
   }
 
   const planBox = document.getElementById('nq_intraday_plan_box');
-  if (planBox && plan && plan.entry_px) {
-    const isShort = plan.direction === 'SHORT';
+  if (planBox) {
+    const isShort = plan.direction === 'SHORT' || (Number(tfObj.prob_high_pct || 0) >= Number(tfObj.prob_low_pct || 0));
     const dirCol = isShort ? '#fda4af' : '#6ee7b7';
     const fullBarTime = plan.bar_time || tfObj.active_pivot_time || tfObj.last_bar_time || '--';
-    const evalTimeStr = nqInfo.evaluated_at || '';
-    const evalRowHtml = evalTimeStr
-      ? `<div class="stat-row"><span>📡 Live Eval / Poll Time</span><b style="color:#94a3b8;">${evalTimeStr}</b></div>`
-      : '';
-    const probNum = Number(plan.prob_pct || 0);
-    const ratioNum = Number(plan.pred_ratio || 0);
-    const rr1Num = Number(plan.rr_target1 || 0);
-    const gProb = plan.gate_prob_pass !== undefined ? !!plan.gate_prob_pass : (probNum >= 50.0);
-    const gRatio = plan.gate_ratio_pass !== undefined ? !!plan.gate_ratio_pass : (ratioNum >= 1.25);
-    const gRr = plan.gate_rr_pass !== undefined ? !!plan.gate_rr_pass : (rr1Num >= 1.0);
-    const isValid = plan.is_valid_trade !== undefined ? !!plan.is_valid_trade : (gProb && gRatio && gRr);
-    const valBg = isValid ? 'rgba(16,185,129,0.14)' : 'rgba(244,63,94,0.14)';
-    const valBorder = isValid ? '#10b981' : '#f43f5e';
-    const valTitleCol = isValid ? '#34d399' : '#fda4af';
-    const valTierText = plan.validity_tier || (isValid ? 'VALID TRADE (Positive Expectancy)' : 'NOT VALID — Watch Only (Below Threshold)');
-    const valExpText = plan.expected_win_rate_str || (isValid ? '~68% Win Rate · 4.2x Profit Factor' : 'Negative / Low Expectancy — Do Not Enter');
+    const probNum = Number(plan.prob_pct || (isShort ? tfObj.prob_high_pct : tfObj.prob_low_pct) || 0);
+    const detPx = Number(plan.entry_px || plan.trigger_price || tfObj.trigger_price || tfObj.last_close || 0);
+    const extPx = Number(plan.extreme_price || tfObj.extreme_price || (isShort ? tfObj.high : tfObj.low) || 0);
+    const mfeAtr = Number(plan.pred_mfe_atr || tfObj.pred_mfe_atr || 0);
+    const mfePts = Number(plan.pred_mfe_pts || tfObj.pred_mfe_pts || 0);
+    const maeAtr = Number(plan.pred_mae_atr || tfObj.pred_mae_atr || 0);
+    const maePts = Number(plan.pred_mae_pts || tfObj.pred_mae_pts || 0);
+    const ratioNum = Number(plan.pred_ratio || tfObj.pred_ratio || (maeAtr > 0 ? (mfeAtr / maeAtr) : 0));
+    const hBars = plan.horizon_bars || 8;
+    const hLabel = plan.horizon_label || `${hBars} bars`;
+    const isFutures = Math.abs(detPx) >= 1000;
+    const dec = isFutures ? 2 : 2;
 
     planBox.innerHTML = `
-      <div style="background:${valBg}; border:1px solid ${valBorder}; border-radius:4px; padding:5px 7px; margin-bottom:6px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; font-size:10.5px; font-weight:800; color:${valTitleCol};">
-          <span>${isValid ? '✅ VALID TRADE SETUP' : '⛔ NOT A VALID TRADE (DO NOT ENTER)'}</span>
-          <span style="font-size:9.5px; color:#fbbf24;">${valExpText}</span>
-        </div>
-        <div style="font-size:9.5px; color:#e2e8f0; margin-top:3px; line-height:1.35;">
-          <div>1. <b>Pivot Confidence (need ≥50% / 55%+):</b> <span style="color:${gProb ? '#34d399' : '#fb7185'}; font-weight:700;">${probNum.toFixed(1)}% ${gProb ? '✅ PASS' : '❌ FAIL (Too Low)'}</span></div>
-          <div>2. <b>Expected Move / Heat Ratio (need ≥1.25x / 1.50x+):</b> <span style="color:${gRatio ? '#34d399' : '#fb7185'}; font-weight:700;">${ratioNum.toFixed(2)}x ${gRatio ? '✅ PASS' : '❌ FAIL (Poor Expectancy)'}</span></div>
-          <div>3. <b>Target 1 Reward:Risk (need ≥1.00x):</b> <span style="color:${gRr ? '#34d399' : '#fb7185'}; font-weight:700;">${rr1Num.toFixed(2)}x ${gRr ? '✅ PASS' : '❌ FAIL'}</span></div>
-        </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:5px; margin-bottom:5px; gap:6px; flex-wrap:wrap;">
+        <span style="color:${dirCol}; font-weight:800; font-size:12px;">${isShort ? '🔻 SHORT PIVOT HIGH' : '💎 LONG PIVOT LOW'} (${(plan.tf || activeTfKey).toUpperCase()})</span>
+        <span style="color:#fbbf24; font-weight:700; font-size:10.5px;">Conviction: ${probNum.toFixed(1)}% · Ratio: ${ratioNum > 0 ? ratioNum.toFixed(2) + 'x' : '--'}</span>
       </div>
-      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:4px; margin-bottom:4px; gap:6px; flex-wrap:wrap;">
-        <span style="color:${dirCol}; font-weight:800;">${isShort ? '🔻 SHORT PIVOT HIGH' : '💎 LONG PIVOT LOW'} (${(plan.tf || activeTfKey).toUpperCase()})</span>
-        <span style="color:#fbbf24; font-weight:700; font-size:10px;">R:R ${plan.rr_target1}x / ${plan.rr_target2}x · Ratio ${plan.pred_ratio}x</span>
-      </div>
-      <div class="stat-list" style="gap:3px;">
+      <div class="stat-list" style="gap:3px; font-size:10.5px;">
         <div class="stat-row"><span>🕒 Pivot Bar Time (ET)</span><b style="color:#fbbf24;">${fullBarTime}</b></div>
-        ${evalRowHtml}
-        <div class="stat-row"><span>🎯 Entry Trigger (Pivot Discovery)</span><b style="color:#38bdf8;">${Number(plan.entry_px).toFixed(2)}</b></div>
-        <div class="stat-row"><span>🛑 Stop-Loss (${plan.stop_atr}x ATR / -$${plan.risk_usd_mnq} ${microSym})</span><b style="color:#f43f5e;">${Number(plan.stop_px).toFixed(2)} (-${plan.stop_dist_pts} pt)</b></div>
-        <div class="stat-row"><span>✅ Target 1 — 50% Out + BE (${plan.target1_atr}x ATR)</span><b style="color:#10b981;">${Number(plan.target1_px).toFixed(2)} (+${plan.target1_dist_pts} pt)</b></div>
-        <div class="stat-row"><span>🚀 Target 2 — 50% Runner (${plan.target2_atr}x ATR)</span><b style="color:#c084fc;">${Number(plan.target2_px).toFixed(2)} (+${plan.target2_dist_pts} pt)</b></div>
-        <div class="stat-row"><span>⏱️ Time Stop (${plan.horizon_bars} bars = ${plan.horizon_label})</span><b style="color:#cbd5e1;">Exit at Bar ${plan.horizon_bars} Close</b></div>
+        ${detPx > 0 ? `<div class="stat-row"><span>🎯 Detection / Trigger Price</span><b style="color:#38bdf8;">${isFutures ? '' : '$'}${detPx.toFixed(dec)}</b></div>` : ''}
+        ${extPx > 0 ? `<div class="stat-row"><span>📍 Bar Extreme Price (${isShort ? 'High' : 'Low'})</span><b style="color:#cbd5e1;">${isFutures ? '' : '$'}${extPx.toFixed(dec)}</b></div>` : ''}
+        ${mfeAtr > 0 ? `<div class="stat-row"><span>📈 Expected Forward MFE (Favorable)</span><b style="color:#10b981;">+${mfeAtr.toFixed(2)}x ATR ${mfePts > 0 ? '(+' + mfePts.toFixed(1) + ' pt)' : ''}</b></div>` : ''}
+        ${maeAtr > 0 ? `<div class="stat-row"><span>📉 Expected Forward MAE (Heat Buffer)</span><b style="color:#f43f5e;">-${maeAtr.toFixed(2)}x ATR ${maePts > 0 ? '(-' + maePts.toFixed(1) + ' pt)' : ''}</b></div>` : ''}
+        <div class="stat-row"><span>⏱️ Evaluation Horizon</span><b style="color:#94a3b8;">${hBars} bars (${hLabel})</b></div>
       </div>
     `;
   }
-
-  const rulesBox = document.getElementById('nq_intraday_rules_box');
-  if (rulesBox && plan) {
-    const fullBarTime = plan.bar_time || tfObj.active_pivot_time || tfObj.last_bar_time || '--';
-    rulesBox.innerHTML = `
-      <div style="color:#e2e8f0; font-weight:700; margin-bottom:2px;">📋 Simulated & Live Trade Handling Rules (<span style="color:#fbbf24;">🕒 ${fullBarTime}</span>):</div>
-      <div>• <b>Entry:</b> ${plan.entry_rule_text || 'Enter directly on pivot discovery at the pivot extreme.'}</div>
-      <div>• <b>Stop-Loss:</b> ${plan.stop_rule_text || '1.20x Predicted MAE (min 1.00 ATR floor) and ≥0.15 ATR beyond pivot extreme.'}</div>
-      <div>• <b>Targets & Scale-Out:</b> ${plan.target_rule_text || 'Scale 50% at TP1 (1.05x Pred MFE) and move stop to Breakeven; hold 50% runner for TP2 (q70 MFE).'}</div>
-      <div>• <b>Time Exit:</b> ${plan.time_exit_rule_text || 'If neither Stop nor Target hits within 8 bars, exit at bar 8 close.'}</div>
-    `;
-  }
-  const autoBox = document.getElementById('nq_auto_trader_box');
-  if (autoBox) {
-    autoBox.style.display = 'flex';
-  }
-  fetchAndRenderNqAutoTrader();
-}
-
-let _nqAutoTraderTimer = null;
-function fetchAndRenderNqAutoTrader() {
-  const box = document.getElementById('nq_auto_trader_box');
-  if (!box) return;
-  fetch('/api/nq_auto_trader')
-    .then(r => r.json())
-    .then(res => {
-      if (!res || !res.ok || !res.status) return;
-      renderNqAutoTraderBox(res.status);
-    })
-    .catch(() => {});
-  if (!_nqAutoTraderTimer) {
-    _nqAutoTraderTimer = setInterval(() => {
-      const card = document.getElementById('nq_intraday_trade_card');
-      if (card && card.style.display !== 'none') {
-        fetch('/api/nq_auto_trader')
-          .then(r => r.json())
-          .then(res => { if (res && res.ok && res.status) renderNqAutoTraderBox(res.status); })
-          .catch(() => {});
-      }
-    }, 8000);
-  }
-}
-
-function renderNqAutoTraderBox(st) {
-  const box = document.getElementById('nq_auto_trader_box');
-  if (!box) return;
-  // Don't overwrite input fields while user is actively typing in them
-  if (box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
-
-  const isOn = !!st.enabled;
-  const isMgcOn = !!st.mgc_enabled;
-  const netPos = Number(st.live_net_pos || 0);
-  const stopQty = Number(st.live_working_stop_qty || 0);
-  const tpQty = Number(st.live_working_tp_qty || 0);
-  const posCol = netPos > 0 ? '#10b981' : (netPos < 0 ? '#f43f5e' : '#94a3b8');
-  const posLbl = netPos > 0 ? `LONG +${netPos} MNQ` : (netPos < 0 ? `SHORT ${netPos} MNQ` : 'FLAT (0 MNQ)');
-  const brkOk = netPos === 0 || stopQty >= Math.abs(netPos);
-  const brkBadge = netPos === 0
-    ? '<span style="color:#94a3b8;">Standby (No Open Pos)</span>'
-    : (brkOk
-        ? `<span style="color:#34d399; font-weight:700;">✅ PROTECTED (${stopQty} STP / ${tpQty} TP GTC)</span>`
-        : `<span style="color:#fb7185; font-weight:800;">⚠️ UNPROTECTED (${stopQty}/${Math.abs(netPos)} STP) — Repairing</span>`);
-
-  const mgcPos = Number(st.mgc_live_net_pos || 0);
-  const mgcStopQty = Number(st.mgc_live_working_stop_qty || 0);
-  const mgcTpQty = Number(st.mgc_live_working_tp_qty || 0);
-  const mgcPosCol = mgcPos > 0 ? '#10b981' : (mgcPos < 0 ? '#f43f5e' : '#94a3b8');
-  const mgcPosLbl = mgcPos > 0 ? `LONG +${mgcPos} MGC` : (mgcPos < 0 ? `SHORT ${mgcPos} MGC` : 'FLAT (0 MGC)');
-  const mgcBrkOk = mgcPos === 0 || mgcStopQty >= Math.abs(mgcPos);
-  const mgcBrkBadge = !isMgcOn && mgcPos === 0
-    ? '<span style="color:#64748b;">OFF (Toggle MGC ON to arm)</span>'
-    : (mgcPos === 0
-        ? '<span style="color:#94a3b8;">Standby (No Open MGC)</span>'
-        : (mgcBrkOk
-            ? `<span style="color:#34d399; font-weight:700;">✅ PROTECTED (${mgcStopQty} STP / ${mgcTpQty} TP GTC)</span>`
-            : `<span style="color:#fb7185; font-weight:800;">⚠️ UNPROTECTED (${mgcStopQty}/${Math.abs(mgcPos)} STP) — Repairing</span>`));
-
-  const lp = st.live_performance || {};
-  const totTr = Number(lp.total_trades || 0);
-  const wrPct = Number(lp.win_rate_pct || 0);
-  const trPerDay = Number(lp.trades_per_day || 0);
-  const netUsd = Number(lp.total_pnl_usd || 0);
-  const pfVal = Number(lp.profit_factor || 0);
-  const recentList = Array.isArray(lp.recent_trades) ? lp.recent_trades : [];
-
-  const recentHtml = recentList.length > 0
-    ? recentList.slice(0, 4).map(r => {
-        const c = Number(r.pnl_usd || 0) >= 0 ? '#34d399' : '#fb7185';
-        const sgn = Number(r.pnl_usd || 0) >= 0 ? '+' : '';
-        const symTag = r.symbol ? `[${r.symbol}] ` : '';
-        return `<div style="display:flex; justify-content:space-between; font-size:9px; color:#cbd5e1; border-top:1px dashed #1e293b; padding-top:2px;">
-          <span><b>${symTag}${r.direction}</b> ${Number(r.entry_px).toFixed(2)} → ${Number(r.exit_px).toFixed(2)} (${r.exit_reason})</span>
-          <b style="color:${c};">${sgn}$${Number(r.pnl_usd).toFixed(0)} (${sgn}${Number(r.avg_pts).toFixed(1)} pt)</b>
-        </div>`;
-      }).join('')
-    : '<div style="font-size:9px; color:#64748b;">No closed live trades yet — open trade will be logged here on exit.</div>';
-
-  const curTickers = Array.isArray(st.pivot_email_tickers) ? st.pivot_email_tickers : ['NQ=F', 'GC=F', 'CL=F', 'BTC=F', 'SI=F'];
-  const curTfs = Array.isArray(st.pivot_email_timeframes) ? st.pivot_email_timeframes : ['5m', '15m', '1h', '4h'];
-
-  const allFutTickers = [
-    { sym: 'NQ=F', label: 'NQ' },
-    { sym: 'GC=F', label: 'GC' },
-    { sym: 'CL=F', label: 'CL' },
-    { sym: 'BTC=F', label: 'BTC' },
-    { sym: 'SI=F', label: 'SI' }
-  ];
-  const allTfs = [
-    { tf: '5m', label: '5M' },
-    { tf: '15m', label: '15M' },
-    { tf: '1h', label: '1H' },
-    { tf: '4h', label: '4H' }
-  ];
-
-  const allFutTickersHtml = allFutTickers.map(t => {
-    const isSel = curTickers.includes(t.sym) || curTickers.includes(t.label);
-    return `<label style="display:inline-flex; align-items:center; gap:2px; background:${isSel ? 'rgba(192,132,252,0.18)' : '#070b14'}; border:1px solid ${isSel ? '#c084fc' : '#1e293b'}; border-radius:3px; padding:1px 4px; font-size:8.5px; color:${isSel ? '#e9d5ff' : '#64748b'}; cursor:pointer;">
-      <input type="checkbox" value="${t.sym}" onchange="toggleFuturesEmailFilter()" ${isSel ? 'checked' : ''} style="margin:0; width:10px; height:10px; accent-color:#c084fc;"> ${t.label}
-    </label>`;
-  }).join(' ');
-
-  const allTfsHtml = allTfs.map(t => {
-    const isSel = curTfs.includes(t.tf);
-    return `<label style="display:inline-flex; align-items:center; gap:2px; background:${isSel ? 'rgba(56,189,248,0.18)' : '#070b14'}; border:1px solid ${isSel ? '#38bdf8' : '#1e293b'}; border-radius:3px; padding:1px 4px; font-size:8.5px; color:${isSel ? '#bae6fd' : '#64748b'}; cursor:pointer;">
-      <input type="checkbox" value="${t.tf}" onchange="toggleFuturesEmailFilter()" ${isSel ? 'checked' : ''} style="margin:0; width:10px; height:10px; accent-color:#38bdf8;"> ${t.label}
-    </label>`;
-  }).join(' ');
-
-  box.innerHTML = `
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; border-bottom:1px solid #1e293b; padding-bottom:5px; flex-wrap:wrap;">
-      <div>
-        <div style="color:#38bdf8; font-weight:800; font-size:11px;">🤖 15M AUTO-TRADER (2 MNQ / 2 MGC · GTC · OUTSIDE RTH)</div>
-        <div style="color:#64748b; font-size:9.5px;">Single-Direction Only · Bracket Watchdog · Manual-Close Disarm</div>
-      </div>
-      <div style="display:flex; gap:5px; align-items:center;">
-        <button id="btn_toggle_mnq_auto" onclick="toggleNqAutoTrader(${!isOn})" style="background:${isOn ? '#10b981' : '#1e293b'}; color:${isOn ? '#04130d' : '#e2e8f0'}; border:1px solid ${isOn ? '#34d399' : '#475569'}; border-radius:5px; padding:4px 8px; font-size:9.5px; font-weight:800; cursor:pointer;" title="Toggle 15m 2-MNQ (Micro Nasdaq) Automated Execution">
-          ${isOn ? '🟢 MNQ ON' : '⚪ MNQ OFF'}
-        </button>
-        <button id="btn_toggle_mgc_auto" onclick="toggleMgcAutoTrader(${!isMgcOn})" style="background:${isMgcOn ? '#f59e0b' : '#1e293b'}; color:${isMgcOn ? '#04130d' : '#e2e8f0'}; border:1px solid ${isMgcOn ? '#fbbf24' : '#475569'}; border-radius:5px; padding:4px 8px; font-size:9.5px; font-weight:800; cursor:pointer;" title="Toggle 15m 2-MGC (Micro Gold, COMEX) Automated Execution (Default: OFF)">
-          ${isMgcOn ? '🟡 MGC ON' : '⚪ MGC OFF'}
-        </button>
-      </div>
-    </div>
-    <div class="stat-list" style="gap:2px; font-size:10px;">
-      <div class="stat-row"><span>📡 TWS Connection</span><b style="color:${st.tws_connected ? '#34d399' : '#fbbf24'};">${st.tws_connected ? 'Connected (' + (st.live_contract || 'MNQ') + ' @ Port ' + st.tws_port + ')' : 'Standby / Offline'}</b></div>
-      <div class="stat-row"><span>📊 Live MNQ Position (1-Dir Max)</span><b style="color:${posCol};">${posLbl}</b></div>
-      <div class="stat-row"><span>🛡️ MNQ Bracket Watchdog</span>${brkBadge}</div>
-      <div class="stat-row"><span>🥇 Live MGC Position (1-Dir Max)</span><b style="color:${mgcPosCol};">${mgcPosLbl}</b></div>
-      <div class="stat-row"><span>🛡️ MGC Bracket Watchdog</span>${mgcBrkBadge}</div>
-      <div class="stat-row"><span>🔍 Last Watchdog Audit</span><b style="color:#cbd5e1; font-weight:600;">${st.last_watchdog_status || '--'}</b></div>
-    </div>
-    <div style="background:#0b1324; border:1px solid #1e293b; border-radius:5px; padding:5px 7px; margin-top:2px; display:flex; flex-direction:column; gap:3px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; font-size:9.5px; font-weight:800; color:#fbbf24;">
-        <span>📈 LIVE RESULTS TRACKER (2 MNQ / 2 MGC)</span>
-        <span style="color:#94a3b8; font-weight:600;">Target: ~3/day · ~70% WR</span>
-      </div>
-      <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:4px; text-align:center; font-size:9.5px; background:#070b14; padding:4px; border-radius:4px;">
-        <div><div style="color:#64748b; font-size:8.5px;">TRADES</div><b style="color:#e2e8f0;">${totTr} (${lp.wins || 0}W/${lp.losses || 0}L)</b></div>
-        <div><div style="color:#64748b; font-size:8.5px;">WIN RATE</div><b style="color:${wrPct >= 60 ? '#34d399' : (totTr ? '#fbbf24' : '#94a3b8')};">${totTr ? wrPct.toFixed(1) + '%' : '--'}</b></div>
-        <div><div style="color:#64748b; font-size:8.5px;">TRADES/DAY</div><b style="color:#38bdf8;">${totTr ? trPerDay.toFixed(1) + '/d' : '--'}</b></div>
-        <div><div style="color:#64748b; font-size:8.5px;">NET P&L</div><b style="color:${netUsd >= 0 ? '#34d399' : '#fb7185'};">${netUsd >= 0 ? '+' : ''}$${netUsd.toFixed(0)} (${pfVal.toFixed(1)}x)</b></div>
-      </div>
-      ${recentHtml}
-    </div>
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:3px; padding:3px 6px; background:#0e172a; border-radius:4px; border:1px solid #1e293b;">
-      <label style="display:flex; align-items:center; gap:5px; font-size:10px; color:#c084fc; font-weight:700; cursor:pointer;" title="Enable/disable Gmail notifications when a futures ticker (NQ, GC, CL, BTC, SI) detects a new Wickless ML Pivot">
-        <input type="checkbox" id="at_cfg_futures_email" ${st.pivot_email_alerts_enabled !== false ? 'checked' : ''} onchange="toggleFuturesPivotEmail(this.checked)">
-        📧 Send Wickless Pivot Emails (Futures Only)
-      </label>
-      <span style="font-size:9px; color:#94a3b8;">${st.pivot_email_alerts_enabled !== false ? '🟢 Active' : '⚪ Disabled'}</span>
-    </div>
-    <div style="background:#090d16; border:1px solid #1e293b; border-radius:4px; padding:4px 6px; margin-top:2px;">
-      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:3px; flex-wrap:wrap; gap:3px;">
-        <span style="font-size:8.5px; color:#c084fc; font-weight:800;">🎯 EMAIL TICKERS:</span>
-        <div id="at_email_tickers" style="display:flex; gap:3px; flex-wrap:wrap;">
-          ${allFutTickersHtml}
-        </div>
-      </div>
-      <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:3px;">
-        <span style="font-size:8.5px; color:#38bdf8; font-weight:800;">⏱️ EMAIL TIMEFRAMES:</span>
-        <div id="at_email_tfs" style="display:flex; gap:3px; flex-wrap:wrap;">
-          ${allTfsHtml}
-        </div>
-      </div>
-    </div>
-    <div style="display:flex; gap:5px; align-items:center; margin-top:2px; flex-wrap:wrap;">
-      <input id="nq_at_gmail_to" type="text" value="${st.gmail_to || 'amir.baram@gmail.com'}" placeholder="Notification Gmail" style="flex:1; min-width:130px; background:#0b111e; border:1px solid #1e293b; color:#e2e8f0; border-radius:4px; padding:3px 6px; font-size:9.5px;" title="Gmail recipient for position-opened alerts" />
-      <input id="nq_at_gmail_pass" type="password" value="" placeholder="${st.gmail_password_configured ? 'App Password Saved (•••)' : 'Gmail App Password (optional)'}" style="flex:1; min-width:130px; background:#0b111e; border:1px solid #1e293b; color:#e2e8f0; border-radius:4px; padding:3px 6px; font-size:9.5px;" title="16-char Google App Password for SMTP delivery" />
-      <button onclick="saveNqAutoTraderConfig()" style="background:#1e293b; color:#38bdf8; border:1px solid #334155; border-radius:4px; padding:3px 7px; font-size:9.5px; font-weight:700; cursor:pointer;">Save</button>
-      <button onclick="runNqWatchdogNow()" style="background:#1e293b; color:#fbbf24; border:1px solid #334155; border-radius:4px; padding:3px 7px; font-size:9.5px; font-weight:700; cursor:pointer;" title="Run an immediate TWS Position & Bracket Watchdog check">Check Now</button>
-      <button onclick="sendNqTestGmail()" style="background:#1e293b; color:#c084fc; border:1px solid #334155; border-radius:4px; padding:3px 7px; font-size:9.5px; font-weight:700; cursor:pointer;" title="Send a test alert email to your Gmail">Test Email</button>
-    </div>
-    ${st.last_email_status ? `<div style="font-size:9px; color:#94a3b8;">📧 ${st.last_email_status}</div>` : ''}
-  `;
-
-  const topCb = document.getElementById('cfg_futures_pivot_email');
-  if (topCb) {
-    topCb.checked = st.pivot_email_alerts_enabled !== false;
-  }
-}
-
-function toggleFuturesEmailFilter() {
-  const chosenTickers = Array.from(document.querySelectorAll('#at_email_tickers input[type=checkbox]'))
-    .filter(cb => cb.checked).map(cb => cb.value);
-  const chosenTfs = Array.from(document.querySelectorAll('#at_email_tfs input[type=checkbox]'))
-    .filter(cb => cb.checked).map(cb => cb.value);
-
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      action: 'update_config',
-      pivot_email_tickers: chosenTickers,
-      pivot_email_timeframes: chosenTfs
-    })
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
 }
 
 function toggleFuturesPivotEmail(enableFlag) {
   const isEn = !!enableFlag;
   const cbTop = document.getElementById('cfg_futures_pivot_email');
-  const cbBox = document.getElementById('at_cfg_futures_email');
   if (cbTop) cbTop.checked = isEn;
-  if (cbBox) cbBox.checked = isEn;
   try { localStorage.setItem('cfg_futures_pivot_email', isEn ? '1' : '0'); } catch(e){}
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'update_config', pivot_email_alerts_enabled: isEn, gmail_enabled: isEn })
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
+  persistChartSettings();
 }
 
-function toggleNqAutoTrader(enableFlag) {
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'toggle', enabled: !!enableFlag })
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
-}
-
-function toggleMgcAutoTrader(enableFlag) {
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'toggle', mgc_enabled: !!enableFlag })
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
-}
-
-function saveNqAutoTraderConfig() {
-  const gTo = document.getElementById('nq_at_gmail_to')?.value?.trim() || 'amir.baram@gmail.com';
-  const gPass = document.getElementById('nq_at_gmail_pass')?.value?.trim() || '';
-  const payload = { action: 'update_config', gmail_to: gTo, gmail_user: gTo };
-  if (gPass) payload.gmail_app_password = gPass;
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
-}
-
-function runNqWatchdogNow() {
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'run_watchdog' })
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
-}
-
-function sendNqTestGmail() {
-  fetch('/api/nq_auto_trader', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'test_email' })
-  })
-    .then(r => r.json())
-    .then(res => { if (res && res.status) renderNqAutoTraderBox(res.status); });
+function toggleStockPivotEmail(enableFlag) {
+  const isEn = !!enableFlag;
+  const cbTop = document.getElementById('cfg_stock_pivot_email');
+  if (cbTop) cbTop.checked = isEn;
+  try { localStorage.setItem('cfg_stock_pivot_email', isEn ? '1' : '0'); } catch(e){}
+  persistChartSettings();
 }
 
 function renderInfoPanel(data) {
@@ -8828,6 +11568,44 @@ function renderInfoPanel(data) {
     hdrClimax.style.display = 'none';
   }
 
+  // Render Volatility Contraction Card & Header Badge
+  const hdrContr = document.getElementById('hdr_contraction_badge');
+  const contrCard = document.getElementById('dc_contraction_card');
+  const contr = (data.contractions && data.contractions.active) || null;
+  if (contr && contr.is_contracting) {
+    const cCol = contr.type_code === 1 ? '#10b981' : (contr.type_code === 3 ? '#38bdf8' : (contr.type_code === 4 ? '#f43f5e' : (contr.type_code === 2 ? '#f59e0b' : '#a855f7')));
+    if (hdrContr) {
+      hdrContr.style.display = 'inline-block';
+      hdrContr.style.background = `${cCol}22`;
+      hdrContr.style.color = cCol;
+      hdrContr.style.border = `1px solid ${cCol}88`;
+      hdrContr.textContent = `🌀 ${contr.type_name} (${contr.max_ratio}x)`;
+      hdrContr.title = `${contr.detail} (Confirmed ${contr.age_bars} bars ago)`;
+    }
+    if (contrCard) {
+      contrCard.style.display = 'flex';
+      contrCard.style.borderColor = `${cCol}55`;
+      const badge = document.getElementById('contr_status_badge');
+      if (badge) {
+        badge.textContent = contr.is_active ? 'ACTIVE COIL' : 'BROKEN OUT';
+        badge.style.background = contr.is_active ? `${cCol}25` : 'rgba(239,68,68,0.2)';
+        badge.style.color = contr.is_active ? cCol : '#f87171';
+        badge.style.borderColor = contr.is_active ? `${cCol}66` : 'rgba(239,68,68,0.4)';
+      }
+      document.getElementById('contr_title').textContent = `${contr.type_name} · ${contr.max_ratio}x Ratio`;
+      document.getElementById('contr_detail').textContent = contr.detail;
+      document.getElementById('contr_ratio_val').textContent = `${contr.max_ratio}x`;
+      document.getElementById('contr_ratio_val').style.color = cCol;
+      document.getElementById('contr_age_val').textContent = `${contr.age_bars}d ago`;
+      if (contr.box) {
+        document.getElementById('contr_box_val').textContent = `$${contr.box.bottom.toFixed(2)} - $${contr.box.top.toFixed(2)}`;
+      }
+    }
+  } else {
+    if (hdrContr) hdrContr.style.display = 'none';
+    if (contrCard) contrCard.style.display = 'none';
+  }
+
   document.getElementById('perf_card_title').textContent = data.is_ratio ? '📊 Ratio Performance & Posture' : '📊 Performance & Relative Strength';
   const rsBadge = document.getElementById('info_rs_badge');
   if (pf.rs_score !== null && pf.rs_score !== undefined) {
@@ -8840,6 +11618,7 @@ function renderInfoPanel(data) {
 
   document.getElementById('pf_1d').innerHTML = fmtPct(pf.ret_1d);
   document.getElementById('pf_1w').innerHTML = fmtPct(pf.ret_1w);
+  if (document.getElementById('pf_3w')) document.getElementById('pf_3w').innerHTML = fmtPct(pf.ret_3w);
   document.getElementById('pf_1m').innerHTML = fmtPct(pf.ret_1m);
   document.getElementById('pf_3m').innerHTML = fmtPct(pf.ret_3m);
   document.getElementById('pf_6m').innerHTML = fmtPct(pf.ret_6m);
@@ -8855,6 +11634,15 @@ function renderInfoPanel(data) {
     ? '<span class="pos">✅ Stage 2 Uptrend (Above 20/50/200)</span>'
     : '<span class="neg">⚠️ Below Stage 2 Alignment</span>';
   document.getElementById('pf_ma_dists').innerHTML = `${fmtPct(pf[' dist_ema10_pct'])} / ${fmtPct(pf.dist_ema21_pct)} / ${fmtPct(pf.dist_sma50_pct)}`;
+  const extEl = document.getElementById('pf_ext_sma50_adr');
+  if (extEl) {
+    if (pf.ext_sma50_adr != null) {
+      const c = pf.ext_sma50_adr >= 0 ? 'pos' : 'neg';
+      extEl.innerHTML = `<span class="${c}" style="font-weight:700;">${pf.ext_sma50_adr >= 0 ? '+' : ''}${pf.ext_sma50_adr.toFixed(2)}x ATR</span>`;
+    } else {
+      extEl.textContent = '--';
+    }
+  }
 
   // Ratio Side-by-Side Card
   const ratioCard = document.getElementById('ratio_compare_card');
@@ -9218,6 +12006,36 @@ function renderAllDrawings() {
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+  // 1. Draw Volatility Contraction Pattern zone if present on active chart
+  if (currentChartData && currentChartData.contractions && currentChartData.contractions.patterns && currentChartData.contractions.patterns.length > 0) {
+    const cp = currentChartData.contractions.patterns[0];
+    if (cp && cp.box && chart) {
+      try {
+        const x1 = chart.timeScale().timeToCoordinate(cp.box.start_date);
+        const x2 = chart.timeScale().timeToCoordinate(cp.box.end_date);
+        const yTop = candleSeries.priceToCoordinate(cp.box.top);
+        const yBot = candleSeries.priceToCoordinate(cp.box.bottom);
+        if (x1 !== null && x2 !== null && yTop !== null && yBot !== null) {
+          const cCol = cp.type_code === 1 ? '#10b981' : (cp.type_code === 3 ? '#38bdf8' : (cp.type_code === 4 ? '#f43f5e' : '#a855f7'));
+          ctx.fillStyle = `${cCol}15`;
+          ctx.strokeStyle = cCol;
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([4, 4]);
+          const bx = Math.min(x1, x2);
+          const bw = Math.max(10, Math.abs(x2 - x1));
+          const by = Math.min(yTop, yBot);
+          const bh = Math.max(10, Math.abs(yBot - yTop));
+          ctx.fillRect(bx, by, bw, bh);
+          ctx.strokeRect(bx, by, bw, bh);
+          ctx.setLineDash([]);
+          ctx.fillStyle = cCol;
+          ctx.font = 'bold 10px monospace';
+          ctx.fillText(`⚡ ${cp.type_name} (${cp.max_ratio}x)`, bx + 6, by + 13);
+        }
+      } catch (e) {}
+    }
+  }
+
   const all = currentDrawing ? [...drawings, currentDrawing] : drawings;
   all.forEach(d => {
     if (d.type === 'hline') {
@@ -9353,7 +12171,10 @@ window.addEventListener('keydown', e => {
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_TEMPLATE)
+    settings = load_watchlist_chart_settings()
+    settings_json = json.dumps(settings)
+    html = HTML_TEMPLATE.replace("__INITIAL_SETTINGS_PLACEHOLDER__", settings_json)
+    return html
 
 
 def main():
@@ -9362,14 +12183,6 @@ def main():
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
     args = parser.parse_args()
 
-    try:
-        import nq_auto_trader
-
-        st_boot = nq_auto_trader.get_auto_trader_status()
-        if st_boot.get("enabled") or st_boot.get("mgc_enabled") or st_boot.get("pivot_email_alerts_enabled", True):
-            nq_auto_trader.ensure_auto_trader_daemon_started()
-    except Exception:
-        pass
     print(f"Starting EP Universal Chart Viewer & Watchlist Studio on http://{args.host}:{args.port}")
     app.run(host=args.host, port=args.port, debug=False)
 

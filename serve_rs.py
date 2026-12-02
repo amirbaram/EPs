@@ -17,12 +17,14 @@ import concurrent.futures
 import json
 import os
 import time
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 from flask import Flask, jsonify, render_template_string, request
+from flask.json.provider import DefaultJSONProvider
 
 import build_rs_history
 import config
@@ -33,7 +35,33 @@ import labels
 import scanner_core
 import thematic_engine
 
+
+class SafeJSONProvider(DefaultJSONProvider):
+    """
+    Sanitizes float('nan'), float('inf'), and -float('inf') to None (null)
+    to enforce RFC 8259 compliance and prevent browser JSON.parse() SyntaxErrors.
+    """
+    def dumps(self, obj, **kwargs):
+        def sanitize(o):
+            if isinstance(o, float):
+                return None if (math.isnan(o) or math.isinf(o)) else o
+            elif isinstance(o, dict):
+                return {k: sanitize(v) for k, v in o.items()}
+            elif isinstance(o, list):
+                return [sanitize(v) for v in o]
+            elif isinstance(o, tuple):
+                return [sanitize(v) for v in o]
+            elif isinstance(o, np.generic):
+                val = o.item()
+                if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                    return None
+                return val
+            return o
+        return super().dumps(sanitize(obj), **kwargs)
+
+
 app = Flask(__name__)
+app.json = SafeJSONProvider(app)
 
 DATA_PATH = Path("data/simulations/rs_universe_scores.parquet")
 EP_STUDY_PATH = Path("data/simulations/ep_combined_study_scored.parquet")
@@ -103,7 +131,13 @@ def compute_universe_rs(force: bool = False) -> pd.DataFrame:
         spy_ret_3m = (spy_c[-1] / spy_c[-63] - 1.0) * 100 if len(spy_c) >= 63 else 0.0
         spy_ret_1y = (spy_c[-1] / spy_c[-252] - 1.0) * 100 if len(spy_c) >= 252 else 0.0
 
-    symbols = datastore.list_symbols()
+    import universe as uni
+    active_set = uni.active_symbols()
+    if active_set:
+        symbols = sorted(s for s in datastore.list_symbols() if s in active_set and not uni.is_future(s))
+        print(f"Filtered to institutional active universe: {len(symbols)} symbols.")
+    else:
+        symbols = [s for s in datastore.list_symbols() if not uni.is_future(s)]
 
     def _normalize_split_seams(c: np.ndarray, o: np.ndarray, v: np.ndarray) -> np.ndarray:
         n = len(c)
@@ -170,6 +204,9 @@ def compute_universe_rs(force: bool = False) -> pd.DataFrame:
             sma50 = float(pd.Series(c).rolling(50).mean().iloc[-1]) if n >= 50 else ema20
             sma200 = float(pd.Series(c).rolling(200).mean().iloc[-1]) if n >= 200 else sma50
 
+            daily_atr = float(last_close * (adr_pct / 100.0)) if adr_pct > 0 else 0.0
+            ext_sma50_adr = round((last_close - sma50) / daily_atr, 2) if daily_atr > 0 else 0.0
+
             above_10 = bool(last_close >= ema10)
             above_20 = bool(last_close >= ema20)
             above_50 = bool(last_close >= sma50)
@@ -198,6 +235,8 @@ def compute_universe_rs(force: bool = False) -> pd.DataFrame:
                 "alpha_1y": round(float(alpha_1y), 2),
                 "raw_rs": float(raw_rs),
                 "adr_pct": round(adr_pct, 2),
+                "sma50": round(float(sma50), 2),
+                "ext_sma50_adr": ext_sma50_adr,
                 "avg_vol_50": int(vol_50),
                 "dvol_m": round(dvol_20, 2),
                 "hi_52w": round(hi_52w, 2),
@@ -231,6 +270,10 @@ def compute_universe_rs(force: bool = False) -> pd.DataFrame:
     active_cutoff = pd.to_datetime(spy_last_date) - pd.Timedelta(days=15)
     df_calc["last_dt"] = pd.to_datetime(df_calc["last_date"])
     df_active = df_calc[df_calc["last_dt"] >= active_cutoff].copy()
+
+    # Enforce active universe membership and eliminate futures
+    if active_set:
+        df_active = df_active[df_active["symbol"].isin(active_set) & (~df_active["symbol"].str.endswith("=F"))].copy()
 
     # Percentile ranking 1 to 99
     common_mask = ~df_active["is_etf"]
@@ -345,6 +388,12 @@ def api_stocks():
     if "last_date" not in q.columns and "date" in q.columns:
         q["last_date"] = pd.to_datetime(q["date"]).dt.strftime("%Y-%m-%d")
 
+    # Enforce active universe membership for served stocks
+    import universe as uni
+    active_set = uni.active_symbols()
+    if active_set:
+        q = q[q["symbol"].isin(active_set) & (~q["symbol"].str.endswith("=F"))].copy()
+
     # Universe type filter
     u_type = request.args.get("universe_type", "common").strip().lower()
     if u_type == "common":
@@ -424,7 +473,13 @@ def api_stocks():
     all_themes = sorted([t for t in df["theme"].dropna().unique() if t and t != "General"])
 
     # Cap to top 1500 for snappy UI rendering
-    top_stocks = q.head(1500).to_dict(orient="records")
+    raw_stocks = q.head(1500).to_dict(orient="records")
+    top_stocks = []
+    for r in raw_stocks:
+        top_stocks.append({
+            k: (None if (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else v)
+            for k, v in r.items()
+        })
 
     active_date_str = target_date if is_historical else (
         str(df["last_date"].iloc[0]) if "last_date" in df.columns and not df.empty else (
@@ -592,7 +647,10 @@ def api_chart():
     if not dataset.empty:
         matches = dataset[dataset["symbol"] == sym]
         if not matches.empty:
-            stock_row = matches.iloc[0].to_dict()
+            stock_row = {
+                k: (None if (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else v)
+                for k, v in matches.iloc[0].to_dict().items()
+            }
 
     if not stock_row:
         # Fallback if not in precomputed table
@@ -1775,7 +1833,13 @@ function updateHeaderInfo(d) {
 }
 
 function initChart() {
+  if (typeof LightweightCharts === 'undefined') {
+    setTimeout(initChart, 100);
+    return;
+  }
+  if (chart) return;
   const container = document.getElementById('chart_tv');
+  if (!container) return;
   container.innerHTML = '';
 
   chart = LightweightCharts.createChart(container, {
@@ -1805,6 +1869,7 @@ function initChart() {
       borderColor: '#232936',
       timeVisible: true,
       secondsVisible: false,
+      rightOffset: 14,
     },
   });
 
@@ -1915,8 +1980,15 @@ function initChart() {
   resizeCanvas();
 }
 
+let _rsHasLoadedChart = false;
+let _rsPrevBarCount = 0;
+const RS_MIN_RIGHT_OFFSET = 14;
+
 function renderChart(data) {
   if (!chart) initChart();
+
+  const savedLR = _rsHasLoadedChart ? chart.timeScale().getVisibleLogicalRange() : null;
+  const oldCount = _rsPrevBarCount;
 
   candleSeries.setData(data.bars);
   volumeSeries.setData(data.volume);
@@ -1964,32 +2036,53 @@ function renderChart(data) {
   }
   candleSeries.setMarkers(markers);
 
-  chart.timeScale().fitContent();
+  chart.priceScale('right').applyOptions({ autoScale: true, scaleMargins: { top: 0.08, bottom: 0.28 } });
+  const n = (data.bars || []).length;
+  _rsPrevBarCount = n;
+  if (!_rsHasLoadedChart || !savedLR) {
+    if (n > 0) chart.timeScale().setVisibleLogicalRange({ from: 0, to: n - 1 + RS_MIN_RIGHT_OFFSET });
+    _rsHasLoadedChart = true;
+  } else if (n > 0) {
+    const span = Math.max(15, savedLR.to - savedLR.from);
+    const refLast = oldCount > 0 ? (oldCount - 1) : (n - 1);
+    let rightMargin = savedLR.to - refLast;
+    if (rightMargin >= -2) rightMargin = Math.max(rightMargin, RS_MIN_RIGHT_OFFSET);
+    const newTo = (n - 1) + rightMargin;
+    chart.timeScale().setVisibleLogicalRange({ from: newTo - span, to: newTo });
+  }
   updateVisibility();
 }
 
 function renderDossier(data) {
+  if (!data || !data.stock) return;
   const s = data.stock;
-  const sec = data.sector;
-  const thm = data.theme;
+  const sec = data.sector || {};
+  const thm = data.theme || {};
 
   document.getElementById('dos_rank').textContent = `#${s.rank || '-'}`;
-  document.getElementById('dos_sym').textContent = s.symbol;
-  document.getElementById('dos_company_name').textContent = s.name || s.symbol;
-  document.getElementById('dos_price').textContent = `$${s.close.toFixed(2)}`;
+  document.getElementById('dos_sym').textContent = s.symbol || '-';
+  document.getElementById('dos_company_name').textContent = s.name || s.symbol || '-';
+  document.getElementById('dos_price').textContent = s.close != null ? `$${Number(s.close).toFixed(2)}` : '-';
   const chgEl = document.getElementById('dos_chg_1d');
-  chgEl.textContent = `${s.ret_1d > 0 ? '+' : ''}${s.ret_1d.toFixed(2)}%`;
-  chgEl.style.color = s.ret_1d >= 0 ? '#34d399' : '#f87171';
+  if (s.ret_1d != null) {
+    chgEl.textContent = `${s.ret_1d > 0 ? '+' : ''}${Number(s.ret_1d).toFixed(2)}%`;
+    chgEl.style.color = s.ret_1d >= 0 ? '#34d399' : '#f87171';
+  } else {
+    chgEl.textContent = '-';
+    chgEl.style.color = 'var(--muted)';
+  }
 
-  document.getElementById('dos_lo52').textContent = `$${s.lo_52w.toFixed(2)}`;
-  document.getElementById('dos_hi52').textContent = `$${s.hi_52w.toFixed(2)}`;
-  document.getElementById('dos_dist_hi').textContent = `${s.dist_52w_high > 0 ? '+' : ''}${s.dist_52w_high.toFixed(1)}% off High`;
+  document.getElementById('dos_lo52').textContent = s.lo_52w != null ? `$${Number(s.lo_52w).toFixed(2)}` : '-';
+  document.getElementById('dos_hi52').textContent = s.hi_52w != null ? `$${Number(s.hi_52w).toFixed(2)}` : '-';
+  document.getElementById('dos_dist_hi').textContent = s.dist_52w_high != null ? `${s.dist_52w_high > 0 ? '+' : ''}${Number(s.dist_52w_high).toFixed(1)}% off High` : '-';
 
   // Range bar positioning
-  const rangeSpan = Math.max(0.01, s.hi_52w - s.lo_52w);
-  const pct = Math.min(100, Math.max(0, (s.close - s.lo_52w) / rangeSpan * 100));
-  document.getElementById('dos_range_fill').style.width = `${pct}%`;
-  document.getElementById('dos_range_thumb').style.left = `${pct}%`;
+  if (s.hi_52w != null && s.lo_52w != null && s.close != null) {
+    const rangeSpan = Math.max(0.01, s.hi_52w - s.lo_52w);
+    const pct = Math.min(100, Math.max(0, (s.close - s.lo_52w) / rangeSpan * 100));
+    document.getElementById('dos_range_fill').style.width = `${pct}%`;
+    document.getElementById('dos_range_thumb').style.left = `${pct}%`;
+  }
 
   // Multi-Timeframe Return & Alpha Table
   const retTable = document.getElementById('dos_returns_body');
@@ -1997,29 +2090,39 @@ function renderDossier(data) {
   const horizons = [
     { label: '1-Day', ret: s.ret_1d, spy: null, alpha: null },
     { label: '1-Week', ret: s.ret_1w, spy: null, alpha: null },
-    { label: '1-Month', ret: s.ret_1m, spy: (s.ret_1m - s.alpha_1m), alpha: s.alpha_1m },
-    { label: '3-Month', ret: s.ret_3m, spy: (s.ret_3m - s.alpha_3m), alpha: s.alpha_3m },
+    { label: '1-Month', ret: s.ret_1m, spy: (s.ret_1m != null && s.alpha_1m != null ? (s.ret_1m - s.alpha_1m) : null), alpha: s.alpha_1m },
+    { label: '3-Month', ret: s.ret_3m, spy: (s.ret_3m != null && s.alpha_3m != null ? (s.ret_3m - s.alpha_3m) : null), alpha: s.alpha_3m },
     { label: '6-Month', ret: s.ret_6m, spy: null, alpha: null },
-    { label: '1-Year', ret: s.ret_1y, spy: (s.ret_1y - s.alpha_1y), alpha: s.alpha_1y },
+    { label: '1-Year', ret: s.ret_1y, spy: (s.ret_1y != null && s.alpha_1y != null ? (s.ret_1y - s.alpha_1y) : null), alpha: s.alpha_1y },
   ];
 
   horizons.forEach(h => {
     const tr = document.createElement('tr');
-    const stCol = h.ret >= 0 ? '#34d399' : '#f87171';
-    const spyCol = (h.spy !== null && h.spy >= 0) ? '#94a3b8' : '#64748b';
-    const aCol = (h.alpha !== null && h.alpha >= 0) ? '#38bdf8' : '#f87171';
+    const hasRet = h.ret !== null && h.ret !== undefined && !isNaN(h.ret);
+    const stCol = hasRet && h.ret >= 0 ? '#34d399' : '#f87171';
+    const retText = hasRet ? `${h.ret > 0 ? '+' : ''}${Number(h.ret).toFixed(1)}%` : '-';
+
+    const hasSpy = h.spy !== null && h.spy !== undefined && !isNaN(h.spy);
+    const spyCol = hasSpy && h.spy >= 0 ? '#94a3b8' : '#64748b';
+    const spyText = hasSpy ? `${h.spy > 0 ? '+' : ''}${Number(h.spy).toFixed(1)}%` : '-';
+
+    const hasAlpha = h.alpha !== null && h.alpha !== undefined && !isNaN(h.alpha);
+    const aCol = hasAlpha && h.alpha >= 0 ? '#38bdf8' : '#f87171';
+    const alphaText = hasAlpha ? `${h.alpha > 0 ? '+' : ''}${Number(h.alpha).toFixed(1)}%` : '-';
 
     tr.innerHTML = `
       <td class="tl" style="color:var(--muted); padding:3px 6px;">${h.label}</td>
-      <td style="color:${stCol}; font-weight:600; padding:3px 6px;">${h.ret > 0 ? '+' : ''}${h.ret.toFixed(1)}%</td>
-      <td style="color:${spyCol}; padding:3px 6px;">${h.spy !== null ? (h.spy > 0 ? '+' : '') + h.spy.toFixed(1) + '%' : '-'}</td>
-      <td style="color:${aCol}; font-weight:700; padding:3px 6px;">${h.alpha !== null ? (h.alpha > 0 ? '+' : '') + h.alpha.toFixed(1) + '%' : '-'}</td>
+      <td style="color:${stCol}; font-weight:600; padding:3px 6px;">${retText}</td>
+      <td style="color:${spyCol}; padding:3px 6px;">${spyText}</td>
+      <td style="color:${aCol}; font-weight:700; padding:3px 6px;">${alphaText}</td>
     `;
     retTable.appendChild(tr);
   });
 
-  document.getElementById('dos_adr').textContent = `${s.adr_pct.toFixed(2)}% ($${(s.close * s.adr_pct / 100).toFixed(2)})`;
-  document.getElementById('dos_dvol').textContent = `$${s.dvol_m.toFixed(1)}M / day`;
+  const adrVal = s.adr_pct != null ? `${Number(s.adr_pct).toFixed(2)}%` : '-';
+  const adrPrice = (s.close != null && s.adr_pct != null) ? ` ($${(s.close * s.adr_pct / 100).toFixed(2)})` : '';
+  document.getElementById('dos_adr').textContent = `${adrVal}${adrPrice}`;
+  document.getElementById('dos_dvol').textContent = s.dvol_m != null ? `$${Number(s.dvol_m).toFixed(1)}M / day` : '-';
   const alignEl = document.getElementById('dos_alignment');
   if (s.stage2) {
     alignEl.innerHTML = '<span style="color:#22d3ee; font-weight:700;">★ Full Stage 2 Stack</span>';
@@ -2031,11 +2134,11 @@ function renderDossier(data) {
 
   // Sector Card
   document.getElementById('dos_sector_name').textContent = sec.name || 'Unknown';
-  document.getElementById('dos_sector_diag').textContent = sec.macro_desc || sec.macro_diag;
-  document.getElementById('dos_sec_1w').textContent = sec.w1_ret !== undefined && sec.w1_ret !== null ? `${sec.w1_ret > 0 ? '+' : ''}${sec.w1_ret.toFixed(1)}%` : '-';
-  document.getElementById('dos_sec_1m').textContent = `${sec.m1_pctile.toFixed(0)}th %ile`;
-  document.getElementById('dos_sec_3m').textContent = `${sec.m3_pctile.toFixed(0)}th %ile`;
-  document.getElementById('dos_sec_ytd').textContent = sec.ytd_ret !== undefined && sec.ytd_ret !== null ? `${sec.ytd_ret > 0 ? '+' : ''}${sec.ytd_ret.toFixed(1)}%` : '-';
+  document.getElementById('dos_sector_diag').textContent = sec.macro_desc || sec.macro_diag || '-';
+  document.getElementById('dos_sec_1w').textContent = sec.w1_ret !== undefined && sec.w1_ret !== null ? `${sec.w1_ret > 0 ? '+' : ''}${Number(sec.w1_ret).toFixed(1)}%` : '-';
+  document.getElementById('dos_sec_1m').textContent = sec.m1_pctile != null ? `${Number(sec.m1_pctile).toFixed(0)}th %ile` : '-';
+  document.getElementById('dos_sec_3m').textContent = sec.m3_pctile != null ? `${Number(sec.m3_pctile).toFixed(0)}th %ile` : '-';
+  document.getElementById('dos_sec_ytd').textContent = sec.ytd_ret !== undefined && sec.ytd_ret !== null ? `${sec.ytd_ret > 0 ? '+' : ''}${Number(sec.ytd_ret).toFixed(1)}%` : '-';
 
   const secBadge = document.getElementById('dos_sec_badge');
   secBadge.textContent = sec.macro_status ? sec.macro_status.toUpperCase() : 'NEUTRAL';
@@ -2048,14 +2151,15 @@ function renderDossier(data) {
       const div = document.createElement('div');
       div.className = 'peer-item';
       div.onclick = () => selectStock(p.symbol);
+      const pClose = p.close != null ? `$${Number(p.close).toFixed(2)}` : '-';
       div.innerHTML = `
         <div style="display:flex; align-items:center; gap:6px;">
           <strong style="color:#fff;">${p.symbol}</strong>
           <span style="color:var(--muted); font-size:11px; max-width:120px; overflow:hidden; text-overflow:ellipsis;">${p.name || ''}</span>
         </div>
         <div style="display:flex; align-items:center; gap:6px;">
-          <span class="pill-rs-elite" style="font-size:10px; padding:1px 5px;">RS ${p.rs_score}</span>
-          <span style="font-weight:600; color:#cbd5e1;">$${p.close.toFixed(2)}</span>
+          <span class="pill-rs-elite" style="font-size:10px; padding:1px 5px;">RS ${p.rs_score != null ? p.rs_score : '-'}</span>
+          <span style="font-weight:600; color:#cbd5e1;">${pClose}</span>
         </div>
       `;
       secPeersContainer.appendChild(div);
@@ -2067,14 +2171,15 @@ function renderDossier(data) {
   // Theme Card
   document.getElementById('dos_theme_name').textContent = thm.name || 'General';
   document.getElementById('dos_theme_archetype').textContent = thm.primary_archetype || 'Market Baseline';
-  document.getElementById('dos_thm_1w').textContent = thm.w1_ret !== undefined && thm.w1_ret !== null ? `${thm.w1_ret > 0 ? '+' : ''}${thm.w1_ret.toFixed(1)}%` : '-';
-  document.getElementById('dos_thm_1m').textContent = `${thm.m1_pctile.toFixed(0)}th %ile`;
-  document.getElementById('dos_thm_3m').textContent = thm.m3_ret !== undefined && thm.m3_ret !== null ? `${thm.m3_ret > 0 ? '+' : ''}${thm.m3_ret.toFixed(1)}%` : '-';
-  document.getElementById('dos_thm_score').textContent = thm.composite_score.toFixed(1);
+  document.getElementById('dos_thm_1w').textContent = thm.w1_ret !== undefined && thm.w1_ret !== null ? `${thm.w1_ret > 0 ? '+' : ''}${Number(thm.w1_ret).toFixed(1)}%` : '-';
+  document.getElementById('dos_thm_1m').textContent = thm.m1_pctile != null ? `${Number(thm.m1_pctile).toFixed(0)}th %ile` : '-';
+  document.getElementById('dos_thm_3m').textContent = thm.m3_ret !== undefined && thm.m3_ret !== null ? `${thm.m3_ret > 0 ? '+' : ''}${Number(thm.m3_ret).toFixed(1)}%` : '-';
+  document.getElementById('dos_thm_score').textContent = thm.composite_score != null ? Number(thm.composite_score).toFixed(1) : '-';
 
   const thmBadge = document.getElementById('dos_thm_badge');
-  thmBadge.textContent = thm.badge_type.toUpperCase();
-  thmBadge.style.color = thm.badge_type === 'surge' || thm.badge_type === 'power' ? 'var(--green)' : 'var(--gold)';
+  const bType = thm.badge_type || 'neutral';
+  thmBadge.textContent = bType.toUpperCase();
+  thmBadge.style.color = (bType === 'surge' || bType === 'power') ? 'var(--green)' : 'var(--gold)';
 
   const thmPeersContainer = document.getElementById('dos_theme_peers');
   thmPeersContainer.innerHTML = '';
@@ -2557,13 +2662,27 @@ function recomputeRS() {
 
 // Keyboard shortcuts
 window.addEventListener('keydown', e => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowRight' || e.key === 'j' || e.key === ' ') {
     e.preventDefault();
     stepStock(1);
-  } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+    const sel = document.querySelector('tbody tr.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft' || e.key === 'k') {
     e.preventDefault();
     stepStock(-1);
+    const sel = document.querySelector('tbody tr.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Home' && filteredStocks && filteredStocks.length) {
+    e.preventDefault();
+    selectStock(filteredStocks[0].symbol);
+    const sel = document.querySelector('tbody tr.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'End' && filteredStocks && filteredStocks.length) {
+    e.preventDefault();
+    selectStock(filteredStocks[filteredStocks.length - 1].symbol);
+    const sel = document.querySelector('tbody tr.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
   } else if (e.key === '/' || (e.ctrlKey && e.key === 'k') || (e.metaKey && e.key === 'k')) {
     e.preventDefault();
     openStockPickerModal();

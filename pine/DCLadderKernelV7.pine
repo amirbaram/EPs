@@ -1,0 +1,489 @@
+//@version=6
+// ═══ V7 PARALLEL FORK (2026-08-06, Amir) ═══ Separate library
+// ("DCLadderKernelV7"), forked from DCLadderKernelV6 at the retrFrac removal.
+// V6 stays live and unchanged; consumers pick which track to import. Two
+// additions, both requested on 2026-08-06:
+//
+//  1. THE INTRABAR ORDER IS NOW AN INPUT, NOT A GUESS.
+//     When one bar holds both a new extreme and the counter-move that would
+//     turn it, only the part of the bar AFTER the extreme is a real bounce, so
+//     the engine has to know which came first. V6 guessed from the body: a bar
+//     closing below its open was assumed to have made its high first. That is
+//     weakest exactly where it matters most — an outside bar, higher high AND
+//     lower low, whose body says almost nothing.
+//     pivotTick now takes `hiFirst`: +1 = the high printed first, -1 = the low
+//     printed first, 0 = unknown. Feed it from `orderFromChild()` (below) and
+//     the order is a MEASUREMENT. Feed 0 and V6's body guess is used, so the
+//     old behaviour is one argument away.
+//     The library deliberately does NOT fetch the child bars itself: Pine
+//     forbids a lower-timeframe request inside a higher-timeframe one, and this
+//     kernel runs inside request.security for every parent tier. The consumer
+//     fetches what it can and passes 0 where it cannot.
+//
+//  2. SIDEWAYS SWINGS, alongside the directional ones.
+//     The up/down swings this kernel has always found are now named
+//     DIRECTIONAL swings. A SIDEWAYS swing is a run of contracting inside bars
+//     sitting inside one directional swing. It is a SEPARATE ENTITY: it has its
+//     own book, its own tick and its own ring, and it does not touch pivot
+//     detection, θ, the developing extreme, or the directional swings, which
+//     all behave exactly as they did in V6.
+// ─────────────────────────────────────────────────────────────────────────────
+//  DCLadderKernel — N-tier Directional-Change pivot kernel, PER-TIER θ.
+//
+//  Fork of DCPivotLadder. The ONE change vs the parent: the per-tier reversal
+//  threshold is no longer a single geometric multiplier (θ_t = θ0 × mult^t).
+//  Instead the consumer supplies a CUMULATIVE-vs-tier-0 multiplier ARRAY
+//  `tierMul` (tierMul[0]=1), so every tier can approximate a DIFFERENT timeframe
+//  jump — 5m→15m→1h→4h is 3×,4×,4×, not one constant. θ_t = θ0 × atr × tierMul[t].
+//
+//  Build the array from ADJACENT (per-parent) steps with `chain()`:
+//     tierMul  = kern.chain(array.from(2.0, 2.4, 2.4))  // → [1, 2.0, 4.8, 11.52]
+//  and the parallel BAR-SPAN geometry (for window-scaling in the downstream
+//  libs — sweep resolution, flag expiry, S/R unbeaten window) from the literal
+//  TF ratios with `chainSpan()`:
+//     tierSpan = kern.chainSpan(array.from(3.0, 4.0, 4.0)) // → [1, 3, 12, 48]
+//  θ-ratio ≠ TF-ratio (a 4× TF jump ≈ ×2.4 in ATR-θ but ×4 in bars), so the two
+//  arrays are independent and both free — the kernel only owns θ (tierMul); the
+//  span array is passed by the consumer straight to structTick/poleTick/srTick.
+//
+//  Everything else — the PivotBook, event bitmasks, ring buffers, repaint seam,
+//  and the O(nTiers)/bar efficiency contract — is byte-identical to DCPivotLadder.
+//  State lives in a PivotBook OWNED BY THE CONSUMER and passed by reference.
+// ─────────────────────────────────────────────────────────────────────────────
+library("DCLadderKernelV7", overlay = true)
+
+// Tag codes: 0 H · 1 L · 2 HH · 3 HL · 4 LH · 5 LL · 6 EQH · 7 EQL · -1 developing
+export tagName(int code) =>
+    code == 0 ? "H" : code == 1 ? "L" : code == 2 ? "HH" : code == 3 ? "HL" : code == 4 ? "LH" : code == 5 ? "LL" : code == 6 ? "EQH" : code == 7 ? "EQL" : code == -1 ? "DEV" : "?"
+
+// Bit t of an int mask (tiers as bits; no bit-ops in Pine, so pow/floor).
+export bitGet(int mask, int t) =>
+    math.floor(mask / math.pow(2, t)) % 2 == 1
+
+// ── Ladder-geometry builders ────────────────────────────────────────────────
+// chain: adjacent per-parent multipliers → cumulative-vs-tier-0 multipliers.
+//   step[k] = tier (k+1)'s ratio to tier k.  Returns [1, step0, step0·step1, …]
+//   length = 1 + size(step). Feed the result as `tierMul` to pivotTick/devPivot.
+export chain(array<float> step) =>
+    array<float> out = array.new_float(1, 1.0)
+    float acc = 1.0
+    for k = 0 to array.size(step) - 1
+        acc := acc * array.get(step, k)
+        array.push(out, acc)
+    out
+
+// chainSpan: same, but rounds each cumulative product to an int BAR-span factor.
+//   Feed TF ratios (3,4,4…) → [1, 3, 12, 48]. Pass the result as `tierSpan` to
+//   structTick / poleTick / srTick.
+export chainSpan(array<float> step) =>
+    array<int> out = array.new_int(1, 1)
+    float acc = 1.0
+    for k = 0 to array.size(step) - 1
+        acc := acc * array.get(step, k)
+        array.push(out, int(math.round(acc)))
+    out
+
+export type PivotBook
+    int nT                    // tier count (θ_t = θ0 × tierMul[t] for t = 0..nT-1)
+    int cap                   // ring capacity per tier (>= consumer's window need)
+    array<int> dir            // per tier: 0 idle · +1 tracking high · -1 tracking low
+    array<float> extP         // per tier: developing extreme price
+    array<int> extB           // per tier: developing extreme bar
+    array<float> extBody      // per tier: body edge of the extreme bar (snapshot)
+    array<float> upE          // bootstrap (dir==0): running max + its bar + body
+    array<int> upB
+    array<float> upBody
+    array<float> dnE          // bootstrap: running min + its bar + body
+    array<int> dnB
+    array<float> dnBody
+    array<int> cnt            // per tier: total confirmed pivots ever (ring head)
+    array<float> pvP          // rings, index = tier*cap + (k % cap): price
+    array<int> pvB            // pivot (extreme) bar
+    array<int> pvCB           // confirmation bar
+    array<bool> pvHi          // is a high pivot
+    array<int> pvTag          // tag code
+    array<float> pvBody       // body edge of the pivot bar
+
+export newPivotBook(int nTiers, int capPerTier) =>
+    int n = math.max(1, math.min(6, nTiers))
+    int k = math.max(8, capPerTier)
+    PivotBook.new(n, k, array.new_int(n, 0), array.new_float(n, na), array.new_int(n, na), array.new_float(n, na), array.new_float(n, na), array.new_int(n, na), array.new_float(n, na), array.new_float(n, na), array.new_int(n, na), array.new_float(n, na), array.new_int(n, 0), array.new_float(n * k, na), array.new_int(n * k, na), array.new_int(n * k, na), array.new_bool(n * k, false), array.new_int(n * k, na), array.new_float(n * k, na))
+
+// Ring index for pivot `back` steps from newest (back 0 = newest). -1 if unavailable.
+export idx(PivotBook pb, int tier, int back) =>
+    int c = array.get(pb.cnt, tier)
+    back >= 0 and back < math.min(c, pb.cap) ? tier * pb.cap + (c - 1 - back) % pb.cap : -1
+
+// Which came first inside THIS bar, its high or its low?
+//   known = +1 -> measured: the high printed first
+//   known = -1 -> measured: the low printed first
+//   known =  0 -> unknown; fall back to V6's body heuristic (a bar closing
+//                 below its open is assumed to have made its high first; an
+//                 exact doji assumes continuation).
+// A measurement always wins. The heuristic is the floor, not the rule.
+f_hiFirst(int d, int known) =>
+    known == 1 ? true : known == -1 ? false : close < open ? true : close > open ? false : d == -1
+
+// Resolve this bar's intrabar order from its CHILD bars. Pass the arrays that
+// request.security_lower_tf returns for [high, low] on the child timeframe:
+//
+//   [chH, chL] = request.security_lower_tf(syminfo.tickerid, "1", [high, low])
+//   int ord = kern.orderFromChild(chH, chL)
+//   [cm, dm] = kern.pivotTick(pb, θ0, atr, eqTol, true, true, tierMul, ord)
+//
+// Returns +1 (high first), -1 (low first), or 0 when it cannot tell — empty or
+// mismatched arrays (Pine drops na intrabars PER EXPRESSION, so the two can come
+// back different lengths), child history exhausted, or the same child bar
+// holding both extremes. 0 means "no measurement", never "no order": pivotTick
+// falls back to the body heuristic, which is exactly V6's behaviour.
+export orderFromChild(array<float> chHigh, array<float> chLow) =>
+    int n = array.size(chHigh)
+    int r = 0
+    if n > 0 and array.size(chLow) == n
+        int iH = 0
+        int iL = 0
+        // from 0, not 1: with a single child bar Pine reads "1 to 0" as a
+        // DOWNWARD loop and indexes past the end (v11 hit this as RE10045 on
+        // the live bar). k = 0 self-compares harmlessly.
+        for k = 0 to n - 1
+            if array.get(chHigh, k) > array.get(chHigh, iH)
+                iH := k
+            if array.get(chLow, k) < array.get(chLow, iL)
+                iL := k
+        r := iH < iL ? 1 : iH > iL ? -1 : 0
+    r
+
+// Per-tier cumulative θ multiplier, guarded against a short array (clamps to last).
+f_mul(array<float> tierMul, int t) =>
+    int sz = array.size(tierMul)
+    sz == 0 ? 1.0 : array.get(tierMul, t < sz ? t : sz - 1)
+
+// Append a confirmed pivot for a tier; tags vs the previous SAME-SIDE pivot (2 back
+// in the strictly alternating per-tier sequence), using eqTol for EQ classification.
+f_push(PivotBook pb, int tier, float pp, int pbBar, bool isHi, float body, float eqTol) =>
+    int c = array.get(pb.cnt, tier)
+    int prevI = c >= 2 ? tier * pb.cap + (c - 2) % pb.cap : -1
+    float prevSame = prevI >= 0 ? array.get(pb.pvP, prevI) : na
+    int tg = isHi ? (na(prevSame) ? 0 : pp > prevSame + eqTol ? 2 : pp < prevSame - eqTol ? 4 : 6) : (na(prevSame) ? 1 : pp < prevSame - eqTol ? 5 : pp > prevSame + eqTol ? 3 : 7)
+    int w = tier * pb.cap + c % pb.cap
+    array.set(pb.pvP, w, pp)
+    array.set(pb.pvB, w, pbBar)
+    array.set(pb.pvCB, w, bar_index)
+    array.set(pb.pvHi, w, isHi)
+    array.set(pb.pvTag, w, tg)
+    array.set(pb.pvBody, w, body)
+    array.set(pb.cnt, tier, c + 1)
+
+// ── The per-bar tick. CALL EVERY BAR, unconditionally. ──
+// theta0Atr = θ0 as an ATR multiple. tierMul = cumulative per-tier multiplier
+// array from chain() (tierMul[0]=1): θ_t = theta0Atr × atr × tierMul[t].
+// Returns [confMask, devMask]: bit t set when tier t confirmed a pivot / raised
+// its developing extreme this bar.
+// `hiFirst`: +1 the high printed first, -1 the low did, 0 unknown (body guess).
+// See orderFromChild() above. This is the ONLY behavioural difference from V6's
+// pivotTick — pass 0 and the two are identical.
+export pivotTick(PivotBook pb, float theta0Atr, float atr, float eqTol, bool structConfirm, bool intrabar, array<float> tierMul, int hiFirst) =>
+    int confMask = 0
+    int devMask = 0
+    bool canEval = intrabar or barstate.isconfirmed
+    float upSrc = intrabar ? high : close
+    float dnSrc = intrabar ? low : close
+    // 2026-07-24 (Amir): the structural-confirmation reversal bar must clear
+    // the previous bar's extreme by the EQ-pivot threshold (eqTol), not by
+    // any amount — a 1-tick poke over the prior high is not reversal
+    // evidence. Confirming a LOW needs high > high[1] + eqTol; confirming a
+    // HIGH needs low < low[1] - eqTol. The magnitude of the bounce itself
+    // stays governed by theta*ATR, unchanged.
+    bool hh1 = high > high[1] + eqTol
+    bool ll1 = low < low[1] - eqTol
+    // 2026-07-26 (Amir): `and barstate.isconfirmed` REMOVED. With it, `not gate`
+    // was true on every forming bar, which skipped BOTH reversal guards below and
+    // let a pivot flip on theta alone — no requirement that the bounce clear the
+    // previous bar's extreme, and no intrabar-ordering check. Inside
+    // request.security a parent's bar is nearly always still forming, so parents
+    // set developing pivots off a theta-sized wick when nothing had reversed on
+    // either the parent OR the child. That is what `parIntra = false` was working
+    // around: it removed wicks from the parents entirely rather than fixing the
+    // rule. Amir: "this is the real bug, it should always use intrabar true."
+    // Now the guards apply on EVERY evaluation. A pivot can still form intrabar —
+    // that is what intrabar = true is for — but only on the same evidence a
+    // confirmed one needs. This is the identical rule devPivot got the same day;
+    // the two halves of the engine should never have disagreed about what counts
+    // as a reversal.
+    bool gate = structConfirm
+    float bodyHi = math.max(open, close)
+    float bodyLo = math.min(open, close)
+    if not na(atr) and atr > 0 and canEval
+        for t = 0 to pb.nT - 1
+            float th = theta0Atr * atr * f_mul(tierMul, t)
+            int tBit = int(math.round(math.pow(2, t)))
+            int d = array.get(pb.dir, t)
+            if d == 0
+                // bootstrap: track both running extremes until one side retraces θ_t
+                if na(array.get(pb.upE, t)) or high > array.get(pb.upE, t)
+                    array.set(pb.upE, t, high)
+                    array.set(pb.upB, t, bar_index)
+                    array.set(pb.upBody, t, bodyHi)
+                if na(array.get(pb.dnE, t)) or low < array.get(pb.dnE, t)
+                    array.set(pb.dnE, t, low)
+                    array.set(pb.dnB, t, bar_index)
+                    array.set(pb.dnBody, t, bodyLo)
+                if array.get(pb.upE, t) - dnSrc >= th and (not gate or ll1)
+                    f_push(pb, t, array.get(pb.upE, t), array.get(pb.upB, t), true, array.get(pb.upBody, t), eqTol)
+                    confMask += tBit
+                    array.set(pb.dir, t, -1)
+                    array.set(pb.extP, t, low)
+                    array.set(pb.extB, t, bar_index)
+                    array.set(pb.extBody, t, bodyLo)
+                else if upSrc - array.get(pb.dnE, t) >= th and (not gate or hh1)
+                    f_push(pb, t, array.get(pb.dnE, t), array.get(pb.dnB, t), false, array.get(pb.dnBody, t), eqTol)
+                    confMask += tBit
+                    array.set(pb.dir, t, 1)
+                    array.set(pb.extP, t, high)
+                    array.set(pb.extB, t, bar_index)
+                    array.set(pb.extBody, t, bodyHi)
+            else if d == 1
+                bool newHigh = high > array.get(pb.extP, t)
+                if newHigh
+                    array.set(pb.extP, t, high)
+                    array.set(pb.extB, t, bar_index)
+                    array.set(pb.extBody, t, bodyHi)
+                    devMask += tBit
+                else if array.get(pb.extB, t) == bar_index
+                    array.set(pb.extBody, t, bodyHi)   // extreme bar still forming: refresh body
+                bool orderOK = not gate or (newHigh ? f_hiFirst(1, hiFirst) : true)
+                if (not gate or ll1) and orderOK and array.get(pb.extP, t) - dnSrc >= th
+                    f_push(pb, t, array.get(pb.extP, t), array.get(pb.extB, t), true, array.get(pb.extBody, t), eqTol)
+                    confMask += tBit
+                    array.set(pb.dir, t, -1)
+                    array.set(pb.extP, t, low)
+                    array.set(pb.extB, t, bar_index)
+                    array.set(pb.extBody, t, bodyLo)
+            else
+                bool newLow = low < array.get(pb.extP, t)
+                if newLow
+                    array.set(pb.extP, t, low)
+                    array.set(pb.extB, t, bar_index)
+                    array.set(pb.extBody, t, bodyLo)
+                    devMask += tBit
+                else if array.get(pb.extB, t) == bar_index
+                    array.set(pb.extBody, t, bodyLo)
+                bool orderOK2 = not gate or (newLow ? not f_hiFirst(-1, hiFirst) : true)
+                if (not gate or hh1) and orderOK2 and upSrc - array.get(pb.extP, t) >= th
+                    f_push(pb, t, array.get(pb.extP, t), array.get(pb.extB, t), false, array.get(pb.extBody, t), eqTol)
+                    confMask += tBit
+                    array.set(pb.dir, t, 1)
+                    array.set(pb.extP, t, high)
+                    array.set(pb.extB, t, bar_index)
+                    array.set(pb.extBody, t, bodyHi)
+    [confMask, devMask]
+
+// Developing pivot of a tier: [dir, extP, extB, extBody].
+// dir==0 -> no developing pivot (bootstrap).
+//
+// ══ 2026-08-06 (Amir): retrFrac REMOVED. BREAKING — 5 returns became 4, and
+// the theta0Atr/atr/intrabar/tierMul/eqTol parameters went with it. ══
+//
+// retrFrac was "how far the counter-move has come back off the developing
+// extreme, as a fraction of the theta needed to turn". It shipped in the first
+// kernel commit (2026-07-18) described as the per-tier early-structure-change
+// signal, and it was wrong from the start: it tested THETA ALONE, while a real
+// turn needs TWO conditions — clear theta AND clear the previous bar's extreme.
+// Amir's statement of the rule: "to consider a turn it needs to bounce both
+// over theta and also over previous bar's high."
+//
+// It was patched twice rather than removed. 2026-07-25: a 4h tier read
+// "Impulse — extending" at 1.21 theta, fixed downstream in DCLadderRead with a
+// phase override. 2026-07-26: it reported 1.034 and "Turning up — low forming"
+// on a plain downswing while pivotTick correctly refused to flip, fixed by
+// bolting pivotTick's previous-bar test and intrabar-ordering test onto it and
+// capping the fraction at 0.999 when they fail.
+//
+// That second patch killed it. Once the fraction requires the same two
+// conditions pivotTick requires, it can only reach 1.0 at the exact instant
+// pivotTick confirms the pivot — and pivotTick flips pb.dir in that same call,
+// on that same bar. So "theta met but not yet confirmed" is an empty window and
+// every consumer of the fraction was dead code.
+//
+// THE EARLY DETECTION LIVES IN pivotTick, WHERE IT ALWAYS DID. With intrabar
+// detection on, pivotTick applies both conditions to the forming bar and flips
+// direction the moment they are met. A consumer that wants "has the developing
+// pivot turned?" reads pb.dir, which is exactly that answer and nothing else.
+// Nothing was measuring anything the direction did not already say.
+export devPivot(PivotBook pb, int tier) =>
+    [array.get(pb.dir, tier), array.get(pb.extP, tier), array.get(pb.extB, tier), array.get(pb.extBody, tier)]
+
+// Pivot record `back` steps from newest (back 0 = newest): [price, bar, confBar, isHi, tag, bodyEdge].
+// (No ternary over tuples in Pine — build the fields, return one tuple.)
+export pivotAt(PivotBook pb, int tier, int back) =>
+    int i = idx(pb, tier, back)
+    float p = i >= 0 ? array.get(pb.pvP, i) : na
+    int b = i >= 0 ? array.get(pb.pvB, i) : na
+    int cb = i >= 0 ? array.get(pb.pvCB, i) : na
+    bool hi = i >= 0 ? array.get(pb.pvHi, i) : false
+    int tg = i >= 0 ? array.get(pb.pvTag, i) : na
+    float bd = i >= 0 ? array.get(pb.pvBody, i) : na
+    [p, b, cb, hi, tg, bd]
+
+// Bulk read for window consumers: clears the dst arrays, fills OLDEST-FIRST with up
+// to n confirmed pivots, then appends the developing pivot (tag -1, confBar na) iff
+// includeDev and one exists. Returns [total, hasDev].
+export copyRecent(PivotBook pb, int tier, int n, array<float> dstP, array<int> dstB, array<bool> dstHi, array<float> dstBody, array<int> dstTag, bool includeDev) =>
+    array.clear(dstP)
+    array.clear(dstB)
+    array.clear(dstHi)
+    array.clear(dstBody)
+    array.clear(dstTag)
+    int avail = math.min(array.get(pb.cnt, tier), math.min(n, pb.cap))
+    if avail > 0
+        // ascending loop, computed back-index (no descending `for` — oldest first)
+        for j = 0 to avail - 1
+            int i = idx(pb, tier, avail - 1 - j)
+            array.push(dstP, array.get(pb.pvP, i))
+            array.push(dstB, array.get(pb.pvB, i))
+            array.push(dstHi, array.get(pb.pvHi, i))
+            array.push(dstBody, array.get(pb.pvBody, i))
+            array.push(dstTag, array.get(pb.pvTag, i))
+    bool hasDev = includeDev and array.get(pb.dir, tier) != 0
+    if hasDev
+        array.push(dstP, array.get(pb.extP, tier))
+        array.push(dstB, array.get(pb.extB, tier))
+        array.push(dstHi, array.get(pb.dir, tier) == 1)
+        array.push(dstBody, array.get(pb.extBody, tier))
+        array.push(dstTag, -1)
+    [array.size(dstP), hasDev]
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  SIDEWAYS SWINGS  (2026-08-06, Amir)
+// ═════════════════════════════════════════════════════════════════════════════
+// Everything above finds DIRECTIONAL swings — the up and down legs between
+// confirmed pivots. A SIDEWAYS swing is a different animal that lives inside
+// one of them: a run of CONTRACTING INSIDE BARS, where every bar sits inside
+// the bar immediately before it.
+//
+//   bar 1  |----------------------|
+//   bar 2     |----------------|     inside bar 1 -> the run continues
+//   bar 3       |-----------|        inside bar 2 -> the run continues
+//   bar 4      |--------------|      WIDER than bar 3 -> the run ends
+//
+// "Inside" is measured with the SAME eqTol the pivot tagger uses for equal
+// highs and lows, so a one-tick poke past the previous bar's extreme does not
+// break the run any more than it makes an EQH.
+//
+// `minBars` is how many inside bars a run needs before it counts as a sideways
+// swing at all. At the default of 1 the first inside bar already makes one.
+//
+// SEPARATE ENTITY, BY DESIGN. This lives in its own book with its own tick and
+// its own ring. It reads no pivot state and writes none. θ, the developing
+// extreme, the confirmed pivots and the directional swings are all bit-for-bit
+// what they were without it — the only thing it takes from the pivot side is
+// confMask, and only to know where to cut.
+//
+// CUT AT THE PIVOT (Amir's call, 2026-08-06): a sideways swing never spans two
+// directional swings, so a confirming pivot closes any open run and the next
+// inside bar starts a fresh one. Note the cut lands on the CONFIRMATION bar,
+// not on the pivot's extreme bar, which is a few bars earlier. In practice the
+// two almost always coincide: the extreme bar made the leg's highest high or
+// lowest low, so it is not inside its predecessor and it ends the run on its
+// own before the confirmation ever arrives. The explicit cut is the backstop
+// for the cases where it does not (an equal extreme inside eqTol).
+export type SidewaysBook
+    int nT                    // tiers, mirroring the PivotBook the cuts come from
+    int cap                   // ring capacity per tier
+    array<int>   curB0        // open run: its first inside bar (na = nothing open)
+    array<int>   curLen       // open run: inside bars so far
+    array<float> curHi        // open run: highest high
+    array<float> curLo        // open run: lowest low
+    array<int>   cnt          // completed runs ever, per tier (ring head)
+    array<int>   rB0          // ring: first inside bar
+    array<int>   rB1          // ring: last inside bar
+    array<float> rHi          // ring: the run's high
+    array<float> rLo          // ring: the run's low
+
+export newSidewaysBook(int nTiers, int capPerTier) =>
+    int n = math.max(1, math.min(6, nTiers))
+    int k = math.max(8, capPerTier)
+    SidewaysBook.new(n, k, array.new_int(n, na), array.new_int(n, 0), array.new_float(n, na), array.new_float(n, na), array.new_int(n, 0), array.new_int(n * k, na), array.new_int(n * k, na), array.new_float(n * k, na), array.new_float(n * k, na))
+
+// Close the open run for a tier. Rings it only if it reached minBars; clears it
+// either way. Returns true when one was actually recorded.
+f_swClose(SidewaysBook sb, int tier, int minBars) =>
+    int len = array.get(sb.curLen, tier)
+    bool kept = false
+    if len > 0 and len >= minBars
+        int c = array.get(sb.cnt, tier)
+        int w = tier * sb.cap + c % sb.cap
+        array.set(sb.rB0, w, array.get(sb.curB0, tier))
+        array.set(sb.rB1, w, array.get(sb.curB0, tier) + len - 1)
+        array.set(sb.rHi, w, array.get(sb.curHi, tier))
+        array.set(sb.rLo, w, array.get(sb.curLo, tier))
+        array.set(sb.cnt, tier, c + 1)
+        kept := true
+    array.set(sb.curB0, tier, na)
+    array.set(sb.curLen, tier, 0)
+    array.set(sb.curHi, tier, na)
+    array.set(sb.curLo, tier, na)
+    kept
+
+// ── The per-bar tick. CALL EVERY BAR, unconditionally, AFTER pivotTick. ──
+// `confMask` is pivotTick's own first return value — the only thing this engine
+// takes from the pivot side, and only so it can cut at a turn.
+// Returns [openMask, closeMask]: bit t set when tier t opened a new run /
+// recorded a completed one on this bar.
+export sidewaysTick(SidewaysBook sb, int minBars, float eqTol, int confMask) =>
+    int openMask = 0
+    int closeMask = 0
+    // On bar 0 the previous bar's high/low are na, every comparison is false,
+    // and `inside` is false — no run can open before there is something to be
+    // inside of.
+    bool inside = high <= high[1] + eqTol and low >= low[1] - eqTol
+    int mb = math.max(1, minBars)
+    for t = 0 to sb.nT - 1
+        int tBit = int(math.round(math.pow(2, t)))
+        bool pivotHere = math.floor(confMask / math.pow(2, t)) % 2 == 1
+        // 1) the pivot cut comes FIRST, so a bar that both confirms a pivot and
+        //    is inside its predecessor closes the old run and opens a new one.
+        if pivotHere and array.get(sb.curLen, t) > 0
+            if f_swClose(sb, t, mb)
+                closeMask += tBit
+        // 2) then this bar either opens a run, extends one, or ends one.
+        //    THREE INDEPENDENT single-sided ifs, no if/else: Pine types an
+        //    if/else as one expression even when it is used purely for side
+        //    effects, and these branches end in different types. Same reason
+        //    the demo scripts spell out `not X` instead of chaining else-if.
+        if inside and array.get(sb.curLen, t) == 0
+            array.set(sb.curB0, t, bar_index)
+            array.set(sb.curLen, t, 1)
+            array.set(sb.curHi, t, high)
+            array.set(sb.curLo, t, low)
+            openMask += tBit
+        // `curB0 != bar_index` keeps the branch above from being counted twice:
+        // it has already set curLen to 1 on this very bar.
+        if inside and array.get(sb.curLen, t) > 0 and array.get(sb.curB0, t) != bar_index
+            array.set(sb.curLen, t, array.get(sb.curLen, t) + 1)
+            // max/min rather than "keep the first bar's range": eqTol lets a
+            // later bar sit a hair outside the earlier one, and the run's
+            // stated range must cover every bar actually in it.
+            array.set(sb.curHi, t, math.max(array.get(sb.curHi, t), high))
+            array.set(sb.curLo, t, math.min(array.get(sb.curLo, t), low))
+        if not inside and array.get(sb.curLen, t) > 0
+            if f_swClose(sb, t, mb)
+                closeMask += tBit
+    [openMask, closeMask]
+
+// Completed sideways swing `back` steps from newest (back 0 = newest):
+// [firstBar, lastBar, high, low, bars]. All na when it does not exist.
+export sidewaysAt(SidewaysBook sb, int tier, int back) =>
+    int c = array.get(sb.cnt, tier)
+    int i = back >= 0 and back < math.min(c, sb.cap) ? tier * sb.cap + (c - 1 - back) % sb.cap : -1
+    int b0 = i >= 0 ? array.get(sb.rB0, i) : na
+    int b1 = i >= 0 ? array.get(sb.rB1, i) : na
+    float hi = i >= 0 ? array.get(sb.rHi, i) : na
+    float lo = i >= 0 ? array.get(sb.rLo, i) : na
+    int bars = i >= 0 ? b1 - b0 + 1 : na
+    [b0, b1, hi, lo, bars]
+
+// The run still OPEN on this bar: [firstBar, bars, high, low]. bars == 0 means
+// nothing is open. Repaints by definition — it grows while price stays inside.
+export sidewaysLive(SidewaysBook sb, int tier) =>
+    [array.get(sb.curB0, tier), array.get(sb.curLen, tier), array.get(sb.curHi, tier), array.get(sb.curLo, tier)]

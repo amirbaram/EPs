@@ -27,19 +27,19 @@ This study applies all recommended filters and structural adaptations identified
 
 | Strategy Description | Trades | Win Rate % | Expectancy (EV) | Total P&L (R) | Profit Factor | Payoff Ratio | Avg Win (R) | Avg Loser (R) | Big Wins (>=2R) | Max Drawdown |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1. Pure 10 EMA Trailing Exit (Unsized) | 1,133 | 51.5% | +0.369 R | +417.6 R | 2.24 | 2.10 | +1.29 R | -0.62 R | 111 | -16.3 R |
-| 2. Pure 20 EMA Trailing Exit (Unsized) | 1,133 | 47.7% | +0.397 R | +450.2 R | 2.08 | 2.28 | +1.61 R | -0.71 R | 141 | -24.3 R |
-| 3. Pure 50 SMA Trailing Exit (Unsized) | 1,133 | 40.4% | +0.651 R | +737.4 R | 2.32 | 3.41 | +2.83 R | -0.83 R | 195 | -53.5 R |
-| 4. Adaptive Match Exit (Unsized) | 1,133 | 48.9% | +0.413 R | +467.7 R | 2.18 | 2.28 | +1.56 R | -0.68 R | 129 | -15.5 R |
-| 5. Adaptive Match Exit + V2 Sizing at Breakout | 1,133 | 48.9% | +0.595 R | +673.6 R | 2.33 | 2.43 | +2.13 R | -0.88 R | 182 | -17.9 R |
-| 6. Pure 20 EMA Exit + V2 Sizing at Breakout | 1,133 | 47.7% | +0.577 R | +653.8 R | 2.22 | 2.44 | +2.20 R | -0.91 R | 187 | -28.8 R |
-| 7. Pure 50 SMA Exit + V2 Sizing at Breakout | 1,133 | 40.4% | +0.927 R | +1050.1 R | 2.45 | 3.61 | +3.87 R | -1.07 R | 247 | -66.0 R |
-| 8. ML Adaptive Stop + Adaptive Exit + V2 Sizing | 1,133 | 39.2% | +0.734 R | +832.1 R | 1.99 | 3.09 | +3.77 R | -1.22 R | 228 | -60.0 R |
-| 9. ML Adaptive Stop + 20 EMA Exit + V2 Sizing | 1,133 | 37.5% | +0.532 R | +602.2 R | 1.90 | 3.17 | +2.99 R | -0.94 R | 191 | -49.1 R |
-| 10. ML Adaptive Stop + 50 SMA Exit + V2 Sizing | 1,133 | 29.8% | +0.987 R | +1118.2 R | 2.06 | 4.85 | +6.42 R | -1.33 R | 244 | -91.5 R |
-| 11. Pure 20 EMA + 50% Climax Take + V2 Sizing | 1,133 | 49.2% | +0.611 R | +692.3 R | 2.33 | 2.41 | +2.18 R | -0.91 R | 192 | -20.3 R |
-| 12. Pure 50 SMA + 50% Climax Take + V2 Sizing | 1,133 | 42.2% | +0.971 R | +1100.7 R | 2.57 | 3.52 | +3.77 R | -1.07 R | 250 | -60.3 R |
-| 13. Adaptive Match + 50% Climax Take + V2 Sizing | 1,133 | 49.7% | +0.613 R | +694.0 R | 2.38 | 2.41 | +2.12 R | -0.88 R | 185 | -14.8 R |
+| 1. Pure 10 EMA Trailing Exit (Unsized) | 1,133 | 50.6% | +0.323 R | +366.1 R | 1.96 | 1.92 | +1.30 R | -0.68 R | 111 | -18.3 R |
+| 2. Pure 20 EMA Trailing Exit (Unsized) | 1,133 | 46.9% | +0.347 R | +392.7 R | 1.85 | 2.09 | +1.61 R | -0.77 R | 137 | -27.2 R |
+| 3. Pure 50 SMA Trailing Exit (Unsized) | 1,133 | 39.7% | +0.601 R | +681.2 R | 2.13 | 3.23 | +2.86 R | -0.89 R | 192 | -53.9 R |
+| 4. Adaptive Match Exit (Unsized) | 1,133 | 48.1% | +0.366 R | +414.3 R | 1.95 | 2.10 | +1.56 R | -0.75 R | 127 | -19.6 R |
+| 5. Adaptive Match Exit + V2 Sizing at Breakout | 1,133 | 48.1% | +0.533 R | +603.3 R | 2.07 | 2.24 | +2.14 R | -0.96 R | 179 | -23.7 R |
+| 6. Pure 20 EMA Exit + V2 Sizing at Breakout | 1,133 | 46.9% | +0.509 R | +576.8 R | 1.97 | 2.23 | +2.21 R | -0.99 R | 183 | -33.1 R |
+| 7. Pure 50 SMA Exit + V2 Sizing at Breakout | 1,133 | 39.7% | +0.860 R | +974.7 R | 2.25 | 3.41 | +3.90 R | -1.15 R | 243 | -66.7 R |
+| 8. ML Adaptive Stop + Adaptive Exit + V2 Sizing | 1,133 | 38.5% | +0.649 R | +735.6 R | 1.80 | 2.88 | +3.78 R | -1.31 R | 226 | -60.5 R |
+| 9. ML Adaptive Stop + 20 EMA Exit + V2 Sizing | 1,133 | 36.6% | +0.453 R | +512.8 R | 1.70 | 2.94 | +3.01 R | -1.02 R | 185 | -50.3 R |
+| 10. ML Adaptive Stop + 50 SMA Exit + V2 Sizing | 1,133 | 29.1% | +0.884 R | +1001.3 R | 1.88 | 4.57 | +6.49 R | -1.42 R | 238 | -92.1 R |
+| 11. Pure 20 EMA + 50% Climax Take + V2 Sizing | 1,133 | 48.4% | +0.543 R | +615.6 R | 2.06 | 2.20 | +2.19 R | -1.00 R | 188 | -24.5 R |
+| 12. Pure 50 SMA + 50% Climax Take + V2 Sizing | 1,133 | 41.4% | +0.903 R | +1022.7 R | 2.34 | 3.32 | +3.81 R | -1.15 R | 246 | -61.0 R |
+| 13. Adaptive Match + 50% Climax Take + V2 Sizing | 1,133 | 48.9% | +0.551 R | +623.7 R | 2.12 | 2.22 | +2.13 R | -0.96 R | 182 | -21.8 R |
 
 ---
 
@@ -47,13 +47,13 @@ This study applies all recommended filters and structural adaptations identified
 
 | Archetype | Exit Rule | Qualified Trades | Win Rate % | EV (R) Sized | Total P&L Sized | EV (R) Unsized | Total P&L Unsized | Profit Factor | Payoff Ratio | Big Wins (>=2R) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **Pinnacle Elite** | `SMA50` | 71 | 46.5% | **+1.078 R** | ** +76.6 R** | +0.800 R |  +56.8 R | 2.84 | 3.27 | 15 |
-| **Institutional Sweet Spot** | `SMA50` | 190 | 40.0% | **+0.929 R** | **+176.6 R** | +0.695 R | +132.1 R | 2.50 | 3.75 | 44 |
-| **Multi Quarter Leaders** | `SMA50` | 195 | 40.0% | **+0.754 R** | **+147.1 R** | +0.548 R | +106.9 R | 2.18 | 3.27 | 44 |
-| **Conservative Swing** | `EMA10` | 445 | 51.2% | **+0.518 R** | **+230.5 R** | +0.367 R | +163.1 R | 2.38 | 2.27 | 61 |
+| **Pinnacle Elite** | `SMA50` | 71 | 46.5% | **+1.063 R** | ** +75.5 R** | +0.788 R |  +56.0 R | 2.80 | 3.23 | 15 |
+| **Institutional Sweet Spot** | `SMA50` | 190 | 40.0% | **+0.852 R** | **+162.0 R** | +0.637 R | +120.9 R | 2.23 | 3.35 | 44 |
+| **Multi Quarter Leaders** | `SMA50` | 195 | 40.0% | **+0.709 R** | **+138.2 R** | +0.517 R | +100.7 R | 2.06 | 3.09 | 43 |
+| **Conservative Swing** | `EMA10` | 445 | 50.3% | **+0.467 R** | **+208.0 R** | +0.329 R | +146.5 R | 2.13 | 2.10 | 61 |
 | **Idiosyncratic Alpha** | `EMA10` | 10 | 60.0% | **+0.429 R** | **  +4.3 R** | +0.275 R |   +2.8 R | 2.47 | 1.64 | 1 |
-| **Emerging Leaders** | `EMA20` | 273 | 45.1% | **+0.420 R** | **+114.7 R** | +0.306 R |  +83.7 R | 1.87 | 2.28 | 39 |
-| **High Beta Momentum** | `EMA10` | 26 | 38.5% | **+0.160 R** | **  +4.2 R** | +0.065 R |   +1.7 R | 1.36 | 2.18 | 3 |
+| **Emerging Leaders** | `EMA20` | 273 | 44.7% | **+0.391 R** | **+106.8 R** | +0.286 R |  +78.2 R | 1.77 | 2.19 | 38 |
+| **High Beta Momentum** | `EMA10` | 26 | 34.6% | **-0.024 R** | **  -0.6 R** | -0.058 R |   -1.5 R | 0.96 | 1.81 | 3 |
 
 ---
 

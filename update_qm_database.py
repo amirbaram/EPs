@@ -116,7 +116,7 @@ def run_update(force: bool = False, check_only: bool = False, reload_only: bool 
     t0 = time.time()
     
     # Run mining across symbol universe
-    sys.argv = ["mine_qm_setups.py", "--workers", "4"]
+    sys.argv = ["mine_qm_setups.py", "--workers", "6"]
     mine_qm_setups.main()
     print(f"Mining completed in {time.time() - t0:.1f}s.")
 

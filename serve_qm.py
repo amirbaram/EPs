@@ -665,14 +665,14 @@ def api_events():
                 p_big_move = round(float(strat_trade["p_big_move"]), 3)
             if "p_trap" in strat_trade and pd.notna(strat_trade["p_trap"]):
                 p_trap = round(float(strat_trade["p_trap"]), 3)
-        elif "qm_tier" in row and pd.notna(row.get("qm_tier")):
+        if qm_tier is None and "qm_tier" in row and pd.notna(row.get("qm_tier")):
             qm_tier = str(row["qm_tier"])
-            if "qm_score" in row and pd.notna(row.get("qm_score")):
-                qm_score = round(float(row["qm_score"]), 1)
-            if "p_big_move" in row and pd.notna(row.get("p_big_move")):
-                p_big_move = round(float(row["p_big_move"]), 3)
-            if "p_trap" in row and pd.notna(row.get("p_trap")):
-                p_trap = round(float(row["p_trap"]), 3)
+        if qm_score is None and "qm_score" in row and pd.notna(row.get("qm_score")):
+            qm_score = round(float(row["qm_score"]), 1)
+        if p_big_move is None and "p_big_move" in row and pd.notna(row.get("p_big_move")):
+            p_big_move = round(float(row["p_big_move"]), 3)
+        if p_trap is None and "p_trap" in row and pd.notna(row.get("p_trap")):
+            p_trap = round(float(row["p_trap"]), 3)
 
         rec = {
             "symbol": sym_str,
@@ -4278,10 +4278,13 @@ function resetChartScale() {
     if (priorEpIdx >= 0 && priorEpIdx < leadIdx) leadIdx = priorEpIdx;
 
     const fromIdx = Math.max(0, leadIdx - 15);
-    const toIdx = Math.min(data.bars.length - 1, evIdx + 25);
+    const rawTo = Math.min(data.bars.length - 1, evIdx + 25);
+    const toIdx = rawTo >= data.bars.length - 1 ? (data.bars.length - 1 + 14) : rawTo;
 
+    chart.timeScale().applyOptions({ rightOffset: 14 });
     chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: toIdx });
   } else {
+    chart.timeScale().applyOptions({ rightOffset: 14 });
     chart.timeScale().fitContent();
   }
 

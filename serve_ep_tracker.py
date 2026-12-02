@@ -68,6 +68,39 @@ TOP_THEMES = [
 ]
 
 TRACKER_DATA = []
+_TRACKER_AS_OF: str | None = None
+_LAST_SPY_MTIME: float | None = None
+
+
+def _spy_bar_mtime() -> float | None:
+    try:
+        p = datastore.bar_path("SPY")
+        return p.stat().st_mtime if p.exists() else None
+    except Exception:
+        return None
+
+
+def _latest_market_bar_date() -> str | None:
+    """Returns the latest settled daily bar date (YYYY-MM-DD) from SPY (fallback QQQ)."""
+    for sym in ("SPY", "QQQ"):
+        try:
+            df = datastore.load_bars(sym)
+            if df is not None and len(df) > 0:
+                return pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d")
+        except Exception:
+            continue
+    return None
+
+
+def _cache_as_of_date(events: list[dict]) -> str | None:
+    """Returns the market date a cached event list was scanned against."""
+    if not events:
+        return None
+    scanned_dates = [str(ev["scanned_as_of"]) for ev in events if ev.get("scanned_as_of")]
+    if scanned_dates:
+        return max(scanned_dates)
+    ev_dates = [str(ev["event_date"]) for ev in events if ev.get("event_date")]
+    return max(ev_dates) if ev_dates else None
 
 def scan_recent_eps(days_back: int = 14) -> list[dict]:
     """Scans the active universe for qualifying Pinnacle Elite EPs within the last N sessions."""
@@ -552,26 +585,52 @@ def scan_recent_eps(days_back: int = 14) -> list[dict]:
     return results
 
 def get_tracker_data(force_rescan: bool = False):
-    global TRACKER_DATA
+    global TRACKER_DATA, _TRACKER_AS_OF, _LAST_SPY_MTIME
+
+    # If already in memory, detect if daily bars (SPY.parquet) were updated since our last scan
+    if not force_rescan and TRACKER_DATA:
+        cur_mtime = _spy_bar_mtime()
+        if cur_mtime is not None and cur_mtime != _LAST_SPY_MTIME:
+            _LAST_SPY_MTIME = cur_mtime
+            latest_mkt = _latest_market_bar_date()
+            if latest_mkt and (not _TRACKER_AS_OF or _TRACKER_AS_OF < latest_mkt):
+                print(f"In-memory tracker cache stale (as_of={_TRACKER_AS_OF} < latest_bars={latest_mkt}) - forcing auto-rescan...")
+                force_rescan = True
+
     if force_rescan or not TRACKER_DATA:
+        latest_mkt = _latest_market_bar_date()
+        _LAST_SPY_MTIME = _spy_bar_mtime()
+        loaded_fresh_cache = False
+
         if CACHE_PATH.exists() and not force_rescan:
             try:
                 with open(CACHE_PATH, "r") as f:
                     TRACKER_DATA = json.load(f)
+                cached_as_of = _cache_as_of_date(TRACKER_DATA)
                 if TRACKER_DATA and ("trader_archetype" not in TRACKER_DATA[0] or "t2_info" not in TRACKER_DATA[0]):
                     print("Cache missing trader_archetype or t2_info - forcing auto-rescan...")
                     TRACKER_DATA = []
+                elif latest_mkt and (not cached_as_of or cached_as_of < latest_mkt):
+                    print(f"Cache stale (as_of={cached_as_of} < latest_bars={latest_mkt}) - forcing auto-rescan...")
+                    TRACKER_DATA = []
                 else:
-                    print(f"Loaded {len(TRACKER_DATA)} cached tracker events.")
+                    _TRACKER_AS_OF = cached_as_of or latest_mkt
+                    loaded_fresh_cache = True
+                    print(f"Loaded {len(TRACKER_DATA)} cached tracker events (as_of={_TRACKER_AS_OF}).")
             except Exception as e:
                 print(f"Failed to load cache: {e}")
-        if not TRACKER_DATA or force_rescan:
+                TRACKER_DATA = []
+
+        if not loaded_fresh_cache:
             TRACKER_DATA = scan_recent_eps(days_back=14)
+            _TRACKER_AS_OF = latest_mkt or _cache_as_of_date(TRACKER_DATA)
 
         # Enrich with catalysts and SEC filings
         catalysts = load_ep_catalysts()
         sec_filings = load_sec_filings()
         for ev in TRACKER_DATA:
+            if _TRACKER_AS_OF:
+                ev["scanned_as_of"] = _TRACKER_AS_OF
             sym = ev["symbol"]
             cat = catalysts.get(sym, {})
             ev["catalyst_headline"] = cat.get("headline", f"{sym} EP Volume & Price Repricing")
@@ -2922,12 +2981,22 @@ function selectEvent(ev) {
   loadChartData(ev);
 }
 
+let _trackerHasLoadedChart = false;
+let _trackerPrevBarCount = 0;
+let _trackerChartSeq = 0;
+const TRACKER_MIN_RIGHT_OFFSET = 14;
+
 function loadChartData(ev) {
   if (!chart || !candleSeries) return;
+  const seq = ++_trackerChartSeq;
   fetch(`/api/chart?symbol=${ev.symbol}&event_date=${ev.event_date}`)
     .then(r => r.json())
     .then(data => {
+      if (seq !== _trackerChartSeq) return;
       if (!data || !data.bars || !data.bars.length || !candleSeries) return;
+
+      const savedLR = _trackerHasLoadedChart ? chart.timeScale().getVisibleLogicalRange() : null;
+      const oldCount = _trackerPrevBarCount;
 
       activeLines.forEach(l => {
         try { candleSeries.removePriceLine(l); } catch(e){}
@@ -2961,12 +3030,50 @@ function loadChartData(ev) {
 
       chart.priceScale('right').applyOptions({ autoScale: true, scaleMargins: { top: 0.08, bottom: 0.25 } });
       chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.84, bottom: 0.0 } });
-      chart.timeScale().fitContent();
-      chart.timeScale().applyOptions({ rightOffset: 12 });
-      chart.timeScale().scrollToPosition(12, false);
+      chart.timeScale().applyOptions({ rightOffset: TRACKER_MIN_RIGHT_OFFSET });
+
+      const n = data.bars.length;
+      _trackerPrevBarCount = n;
+      if (!_trackerHasLoadedChart || !savedLR) {
+        chart.timeScale().setVisibleLogicalRange({ from: 0, to: n - 1 + TRACKER_MIN_RIGHT_OFFSET });
+        _trackerHasLoadedChart = true;
+      } else {
+        const span = Math.max(15, savedLR.to - savedLR.from);
+        const refLast = oldCount > 0 ? (oldCount - 1) : (n - 1);
+        let rightMargin = savedLR.to - refLast;
+        if (rightMargin >= -2) rightMargin = Math.max(rightMargin, TRACKER_MIN_RIGHT_OFFSET);
+        const newTo = (n - 1) + rightMargin;
+        chart.timeScale().setVisibleLogicalRange({ from: newTo - span, to: newTo });
+      }
     })
     .catch(err => console.error("Error loading chart data:", err));
 }
+
+document.addEventListener('keydown', (e) => {
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag) || e.metaKey || e.ctrlKey || e.altKey) return;
+  const list = getFilteredEvents();
+  if (!list || !list.length) return;
+  const curIdx = selectedEvent ? list.findIndex(x => x.symbol === selectedEvent.symbol && x.event_date === selectedEvent.event_date) : -1;
+  let nextIdx = null;
+  if (e.key === 'ArrowDown' || e.key === 'j' || e.key === ' ') {
+    nextIdx = curIdx < 0 ? 0 : Math.min(curIdx + 1, list.length - 1);
+  } else if (e.key === 'ArrowUp' || e.key === 'k') {
+    nextIdx = curIdx < 0 ? 0 : Math.max(curIdx - 1, 0);
+  } else if (e.key === 'Home') {
+    nextIdx = 0;
+  } else if (e.key === 'End') {
+    nextIdx = list.length - 1;
+  }
+  if (nextIdx !== null) {
+    e.preventDefault();
+    if (nextIdx !== curIdx || curIdx < 0) {
+      selectEvent(list[nextIdx]);
+      const selRow = document.querySelector('#events_tbody tr.selected, tbody tr.selected');
+      if (selRow) selRow.scrollIntoView({ block: 'nearest' });
+    }
+  }
+});
 
 function refreshScan() {
   const btn = document.querySelector('.btn-refresh');
@@ -4926,6 +5033,13 @@ def api_premarket_scan():
 def api_export_premarket_json():
     data = ep_premarket.get_premarket_data(force_refresh=False)
     return jsonify(data)
+
+
+@app.route("/api/reload_dataset", methods=["GET", "POST"])
+def api_reload_dataset():
+    thematic_engine.get_thematic_engine(force_rebuild=False)
+    events = get_tracker_data(force_rescan=True)
+    return jsonify({"status": "ok", "reloaded": True, "events_count": len(events)})
 
 
 @app.route("/api/ml_rolling")

@@ -3672,7 +3672,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       chart.priceScale('volume_scale').applyOptions({
         scaleMargins: { top: 0.82, bottom: 0.0 }
       });
-      chart.timeScale().fitContent();
+      const OPT_MIN_RIGHT = 14;
+      chart.timeScale().applyOptions({ rightOffset: OPT_MIN_RIGHT });
+      const nBars = (cData.bars || []).length;
+      if (!window._optHasLoadedChart) {
+        if (nBars > 0) chart.timeScale().setVisibleLogicalRange({ from: 0, to: nBars - 1 + OPT_MIN_RIGHT });
+        window._optHasLoadedChart = true;
+      } else if (nBars > 0) {
+        const savedLR = chart.timeScale().getVisibleLogicalRange();
+        const oldN = window._optPrevBarCount || nBars;
+        if (savedLR) {
+          const span = Math.max(15, savedLR.to - savedLR.from);
+          let rightMargin = savedLR.to - (oldN - 1);
+          if (rightMargin >= -2) rightMargin = Math.max(rightMargin, OPT_MIN_RIGHT);
+          const newTo = (nBars - 1) + rightMargin;
+          chart.timeScale().setVisibleLogicalRange({ from: newTo - span, to: newTo });
+        } else {
+          chart.timeScale().setVisibleLogicalRange({ from: 0, to: nBars - 1 + OPT_MIN_RIGHT });
+        }
+      }
+      window._optPrevBarCount = nBars;
     }
 
     async function reloadDataset() {

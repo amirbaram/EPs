@@ -1,0 +1,439 @@
+//@version=5
+indicator("LBR 9:25 ET Trend-Day Radar & 30m Open Plan v1.7", shorttitle="LBR 9:25 Radar", overlay=true, max_lines_count=300, max_labels_count=300)
+
+// ============================================================================
+// 1. INPUTS — DAILY TREND-DAY SCREENING, 9:25 ET CHECK & ALERTS
+// ============================================================================
+grpScore = "1. Daily Closed-Candle Trend-Day Filter"
+evalMode        = input.string("Auto (Latest Completed Daily Bar)", "Daily Setup Bar to Evaluate", options=["Auto (Latest Completed Daily Bar)", "Force Latest Daily Bar (Bar[0])", "Force Prior Daily Bar (Bar[1])"], group=grpScore)
+minStrongScore  = input.int(60, "Minimum Trend-Day Score (60=Strong, 75=Very High)", minval=30, maxval=95, group=grpScore)
+requireCoilBar  = input.bool(false, "Require Tight Coil Bar (NR7 / Inside Day / 3BT / NR4)?", group=grpScore)
+minAvgRngPct    = input.float(0.65, "Exclude Flat Buyout/Arb Stocks (Min 5D Avg Range %)", step=0.05, minval=0.0, group=grpScore)
+maxATRDMA50     = input.float(2.5, "Max 50-SMA Distance in ATRs (Non-Coil Exhaustion Gate)", step=0.1, group=grpScore)
+wrbMult         = input.float(1.35, "Z-Day Wide-Range Climax Multiplier (x ATR)", step=0.05, group=grpScore)
+volDryMult      = input.float(0.85, "Volume Dry-Up Threshold (x 20D Avg)", step=0.05, group=grpScore)
+
+grp925 = "2. 9:25 AM ET Pre-Open Check & 10:00 AM Open Drive"
+checkHour       = input.int(9, "Pre-Open Check Hour (America/New_York)", minval=0, maxval=23, group=grp925)
+checkMin        = input.int(25, "Pre-Open Check Minute (America/New_York)", minval=0, maxval=59, group=grp925)
+strictGapOrEdge = input.bool(false, "Strict Mode: Only Flag if 9:25 Price Gaps Outside Value or Presses Prev H/L", group=grp925)
+maxGapATR       = input.float(2.0, "Over-Gap Caution Threshold at 9:25 ET (x Daily ATR)", step=0.1, group=grp925)
+enable10AMCheck = input.bool(true, "Track First-30m Open Drive Confirmation (9:30–10:00 AM ET)?", group=grp925)
+
+grpAlerts = "3. Alert Options"
+enableAlerts    = input.bool(true, "Fire Dynamic alert() When Strong Condition Is Valid at 9:25 ET?", group=grpAlerts)
+alertGapOnly    = input.bool(false, "Dynamic Alert Only If Gapping Outside Value / Very High Score (>=75)?", group=grpAlerts)
+alertOn30mDrive = input.bool(true, "Fire Dynamic alert() on 10:00 AM ET 30m Open Drive Confirmation?", group=grpAlerts)
+
+grpVis = "4. Visuals & Instructions Table"
+showLevels      = input.bool(true, "Plot Yesterday's High, Low, VAH, VAL & POC Midpoint", group=grpVis)
+showDailyBadges = input.bool(true, "Mark Strong Trend-Day Setup Bars on Daily Chart", group=grpVis)
+showTable       = input.bool(true, "Show Plain-English Instructions Dashboard", group=grpVis)
+tablePosInput   = input.string("Top Right", "Dashboard Position", options=["Top Right", "Bottom Right", "Top Left", "Bottom Left"], group=grpVis)
+
+// ============================================================================
+// 2. DAILY SERIES SCORING FUNCTION (CURRENT + PRIOR BAR IN ONE SECURITY CALL)
+// ============================================================================
+f_dailyTrendDayDual() =>
+    rngD       = high - low
+    bodyD      = math.abs(close - open)
+    validD     = rngD > 0 and rngD[1] > 0 and rngD[2] > 0
+    cPosD      = validD ? (close - low) / rngD : 0.5
+
+    sma5D      = ta.sma(close, 5)
+    sma10D     = ta.sma(close, 10)
+    sma20D     = ta.sma(close, 20)
+    ema20D     = ta.ema(close, 20)
+    sma50D     = ta.sma(close, 50)
+    atr14D     = math.max(ta.atr(14), syminfo.mintick)
+
+    dist50D    = (close - sma50D) / atr14D
+    overUpD    = dist50D > maxATRDMA50
+    overDnD    = dist50D < (-maxATRDMA50)
+
+    oscFastD   = ta.sma(close, 3) - ta.sma(close, 10)
+    oscSlowD   = ta.sma(oscFastD, 16)
+    oscUpD     = oscSlowD > oscSlowD[1]
+    oscDnD     = oscSlowD < oscSlowD[1]
+
+    stage2D    = close > sma20D and sma10D > sma20D and sma20D > sma50D and sma50D > sma50D[1]
+    stage4D    = close < sma20D and sma10D < sma20D and sma20D < sma50D and sma50D < sma50D[1]
+    lbrBullD   = close > ema20D and oscUpD and (close > sma50D or ema20D > ema20D[1])
+    lbrBearD   = close < ema20D and oscDnD and (close < sma50D or ema20D < ema20D[1])
+    primBullD  = (stage2D or (close > sma50D and sma50D > sma50D[1] and sma20D > sma50D) or lbrBullD) and not stage4D and not lbrBearD
+    primBearD  = (stage4D or (close < sma50D and sma50D < sma50D[1] and sma20D < sma50D) or lbrBearD) and not stage2D and not lbrBullD
+
+    // Trend Poised Metric (Choppiness Index complement)
+    tr1D       = ta.atr(1)
+    sumTR14D   = math.sum(tr1D, 14)
+    rng14D     = ta.highest(high, 14) - ta.lowest(low, 14)
+    chop14D    = rng14D > 0 ? 100.0 * math.log10(sumTR14D / rng14D) / math.log10(14.0) : 50.0
+    tpD        = math.round(100.0 - chop14D, 1)
+
+    // Contraction Coils + False-Coil Filter (computed before exhaustion so coils inside extended trends stay valid when run < 7!)
+    brokeLowBncD  = low < low[1] and close > open and cPosD >= 0.55
+    brokeHighRejD = high > high[1] and close < open and cPosD <= 0.45
+    // Disqualify directional Marubozu expansion bars (>=65% body closing on its extreme and breaking prior range is already a breakout, NOT a coil)
+    isMaruDnD     = bodyD >= rngD * 0.65 and cPosD <= 0.18 and low < low[1]
+    isMaruUpD     = bodyD >= rngD * 0.65 and cPosD >= 0.82 and high > high[1]
+    isMaruBreakD  = isMaruDnD or isMaruUpD
+
+    prev2HiD      = math.max(high[1], high[2])
+    prev2LoD      = math.min(low[1], low[2])
+    is3BTD        = validD and high < prev2HiD and low > prev2LoD and not isMaruBreakD
+    isIDD         = validD and high < high[1] and low > low[1]
+    float nrTolD  = 0.035 * atr14D
+    isNR4D        = validD and rngD <= (ta.lowest(rngD, 4) + nrTolD) and not (primBearD and brokeLowBncD) and not (primBullD and brokeHighRejD) and not isMaruBreakD
+    isNR7D        = validD and rngD <= (ta.lowest(rngD, 7) + nrTolD) and not (primBearD and brokeLowBncD) and not (primBullD and brokeHighRejD) and not isMaruBreakD
+    isContractD   = is3BTD or isIDD or isNR7D
+    anyCoilD      = is3BTD or isIDD or isNR4D or isNR7D
+
+    // 5-SMA run length & exhaustion gatekeeper (matches lbr_shannon_engine.py lines 507-508)
+    var int runAbv5D = 0
+    var int runBlw5D = 0
+    runAbv5D := close > sma5D ? (nz(runAbv5D[1]) + 1) : 0
+    runBlw5D := close < sma5D ? (nz(runBlw5D[1]) + 1) : 0
+    exhBullD = runAbv5D >= 7 or ((not isContractD) and (overUpD or (primBullD and tpD >= 55.0)))
+    exhBearD = runBlw5D >= 7 or ((not isContractD) and (overDnD or (primBearD and tpD >= 55.0)))
+    exhAnyD  = exhBullD or exhBearD
+
+    // Wide-Range Climax Bar (Z-Day) & Purple Impulse Bar
+    rawWRBD       = validD and rngD >= atr14D * wrbMult and bodyD >= rngD * 0.55 and (cPosD >= 0.75 or cPosD <= 0.25)
+    isZDayD       = rawWRBD and not rawWRBD[1] and not exhAnyD
+    oscNH20D      = validD and oscFastD == ta.highest(oscFastD, 20)
+    oscNL20D      = validD and oscFastD == ta.lowest(oscFastD, 20)
+    isPurpleD     = validD and not exhAnyD and ((close > ema20D + 2.0 * atr14D and rngD > atr14D * wrbMult and cPosD >= 0.75 and bodyD >= rngD * 0.55 and oscNH20D) or (close < ema20D - 2.0 * atr14D and rngD > atr14D * wrbMult and cPosD <= 0.25 and bodyD >= rngD * 0.55 and oscNL20D))
+
+    // Volume Dry-Up
+    volSMA20D     = ta.sma(volume, 20)
+    hasVolD       = not na(volume) and volume > 0 and volSMA20D > 0
+    volRatD       = hasVolD ? volume / volSMA20D : 1.0
+    volDryD       = hasVolD and volRatD <= volDryMult
+
+    // Market Profile Value Area & 3-Day Overlap ("Fat Value Clump")
+    rngATRD       = rngD / atr14D
+    clump3ATRD    = (ta.highest(high, 3) - ta.lowest(low, 3)) / atr14D
+    sw5HiD        = ta.highest(high, 5)
+    sw5LoD        = ta.lowest(low, 5)
+    pocD          = (high + low + close) / 3.0
+    vahD          = pocD + 0.35 * rngD
+    valD          = pocD - 0.35 * rngD
+
+    // Flat buyout/arb filter for equities (5-day average daily range % < minAvgRngPct)
+    avg5RngPctD   = (ta.sma(rngD, 5) / math.max(close, 1e-6)) * 100.0
+    isPinnedD     = (syminfo.type != "futures") and minAvgRngPct > 0 and avg5RngPctD < minAvgRngPct
+
+    // Component scoring matching `lbr/lbr_shannon_engine.py` (0..100)
+    dblCoilD      = (isNR7D and (isIDD or is3BTD)) or (isIDD and is3BTD)
+    nearNR7D      = isNR4D and not isNR7D and rngD <= ta.lowest(rngD, 7) * 1.03
+    coilPts       = math.min((isNR7D ? 28 : 0) + (isIDD ? 18 : 0) + (is3BTD ? 16 : 0) + (isNR4D and not isNR7D ? 14 : 0) + (nearNR7D ? 6 : 0) + (dblCoilD ? 10 : 0) + (rngATRD <= 0.65 ? 8 : rngATRD <= 0.80 ? 4 : 0), 45)
+    overlapPts    = math.min((clump3ATRD <= 1.65 ? 14 : clump3ATRD <= 2.10 ? 8 : 0) + (tpD < 38.2 ? 11 : tpD < 45.0 ? 7 : tpD < 50.0 ? 3 : 0), 25)
+    nearSw5D      = (sw5HiD - high) <= 0.30 * atr14D or (low - sw5LoD) <= 0.30 * atr14D
+    hasSetupD     = anyCoilD or (validD and ((primBullD and close >= ema20D) or (primBearD and close <= ema20D)))
+    structPts     = math.min((volDryD ? 7 : volRatD <= 1.0 ? 4 : 0) + (hasSetupD ? 8 : 0) + (nearSw5D ? 5 : 0), 20)
+    penaltiesD    = (isZDayD ? 55 : 0) + (isPurpleD ? 25 : 0) + (exhAnyD ? 30 : 0) + ((rngATRD >= 1.25 and not anyCoilD) ? 15 : 0) + (isMaruBreakD ? 50 : 0)
+
+    rawScore      = math.max(5, math.min(98, 10 + coilPts + overlapPts + structPts - penaltiesD))
+    finalScore    = isPinnedD ? math.min(rawScore, 15) : isZDayD ? math.min(rawScore, 20) : isMaruBreakD ? math.min(rawScore, 25) : rawScore
+
+    bool isClosedD = not na(time_close) ? (timenow >= time_close and (timenow - time_close) < 345600000) : barstate.isconfirmed
+    bool isMacroBullD = close > sma50D and sma20D > sma50D and sma50D > sma50D[1]
+    bool isMacroBearD = close < sma50D and sma20D < sma50D and sma50D < sma50D[1]
+    int  biasCode     = (isMacroBullD and close < ema20D) ? 0 : (isMacroBearD and close > ema20D) ? 0 : (primBullD and not primBearD) ? 1 : (primBearD and not primBullD) ? -1 : 0
+    string barTzD      = (syminfo.type == "futures" or syminfo.type == "crypto" or syminfo.type == "forex") ? "UTC" : "America/New_York"
+    int    barTsD      = (syminfo.type == "futures" or syminfo.type == "crypto" or syminfo.type == "forex") ? time_tradingday : time
+    int    tdKeyD      = year(barTsD, barTzD) * 10000 + month(barTsD, barTzD) * 100 + dayofmonth(barTsD, barTzD)
+    int    coilMask    = (isNR7D ? 1 : 0) + (isIDD ? 2 : 0) + (is3BTD ? 4 : 0) + (isNR4D and not isNR7D ? 8 : 0) + (volDryD ? 16 : 0) + (exhAnyD ? 32 : 0) + (isZDayD ? 64 : 0) + (isPinnedD ? 128 : 0) + (isClosedD ? 256 : 0) + (isMaruBreakD ? 512 : 0)
+
+    [tdKeyD, finalScore, high, low, vahD, valD, pocD, atr14D, tpD, clump3ATRD, biasCode, coilMask, sw5HiD, sw5LoD, tdKeyD[1], finalScore[1], high[1], low[1], vahD[1], valD[1], pocD[1], atr14D[1], tpD[1], clump3ATRD[1], biasCode[1], coilMask[1], sw5HiD[1], sw5LoD[1]]
+
+// Pull current [0] and prior [1] RTH Daily bar in a single request.security call
+bool   is24hAsset  = syminfo.type == "futures" or syminfo.type == "crypto" or syminfo.type == "forex"
+string dailyTicker = is24hAsset ? syminfo.tickerid : ticker.modify(syminfo.tickerid, session.regular)
+[dKey0, dScore0, dHi0, dLo0, dVAH0, dVAL0, dPOC0, dATR0, dTP0, dClump0, dBias0, dMask0, dSw5Hi0, dSw5Lo0, dKey1, dScore1, dHi1, dLo1, dVAH1, dVAL1, dPOC1, dATR1, dTP1, dClump1, dBias1, dMask1, dSw5Hi1, dSw5Lo1] = request.security(dailyTicker, "D", f_dailyTrendDayDual(), lookahead=barmerge.lookahead_on)
+
+string chartTz     = is24hAsset ? "UTC" : "America/New_York"
+int    chartTs     = is24hAsset ? time_tradingday : time
+int    chartTDKey  = year(chartTs, chartTz) * 10000 + month(chartTs, chartTz) * 100 + dayofmonth(chartTs, chartTz)
+bool   d0IsClosed  = ((dMask0 / 256) % 2) >= 1
+int    curNyMins   = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
+bool   isCurrRTH   = curNyMins >= 570 and curNyMins < 960
+// On US stocks/ETFs outside RTH (After-Hours/Pre-Market), use d0 (latest closed RTH bar); during RTH (9:30-16:00 ET, Live or Replay), use d1!
+bool   autoUseD0   = timeframe.isintraday ? (is24hAsset ? (dKey0 < chartTDKey) : ((not isCurrRTH) or (dKey0 < chartTDKey))) : d0IsClosed
+bool   useD0       = evalMode == "Force Latest Daily Bar (Bar[0])" ? true : evalMode == "Force Prior Daily Bar (Bar[1])" ? false : autoUseD0
+
+int    setupKey     = useD0 ? dKey0   : dKey1
+int    setupYr      = int(setupKey / 10000)
+int    setupMo      = int((setupKey % 10000) / 100)
+int    setupDy      = setupKey % 100
+string setupDateStr = str.tostring(setupYr) + "-" + (setupMo < 10 ? "0" : "") + str.tostring(setupMo) + "-" + (setupDy < 10 ? "0" : "") + str.tostring(setupDy)
+
+int   tdScore     = useD0 ? dScore0 : dScore1
+float prevHigh    = useD0 ? dHi0    : dHi1
+float prevLow     = useD0 ? dLo0    : dLo1
+float prevVAH     = useD0 ? dVAH0   : dVAH1
+float prevVAL     = useD0 ? dVAL0   : dVAL1
+float prevPOC     = useD0 ? dPOC0   : dPOC1
+float sw5High     = useD0 ? dSw5Hi0 : dSw5Hi1
+float sw5Low      = useD0 ? dSw5Lo0 : dSw5Lo1
+float dATR        = math.max(nz(useD0 ? dATR0 : dATR1, high - low), syminfo.mintick)
+float dTP         = useD0 ? dTP0    : dTP1
+float dClump      = useD0 ? dClump0 : dClump1
+int   dBias       = useD0 ? dBias0  : dBias1
+int   dMask       = useD0 ? dMask0  : dMask1
+
+bool dIsNR7     = (dMask % 2) >= 1
+bool dIsID      = ((dMask / 2) % 2) >= 1
+bool dIs3BT     = ((dMask / 4) % 2) >= 1
+bool dIsNR4     = ((dMask / 8) % 2) >= 1
+bool dHasCoil   = dIsNR7 or dIsID or dIs3BT or dIsNR4
+bool dVolDry    = ((dMask / 16) % 2) >= 1
+bool dIsExh     = ((dMask / 32) % 2) >= 1
+bool dIsZDay    = ((dMask / 64) % 2) >= 1
+bool dIsPinned  = ((dMask / 128) % 2) >= 1
+bool dIsClosed  = ((dMask / 256) % 2) >= 1
+bool dIsMaru    = ((dMask / 512) % 2) >= 1
+
+bool d0IsZDay   = ((dMask0 / 64) % 2) >= 1
+bool d0IsPinned = ((dMask0 / 128) % 2) >= 1
+bool d0IsMaru   = ((dMask0 / 512) % 2) >= 1
+bool d0IsCoil   = not d0IsMaru and (((dMask0 % 2) >= 1) or (((dMask0 / 2) % 2) >= 1) or (((dMask0 / 4) % 2) >= 1) or (((dMask0 / 8) % 2) >= 1))
+
+// ============================================================================
+// 3. 9:25 AM ET PRE-OPEN CHECK & 9:30–10:00 AM ET 30-MIN DRIVE CONFIRMATION
+// ============================================================================
+int  nyHour     = hour(time, "America/New_York")
+int  nyMin      = minute(time, "America/New_York")
+int  nyMins     = nyHour * 60 + nyMin
+int  targetMins = checkHour * 60 + checkMin
+bool isNewTDay  = ta.change(time_tradingday) != 0
+
+int nyPrevMins  = nz(nyMins[1], -1)
+bool cross925   = timeframe.isintraday and ((not isNewTDay and nyPrevMins < targetMins and nyMins >= targetMins) or (isNewTDay and nyMins >= targetMins and nyMins <= 575))
+var bool   checked925Today   = false
+var bool   confirmed30mToday = false
+var bool   strong925Valid    = false
+var bool   gapOutValid925    = false
+var string status925Text     = "Waiting for 9:25 AM ET check"
+var string loc925Str         = "--"
+
+if isNewTDay
+    checked925Today   := false
+    confirmed30mToday := false
+
+bool isCheckBar925 = timeframe.isintraday ? (cross925 and not checked925Today) : barstate.islast
+
+bool  isAboveVAH   = close > prevVAH
+bool  isAbovePrevH = close > prevHigh
+bool  isBelowVAL   = close < prevVAL
+bool  isBelowPrevL = close < prevLow
+bool  isNearPrevH  = math.abs(close - prevHigh) <= 0.25 * dATR
+bool  isNearPrevL  = math.abs(close - prevLow)  <= 0.25 * dATR
+bool  isGapOutVA   = isAboveVAH or isBelowVAL
+bool  isNearEdge   = isAbovePrevH or isBelowPrevL or isNearPrevH or isNearPrevL
+float gapDistATR   = isAboveVAH ? (close - prevHigh) / dATR : isBelowVAL ? (prevLow - close) / dATR : 0.0
+bool  isOverGapped = gapDistATR > maxGapATR
+
+bool dailySetupOK  = tdScore >= minStrongScore and not dIsZDay and not dIsPinned and not dIsMaru and (not requireCoilBar or dHasCoil)
+bool locCondOK     = (not strictGapOrEdge) or isGapOutVA or isNearEdge
+bool strongCondNow = dailySetupOK and locCondOK and not isOverGapped
+bool isAPlusNow    = strongCondNow and (tdScore >= 75 or isGapOutVA)
+
+if isCheckBar925
+    checked925Today := true
+    strong925Valid  := strongCondNow
+    gapOutValid925  := strongCondNow and isGapOutVA
+    loc925Str := isAbovePrevH ? (isOverGapped ? "Large Gap Up (>" + str.tostring(maxGapATR, "#.#") + " ATR above Yesterday High)" : "Gapping Above Yesterday High & VAH") : isAboveVAH ? "Gapping Above Fair Value Area (Bullish Imbalance)" : isBelowPrevL ? (isOverGapped ? "Large Gap Down (>" + str.tostring(maxGapATR, "#.#") + " ATR below Yesterday Low)" : "Gapping Below Yesterday Low & VAL") : isBelowVAL ? "Gapping Below Fair Value Area (Bearish Imbalance)" : isNearPrevH ? "Pressing Yesterday High (" + str.tostring(prevHigh, format.mintick) + ")" : isNearPrevL ? "Pressing Yesterday Low (" + str.tostring(prevLow, format.mintick) + ")" : "Inside Yesterday Value Area"
+    status925Text := not dailySetupOK ? (dIsZDay ? "SKIP: Yesterday was Wide Climax (Z-Day -> Likely Range Today)" : dIsPinned ? "SKIP: Flat Buyout Range (<0.65%/day)" : dIsMaru ? "SKIP: Yesterday was Marubozu Expansion (Breakout Already Spent)" : "LOW ODDS: Daily Score " + str.tostring(tdScore) + " < " + str.tostring(minStrongScore)) : isOverGapped ? "CAUTION: Over-Gapped (May Snap Back to POC)" : gapOutValid925 ? "🔥 VALID AT 9:25 ET + GAPPING OUT OF VALUE" : strongCondNow ? "⚡ VALID AT 9:25 ET (COIL ARMED FOR 9:30 OPEN)" : "WAIT: Inside Value Area"
+
+// 9:30–10:00 AM ET First-30m Open Drive, Test-Drive Vacuum Breakout & 20-Day RVOL Tracker
+bool isRTH       = nyMins >= 570 and nyMins < 960
+bool isFirst30m  = nyMins >= 570 and nyMins < 600
+bool rthJustOpen = timeframe.isintraday and isRTH and not isRTH[1]
+
+var float   rthOpenPx  = na
+var float   ib30Hi     = na
+var float   ib30Lo     = na
+var int     hiBarMins  = na
+var int     loBarMins  = na
+var float   mid30Close = na
+var float   cur30Vol   = 0.0
+var float   prev30Vol  = 0.0
+var int     crossOpenN = 0
+var int     bars30N    = 0
+var int     abvVwapN   = 0
+var int     blwVwapN   = 0
+var float   rthCumTPV  = 0.0
+var float   rthCumVol  = 0.0
+var float   confCloseP = na
+var float   confRvolV  = na
+var float[] hist30Vols = array.new_float()
+
+if isNewTDay
+    if cur30Vol > 0
+        prev30Vol := cur30Vol
+        array.push(hist30Vols, cur30Vol)
+        if array.size(hist30Vols) > 20
+            array.shift(hist30Vols)
+    cur30Vol   := 0.0
+    rthOpenPx  := na
+    ib30Hi     := na
+    ib30Lo     := na
+    hiBarMins  := na
+    loBarMins  := na
+    mid30Close := na
+    confCloseP := na
+    confRvolV  := na
+    crossOpenN := 0
+    bars30N    := 0
+    abvVwapN   := 0
+    blwVwapN   := 0
+    rthCumTPV  := 0.0
+    rthCumVol  := 0.0
+
+if rthJustOpen
+    rthOpenPx  := open
+    ib30Hi     := high
+    ib30Lo     := low
+    hiBarMins  := nyMins
+    loBarMins  := nyMins
+    rthCumTPV  := 0.0
+    rthCumVol  := 0.0
+
+if timeframe.isintraday and isRTH
+    rthCumTPV += hlc3 * volume
+    rthCumVol += volume
+
+float tvVwapFallback = ta.vwap(hlc3)
+float sessVWAP       = rthCumVol > 0 ? (rthCumTPV / rthCumVol) : tvVwapFallback
+
+if timeframe.isintraday and isFirst30m
+    if high >= nz(ib30Hi, high)
+        hiBarMins := nyMins
+    if low <= nz(ib30Lo, low)
+        loBarMins := nyMins
+    ib30Hi    := math.max(nz(ib30Hi, high), high)
+    ib30Lo    := math.min(nz(ib30Lo, low), low)
+    cur30Vol  += volume
+    bars30N   += 1
+    if nyMins < 585
+        mid30Close := close
+    if close > sessVWAP
+        abvVwapN += 1
+    if close < sessVWAP
+        blwVwapN += 1
+    if not rthJustOpen and not na(rthOpenPx)
+        if (close > rthOpenPx and close[1] < rthOpenPx) or (close < rthOpenPx and close[1] > rthOpenPx)
+            crossOpenN += 1
+
+float avg20Vol30m    = array.size(hist30Vols) > 0 ? array.avg(hist30Vols) : prev30Vol
+float rvol30m        = (avg20Vol30m > 0 and cur30Vol > 0) ? (cur30Vol / avg20Vol30m) : 1.0
+float ibRng          = math.max(nz(ib30Hi) - nz(ib30Lo), syminfo.mintick)
+float ibClosePos     = not na(ib30Lo) ? (close - ib30Lo) / ibRng : 0.5
+float ibOpenPos      = (not na(ib30Lo) and not na(rthOpenPx)) ? (rthOpenPx - ib30Lo) / ibRng : 0.5
+float ibBodyPct      = not na(rthOpenPx) ? math.abs(close - rthOpenPx) / ibRng : 0.0
+bool latePushBull    = nz(hiBarMins, 0) >= 590
+bool latePushBear    = nz(loBarMins, 0) >= 590
+bool brokeSw5Hi      = close > sw5High
+bool brokeSw5Lo      = close < sw5Low
+bool accel2nd15Bull  = not na(mid30Close) and close > mid30Close
+bool accel2nd15Bear  = not na(mid30Close) and close < mid30Close
+bool vwapPersistBull = bars30N > 0 and ((abvVwapN / float(bars30N)) >= 0.65 or ((abvVwapN / float(bars30N)) >= 0.50 and close > sessVWAP and close[1] > sessVWAP[1]))
+bool vwapPersistBear = bars30N > 0 and ((blwVwapN / float(bars30N)) >= 0.65 or ((blwVwapN / float(bars30N)) >= 0.50 and close < sessVWAP and close[1] < sessVWAP[1]))
+
+bool bullSigOK       = (ibOpenPos <= 0.25 and ibBodyPct >= 0.55) or ((brokeSw5Hi or close > prevHigh) and (latePushBull or accel2nd15Bull) and vwapPersistBull) or (rvol30m >= 1.0)
+bool bearSigOK       = (ibOpenPos >= 0.75 and ibBodyPct >= 0.55) or ((brokeSw5Lo or close < prevLow)  and (latePushBear or accel2nd15Bear) and vwapPersistBear) or (rvol30m >= 1.0)
+
+bool bullDrive30 = dailySetupOK and not confirmed30mToday and nyMins >= 595 and nyMins <= 615 and not na(ib30Hi) and close > rthOpenPx and close > sessVWAP and ibClosePos >= 0.72 and (close > prevHigh or (nz(rthOpenPx) > prevVAH and ibClosePos >= 0.80)) and bullSigOK
+bool bearDrive30 = dailySetupOK and not confirmed30mToday and nyMins >= 595 and nyMins <= 615 and not na(ib30Lo) and close < rthOpenPx and close < sessVWAP and ibClosePos <= 0.28 and (close < prevLow  or (nz(rthOpenPx) < prevVAL and ibClosePos <= 0.20)) and bearSigOK
+bool drive30Fire = enable10AMCheck and (bullDrive30 or bearDrive30)
+if drive30Fire
+    confirmed30mToday := true
+    confCloseP        := ibClosePos
+    confRvolV         := rvol30m
+
+// ============================================================================
+// 4. CHART MARKERS, TRIGGER LINES & 9:25 ET / 10:00 ET ALERTS
+// ============================================================================
+plot(showLevels ? prevHigh : na, "Yesterday High (Bull Breakout Trigger)", color=color.new(#10b981, 20), linewidth=2, style=plot.style_stepline)
+plot(showLevels ? prevLow  : na, "Yesterday Low (Bear Breakdown Trigger)",  color=color.new(#ef4444, 20), linewidth=2, style=plot.style_stepline)
+plot(showLevels ? prevVAH  : na, "Yesterday Value High (VAH)", color=color.new(#38bdf8, 45), linewidth=1, style=plot.style_stepline)
+plot(showLevels ? prevVAL  : na, "Yesterday Value Low (VAL)", color=color.new(#f59e0b, 45), linewidth=1, style=plot.style_stepline)
+plot(showLevels ? prevPOC  : na, "Yesterday Midpoint (POC Magnet)", color=color.new(color.silver, 45), linewidth=1, style=plot.style_circles)
+
+// On 1D charts, mark each historical coiled bar that set up high Trend-Day odds for the NEXT bar
+bool dailyHistStrong = showDailyBadges and not timeframe.isintraday and dScore0 >= minStrongScore and not d0IsZDay and not d0IsPinned and (not requireCoilBar or d0IsCoil)
+plotshape(dailyHistStrong and dBias0 >= 0, title="Daily Chart: Strong Bull/Two-Way Trend-Day Setup (For Next Day)", style=shape.triangleup, location=location.belowbar, color=color.new(#10b981, 0), size=size.tiny, text="TD+")
+plotshape(dailyHistStrong and dBias0 < 0, title="Daily Chart: Strong Bear Trend-Day Setup (For Next Day)", style=shape.triangledown, location=location.abovebar, color=color.new(#ef4444, 0), size=size.tiny, text="TD-")
+
+bgcolor(isCheckBar925 and strongCondNow ? (dBias > 0 ? color.new(#10b981, 78) : dBias < 0 ? color.new(#ef4444, 78) : color.new(#38bdf8, 78)) : na, title="9:25 ET Valid Trend-Day Highlight")
+bgcolor(drive30Fire ? (bullDrive30 ? color.new(color.lime, 80) : color.new(color.fuchsia, 80)) : na, title="30m Open Drive Confirmed Highlight")
+
+string biasWord = dBias > 0 ? "Bullish" : dBias < 0 ? "Bearish" : "Two-Way"
+string tierWord = tdScore >= 75 ? "VERY HIGH ODDS" : tdScore >= 60 ? "STRONG CANDIDATE" : "LOW ODDS"
+string whyTxt = (dIsMaru ? "Directional Marubozu Expansion (Breakout Spent) · " : "") + (dIsNR7 ? "Narrowest Range of 7 Days (NR7) · " : "") + (dIsID ? "Inside Day · " : "") + (dIs3BT ? "3-Bar Triangle · " : "") + (dIsNR4 and not dIsNR7 ? "NR4 Coil · " : "") + (dClump <= 1.65 ? "Tight 3-Day Overlap (" + str.tostring(dClump, "#.#") + " ATR) · " : "") + (dTP < 45.0 ? "Coiled Energy (TP " + str.tostring(dTP, "#") + ") · " : "") + (dVolDry ? "Quiet Volume Dry-Up" : "")
+string cleanWhy = str.endswith(whyTxt, " · ") ? str.substring(whyTxt, 0, str.length(whyTxt) - 3) : (whyTxt != "" ? whyTxt : (dIsZDay ? "Yesterday was a Wide Climax Bar (Expect Contraction Today)" : dIsPinned ? "Flat <0.65% Daily Range (Likely Buyout Agreement)" : dIsMaru ? "Yesterday was Directional Marubozu Expansion (Already Broken)" : "Wide/Rotational Daily Bar (Not Coiled)"))
+
+if isCheckBar925 and timeframe.isintraday and strongCondNow
+    string lblTxt = "⏰ 9:25 TREND RADAR (" + str.tostring(tdScore) + "/100 " + biasWord + ")\n" + loc925Str + "\nBuy > " + str.tostring(prevHigh, format.mintick) + " | Short < " + str.tostring(prevLow, format.mintick)
+    color  lblCol = isAPlusNow ? (dBias < 0 ? color.new(#dc2626, 0) : color.new(#059669, 0)) : color.new(#d97706, 0)
+    label.new(bar_index, high, lblTxt, style=label.style_label_down, color=lblCol, textcolor=color.white, size=size.small, tooltip=cleanWhy + "\nMidpoint Magnet (POC): " + str.tostring(prevPOC, format.mintick))
+
+if drive30Fire
+    string dTxt = bullDrive30 ? "🚀 30m BULL DRIVE CONFIRMED\nClose " + str.tostring(ibClosePos * 100, "#") + "% · 20D RVOL " + str.tostring(rvol30m, "#.##") + "x" + (brokeSw5Hi ? " · 5D Box Break!" : "") + (latePushBull ? " · 9:50 Push" : "") : "🩸 30m BEAR DRIVE CONFIRMED\nClose " + str.tostring(ibClosePos * 100, "#") + "% · 20D RVOL " + str.tostring(rvol30m, "#.##") + "x" + (brokeSw5Lo ? " · 5D Box Break!" : "") + (latePushBear ? " · 9:50 Push" : "")
+    label.new(bar_index, bullDrive30 ? low : high, dTxt, style=bullDrive30 ? label.style_label_up : label.style_label_down, color=bullDrive30 ? color.new(#10b981, 0) : color.new(#ef4444, 0), textcolor=color.white, size=size.small)
+
+// Dynamic alerts (select "Any alert() function call" in TradingView Create Alert dialog)
+bool fireDyn925 = enableAlerts and isCheckBar925 and strongCondNow and (not alertGapOnly or isGapOutVA or tdScore >= 75)
+if fireDyn925
+    alert("LBR 9:25 TREND RADAR | " + syminfo.ticker + " Score " + str.tostring(tdScore) + "/100 (" + biasWord + ") | " + loc925Str + " | Buy > " + str.tostring(prevHigh, format.mintick) + " | Short < " + str.tostring(prevLow, format.mintick) + " | " + cleanWhy, alert.freq_once_per_bar)
+
+if enableAlerts and alertOn30mDrive and drive30Fire
+    alert("LBR 10AM OPEN DRIVE | " + syminfo.ticker + (bullDrive30 ? " BULL DRIVE > " : " BEAR DRIVE < ") + str.tostring(close, format.mintick) + " | ClosePos=" + str.tostring(ibClosePos * 100, "#") + "% | 20D 30m RVOL=" + str.tostring(rvol30m, "#.##") + "x", alert.freq_once_per_bar)
+
+// Standard TradingView AlertConditions
+alertcondition(isCheckBar925 and strongCondNow, title="1. 9:25 ET Strong Trend-Day Setup Valid", message="{{ticker}} Strong Trend-Day Setup valid at 9:25 ET!")
+alertcondition(isCheckBar925 and strongCondNow and (tdScore >= 75 or isGapOutVA), title="2. 9:25 ET Very High / Gap Outside Value", message="{{ticker}} Very High Odds / Gap Outside Value Trend-Day Setup at 9:25 ET!")
+alertcondition(drive30Fire, title="3. First-30m Open Drive Confirmed", message="{{ticker}} Confirmed First-30m Open Drive / Vacuum Breakout!")
+
+// ============================================================================
+// 5. PLAIN-ENGLISH ACTION PLAN DASHBOARD
+// ============================================================================
+if showTable and barstate.islast
+    posTbl = tablePosInput == "Bottom Right" ? position.bottom_right : tablePosInput == "Top Left" ? position.top_left : tablePosInput == "Bottom Left" ? position.bottom_left : position.top_right
+    var table tbl = table.new(posTbl, 2, 7, bgcolor=color.new(#0e1420, 8), border_color=#1e293b, border_width=1, frame_color=#38bdf8, frame_width=1)
+
+    color oddsCol = strongCondNow ? (tdScore >= 75 ? color.lime : color.yellow) : dIsZDay ? #fbbf24 : color.silver
+    string oddsTxt = dIsPinned ? "⛔ DO NOT TRADE — Flat Buyout/Arb Range (" + str.tostring(tdScore) + "/100)" : dIsZDay ? "❄️ POST-CLIMAX CONSOLIDATION (Z-Day: ~89% Range Contraction Expected)" : (tdScore >= 75 ? "🔥 " : tdScore >= 60 ? "⚡ " : "❄️ ") + str.tostring(tdScore) + "/100 — " + tierWord + " (" + biasWord + " Bias)"
+
+    string liveMsg = (not timeframe.isintraday and useD0) ? ("📌 1D RTH Close: " + str.tostring(close, format.mintick) + " — Check Overnight/Pre-Mkt quote or switch to 5m/15m (ETH) chart to see if price is breaking > " + str.tostring(prevHigh, format.mintick) + " or < " + str.tostring(prevLow, format.mintick)) : close > prevHigh ? "🚀 BULL BREAKOUT IN PROGRESS: Price (" + str.tostring(close, format.mintick) + ") is above Setup High (" + str.tostring(prevHigh, format.mintick) + ")" : close < prevLow ? "🩸 BEAR BREAKDOWN IN PROGRESS: Price (" + str.tostring(close, format.mintick) + ") is below Setup Low (" + str.tostring(prevLow, format.mintick) + ")" : close > prevVAH ? "📈 ABOVE VALUE AREA (" + str.tostring(prevVAH, format.mintick) + ") — Watching for > " + str.tostring(prevHigh, format.mintick) : close < prevVAL ? "📉 BELOW VALUE AREA (" + str.tostring(prevVAL, format.mintick) + ") — Watching for < " + str.tostring(prevLow, format.mintick) : "⏳ INSIDE SETUP VALUE (" + str.tostring(prevVAL, format.mintick) + "–" + str.tostring(prevVAH, format.mintick) + ") — Wait for Breakout"
+
+    string stepPlan = strongCondNow ? "09:25 ET: Gap outside Value (" + str.tostring(prevVAL, format.mintick) + "–" + str.tostring(prevVAH, format.mintick) + ") or press > " + str.tostring(prevHigh, format.mintick) + " / < " + str.tostring(prevLow, format.mintick) + " (Gap <= 0.75 ATR).\n09:30–09:45: Watch for Open-Drive (no cross of 9:30 open, hold VWAP) OR Test-Drive holding POC (" + str.tostring(prevPOC, format.mintick) + ")/VWAP.\n09:45–10:00: Require 2nd-15m acceleration pushing to new 30m H/L past > " + str.tostring(prevHigh, format.mintick) + " (5D " + str.tostring(sw5High, format.mintick) + ") or < " + str.tostring(prevLow, format.mintick) + " (5D " + str.tostring(sw5Low, format.mintick) + ").\n10:00 ET GATE: Hold/Enter if 30m closes top/bottom 25% outside Prev H/L & VWAP (80.8% odds 30m Low/Hi holds all day). Skip if choppy Body < 40%." : dIsZDay ? "1. Do NOT chase breakouts today (89% odds range shrinks inside yesterday's candle).\n2. Only scalp quick reversals back toward Midpoint (" + str.tostring(prevPOC, format.mintick) + ") if extremes reject." : dIsPinned ? "Do NOT trade: Range is artificially flat (<0.65%/day)." : "1. Low Trend-Day odds from setup bar — expect rotational chop.\n2. Stay in cash or only scalp Support/Resistance fades until an NR7/ID coil forms."
+
+    bool   setupClosed = (not useD0) or dIsClosed or (timeframe.isintraday and dKey0 < chartTDKey)
+    string srcBadge    = "Setup Bar: " + setupDateStr + (setupClosed ? " (Closed)" : " (Live)")
+
+    table.cell(tbl, 0, 0, "LBR Trend-Day Plan", text_color=#38bdf8, text_size=size.small, bgcolor=#162033)
+    table.cell(tbl, 1, 0, syminfo.ticker + " (" + timeframe.period + ") · " + srcBadge, text_color=color.white, text_size=size.small, bgcolor=#162033)
+
+    table.cell(tbl, 0, 1, "Trend-Day Odds", text_color=#94a3b8, text_size=size.small)
+    table.cell(tbl, 1, 1, oddsTxt, text_color=oddsCol, text_size=size.small)
+
+    table.cell(tbl, 0, 2, "Why (Daily Setup)", text_color=#94a3b8, text_size=size.small)
+    table.cell(tbl, 1, 2, cleanWhy, text_color=color.white, text_size=size.small)
+
+    table.cell(tbl, 0, 3, "Key Price Triggers", text_color=#94a3b8, text_size=size.small)
+    table.cell(tbl, 1, 3, "Buy > " + str.tostring(prevHigh, format.mintick) + " (5D Box " + str.tostring(sw5High, format.mintick) + ")  |  Short < " + str.tostring(prevLow, format.mintick) + " (5D Box " + str.tostring(sw5Low, format.mintick) + ")\nValue Area: " + str.tostring(prevVAL, format.mintick) + " – " + str.tostring(prevVAH, format.mintick) + "  |  Midpoint Magnet (POC): " + str.tostring(prevPOC, format.mintick), text_color=#e2e8f0, text_size=size.small)
+
+    table.cell(tbl, 0, 4, "9:25 ET & Live Price", text_color=#94a3b8, text_size=size.small)
+    table.cell(tbl, 1, 4, (checked925Today ? status925Text + "\n" : "") + liveMsg, text_color=strongCondNow ? color.lime : #fbbf24, text_size=size.small)
+
+    table.cell(tbl, 0, 5, "Step-by-Step Rules", text_color=#94a3b8, text_size=size.small)
+    table.cell(tbl, 1, 5, stepPlan, text_color=#cbd5e1, text_size=size.small)
+
+    string lateStr  = (latePushBull or latePushBear) ? " · 9:50 Push: YES" : ""
+    string row6Left = useD0 ? ("Pre-Market / After-Hours: Setup Bar (" + setupDateStr + ") is locked for the upcoming 9:30 AM ET Open") : (confirmed30mToday ? "🚀 30m Open Drive Confirmed (Close " + str.tostring(nz(confCloseP, ibClosePos) * 100, "#") + "% · 20D RVOL " + str.tostring(nz(confRvolV, rvol30m), "#.##") + "x)" : timeframe.isintraday ? "20D 30m RVOL: " + str.tostring(rvol30m, "#.##") + "x · Body: " + str.tostring(ibBodyPct * 100, "#") + "% · Open Crosses: " + str.tostring(crossOpenN) + lateStr : "Switch to 5m/15m ETH chart for live 9:25 ET & 30m Drive tracking")
+    string row6Full = useD0 ? row6Left : (row6Left + "  |  Developing Bar Preview (For Tomorrow): " + str.tostring(dScore0) + "/100")
+
+    table.cell(tbl, 0, 6, "30m & Next Session", text_color=#94a3b8, text_size=size.small)
+    table.cell(tbl, 1, 6, row6Full, text_color=confirmed30mToday ? color.lime : #94a3b8, text_size=size.small)

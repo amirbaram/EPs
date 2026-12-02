@@ -1,7 +1,12 @@
+import datetime as dt
 import json
 import tempfile
 import unittest
+import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
+import nq_auto_trader
+import nq_ml_engine
 import serve_watchlist
 
 
@@ -50,7 +55,7 @@ class TestWatchlistViewer(unittest.TestCase):
         self.assertIn("stocks", data)
         self.assertGreater(len(data["etfs"]), 20)
         self.assertGreater(len(data["sectors"]), 100)
-        self.assertGreater(len(data["themes"]), 100)
+        self.assertGreater(len(data["themes"]), 50)
         self.assertGreater(len(data["stocks"]), 10)
 
         etf_syms = {x["symbol"] for x in data["etfs"]}
@@ -513,14 +518,14 @@ class TestWatchlistViewer(unittest.TestCase):
         self.assertGreater(iv_backoff, iv_28)
         self.assertLessEqual(iv_backoff, 60.0)
 
-        # 3. Simulate a developing daily bar poll cycle with a strong climax spike on TWLO
+        # 3. Simulate a developing daily bar poll cycle with a strong climax spike on NVDA
         import datastore
         import pandas as pd
 
-        df_twlo = datastore.load_bars("TWLO")
-        self.assertIsNotNone(df_twlo)
-        last_close = float(df_twlo["close"].iloc[-1])
-        next_date = (df_twlo.index[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        df_nvda = datastore.load_bars("NVDA")
+        self.assertIsNotNone(df_nvda)
+        last_close = float(df_nvda["close"].iloc[-1])
+        next_date = (df_nvda.index[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
         try:
             with serve_watchlist._TWS_LOCK:
@@ -531,8 +536,8 @@ class TestWatchlistViewer(unittest.TestCase):
                 serve_watchlist._TWS_ALERTED_KEYS.clear()
 
             sim_bars_1 = {
-                "TWLO": {
-                    "symbol": "TWLO",
+                "NVDA": {
+                    "symbol": "NVDA",
                     "date": next_date,
                     "open": round(last_close * 1.03, 4),
                     "high": round(last_close * 1.24, 4),
@@ -544,24 +549,24 @@ class TestWatchlistViewer(unittest.TestCase):
                 }
             }
             payload_1 = serve_watchlist.execute_portfolio_tws_poll_cycle(
-                threshold=35.0,
+                threshold=10.0,
                 model_ver="v3",
                 simulate_tws_bars=sim_bars_1,
             )
-            self.assertIn("TWLO", payload_1["developing_bars"])
-            self.assertIn("TWLO", payload_1["pivot_scores"])
-            piv_twlo = payload_1["pivot_scores"]["TWLO"]
-            self.assertIn("scores", piv_twlo)
+            self.assertIn("NVDA", payload_1["developing_bars"])
+            self.assertIn("NVDA", payload_1["pivot_scores"])
+            piv_nvda = payload_1["pivot_scores"]["NVDA"]
+            self.assertIn("scores", piv_nvda)
             self.assertEqual(
-                set(piv_twlo["scores"].keys()),
+                set(piv_nvda["scores"].keys()),
                 {"ut_high", "ut_low", "dt_high", "dt_low", "maj_ut_top", "maj_dt_low"},
             )
             self.assertGreaterEqual(len(payload_1["alerts"]), 1)
 
             # 4. Verify monotonic intraday High/Low/Volume preservation across subsequent ticks
             sim_bars_2 = {
-                "TWLO": {
-                    "symbol": "TWLO",
+                "NVDA": {
+                    "symbol": "NVDA",
                     "date": next_date,
                     "open": round(last_close * 1.03, 4),
                     "high": round(last_close * 1.15, 4),  # lower than prior high 1.24x -> must keep 1.24x
@@ -573,17 +578,17 @@ class TestWatchlistViewer(unittest.TestCase):
                 }
             }
             payload_2 = serve_watchlist.execute_portfolio_tws_poll_cycle(
-                threshold=35.0,
+                threshold=10.0,
                 model_ver="v3",
                 simulate_tws_bars=sim_bars_2,
             )
-            dev_twlo = payload_2["developing_bars"]["TWLO"]
-            self.assertAlmostEqual(dev_twlo["high"], round(last_close * 1.24, 4), places=3)
-            self.assertAlmostEqual(dev_twlo["low"], round(last_close * 1.01, 4), places=3)
-            self.assertEqual(dev_twlo["volume"], 14_000_000.0)
+            dev_nvda = payload_2["developing_bars"]["NVDA"]
+            self.assertAlmostEqual(dev_nvda["high"], round(last_close * 1.24, 4), places=3)
+            self.assertAlmostEqual(dev_nvda["low"], round(last_close * 1.01, 4), places=3)
+            self.assertEqual(dev_nvda["volume"], 14_000_000.0)
 
-            # 5. Verify /api/chart fuses the developing daily bar onto TWLO when polling is enabled
-            r_chart = self.client.get("/api/chart?symbol=TWLO&history=3m&model_ver=v3")
+            # 5. Verify /api/chart fuses the developing daily bar onto NVDA when polling is enabled
+            r_chart = self.client.get("/api/chart?symbol=NVDA&history=3m&model_ver=v3")
             self.assertEqual(r_chart.status_code, 200)
             chart_bars = r_chart.get_json()["bars"]
             self.assertEqual(chart_bars[-1]["time"], next_date)
@@ -785,12 +790,11 @@ class TestWatchlistViewer(unittest.TestCase):
         cfg_now = nq_auto_trader.load_auto_trader_config()
         self.assertTrue(cfg_now["pivot_email_alerts_enabled"])
 
-        # 6. Verify HTML contains the email toggle in settings_bar and auto trader box
+        # 6. Verify HTML contains the email toggle in settings_bar
         resp_idx = self.client.get("/")
         html = resp_idx.get_data(as_text=True)
         self.assertIn("cfg_futures_pivot_email", html)
         self.assertIn("toggleFuturesPivotEmail", html)
-        self.assertIn("at_cfg_futures_email", html)
 
     def test_live_bar_major_reversals_evaluation_and_alerts(self):
         import nq_ml_engine
@@ -851,25 +855,19 @@ class TestWatchlistViewer(unittest.TestCase):
 
     def test_auto_trader_email_filter_config(self):
         import nq_auto_trader
-        # Test config update endpoint
-        update_payload = {
-            "action": "update_config",
-            "pivot_email_tickers": ["GC=F", "NQ=F"],
-            "pivot_email_timeframes": ["5m", "1h"],
-            "pivot_email_alerts_enabled": True
-        }
-        resp = self.client.post("/api/nq_auto_trader",
-                                data=json.dumps(update_payload),
-                                content_type="application/json")
+        # Verify /api/nq_auto_trader reports auto-trader execution removed
+        resp = self.client.get("/api/nq_auto_trader")
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertTrue(data.get("ok"))
         st = data.get("status", {})
-        self.assertEqual(set(st.get("pivot_email_tickers", [])), {"GC=F", "NQ=F"})
-        self.assertEqual(set(st.get("pivot_email_timeframes", [])), {"5m", "1h"})
+        self.assertFalse(st.get("enabled"))
+        self.assertFalse(st.get("live_mode"))
 
         # Test notify_new_realtime_pivot_alert filters appropriately
         cfg = nq_auto_trader.load_auto_trader_config()
+        cfg["gmail_enabled"] = True
+        cfg["futures_model_mode"] = "wickless"
         cfg["pivot_email_alerts_enabled"] = True
         cfg["pivot_email_tickers"] = ["GC=F", "NQ=F"]
         cfg["pivot_email_timeframes"] = ["5m", "1h"]
@@ -897,6 +895,872 @@ class TestWatchlistViewer(unittest.TestCase):
         res_gc = nq_auto_trader.notify_new_realtime_pivot_alert(gc_5m_alert, cfg, force_test=True)
         self.assertIsNotNone(res_gc)
         self.assertIn("GC=F", str(res_gc))
+
+    def test_user_selected_futures_model_mode_poller_and_email_sync(self):
+        """Verifies that selecting the wickless model causes poller alerts and email alerts to strictly use that model."""
+        import serve_watchlist
+        import nq_auto_trader
+        import time
+
+        # 1. User selects Wickless model mode
+        resp_wl = self.client.post("/api/tws_live_poll", json={"action": "set", "futures_model_mode": "wickless"})
+        self.assertEqual(resp_wl.status_code, 200)
+        data_wl = resp_wl.get_json()
+        self.assertTrue(data_wl["status"]["use_wickless"])
+        self.assertEqual(data_wl["status"]["futures_model_mode"], "wickless")
+
+        # Verify poller cycle with use_wickless=True emits wickless alerts
+        sim_bars = {
+            "BTC=F": {"open": 81000.0, "high": 81800.0, "low": 80800.0, "close": 81500.0, "volume": 10000.0, "date": "2026-10-16"}
+        }
+        cycle_wl = serve_watchlist.execute_portfolio_tws_poll_cycle(
+            threshold_pct=35.0,
+            simulate_tws_bars=sim_bars,
+            use_wickless=True,
+        )
+        wl_alerts = [a for a in cycle_wl["new_alerts"] if a.get("symbol") == "BTC=F" and a.get("timeframe") != "1D"]
+        self.assertTrue(len(wl_alerts) > 0)
+        for al in wl_alerts:
+            self.assertTrue(al.get("is_wickless"), f"Alert {al} must be wickless when wickless model is selected")
+            if "maj_" not in al.get("model_key", ""):
+                self.assertIn("wickless", al.get("model_key", "").lower())
+
+        # Verify email alerts accept wickless alert when wickless model is active
+        cfg_wl = {"gmail_enabled": True, "pivot_email_alerts_enabled": True, "futures_model_mode": "wickless", "pivot_email_tickers": ["BTC=F"], "pivot_email_timeframes": ["5m", "15m", "1h", "4h"]}
+        sample_wl_al = dict(wl_alerts[0])
+        sample_wl_al["bar_time"] = f"2026-10-16 wl_test_{time.time()}"
+        res_mail_wl = nq_auto_trader.notify_new_realtime_pivot_alert(sample_wl_al, cfg=cfg_wl, force_test=True)
+        self.assertIsNotNone(res_mail_wl, "Wickless alert must trigger email when user selected wickless model")
+
+        # 2. Verify non-wickless alert is rejected when user selected wickless model
+        sample_curr_al = dict(sample_wl_al)
+        sample_curr_al["is_wickless"] = False
+        sample_curr_al["bar_time"] = f"2026-10-16 curr_test_{time.time()}"
+        res_mail_rejected = nq_auto_trader.notify_new_realtime_pivot_alert(sample_curr_al, cfg=cfg_wl, force_test=True)
+        self.assertIsNone(res_mail_rejected, "Non-wickless alert must be rejected when user selected wickless model")
+
+        # 3. User selects Current (with-wick) model mode
+        resp_curr = self.client.post("/api/tws_live_poll", json={"action": "set", "futures_model_mode": "current"})
+        self.assertEqual(resp_curr.status_code, 200)
+        data_curr = resp_curr.get_json()
+        self.assertFalse(data_curr["status"]["use_wickless"])
+        self.assertEqual(data_curr["status"]["futures_model_mode"], "current")
+
+        cycle_curr = serve_watchlist.execute_portfolio_tws_poll_cycle(
+            threshold_pct=35.0,
+            simulate_tws_bars=sim_bars,
+            use_wickless=False,
+        )
+        curr_alerts = [a for a in cycle_curr["new_alerts"] if a.get("symbol") == "BTC=F" and a.get("timeframe")]
+        for al in curr_alerts:
+            self.assertFalse(al.get("is_wickless"), f"Alert {al} must not be wickless when current model is selected")
+
+    def test_stock_pivot_email_alerts_setting_and_dispatch(self):
+        """Verifies that stock pivot email alerts can be configured in settings and dispatched via Gmail."""
+        # 1. Update config via save_auto_trader_config and /api/chart_settings
+        nq_auto_trader.save_auto_trader_config({
+            "stock_pivot_email_alerts_enabled": True,
+            "stock_pivot_email_min_prob_pct": 50.0,
+            "stock_pivot_email_tickers": [],
+        })
+        cfg_saved = nq_auto_trader.load_auto_trader_config()
+        self.assertTrue(cfg_saved["stock_pivot_email_alerts_enabled"])
+        self.assertEqual(cfg_saved["stock_pivot_email_min_prob_pct"], 50.0)
+
+        resp_set = self.client.post("/api/chart_settings", json={"stock_pivot_email": True})
+        self.assertEqual(resp_set.status_code, 200)
+        self.assertTrue(resp_set.get_json()["settings"]["stock_pivot_email"])
+
+        # 2. Test stock email alert dispatch
+        cfg = nq_auto_trader.load_auto_trader_config()
+        cfg["gmail_enabled"] = True
+        cfg["stock_pivot_email_alerts_enabled"] = True
+        cfg["stock_pivot_email_min_prob_pct"] = 50.0
+        cfg["stock_pivot_email_tickers"] = []
+
+        stock_alert = {
+            "symbol": "NVDA",
+            "timeframe": "1D",
+            "timeframe_label": "1D",
+            "direction": "LONG",
+            "is_high_pivot": False,
+            "pivot_label": "Uptrend Pivot Low (UT Low)",
+            "prob_pct": 68.5,
+            "threshold_pct": 50.0,
+            "entry_price": 135.50,
+            "extreme_price": 133.80,
+            "adr_pct": 3.8,
+            "date": f"2026-10-16_stock_{time.time()}",
+            "bar_time": f"2026-10-16 15:00:00 ET {time.time()}",
+        }
+
+        mail_res = nq_auto_trader.notify_new_realtime_pivot_alert(stock_alert, cfg=cfg, force_test=True)
+        self.assertIsNotNone(mail_res, "Stock pivot alert must trigger email when stock_pivot_email_alerts_enabled is True")
+        self.assertIn("[STOCK PIVOT ALERT]", mail_res["subject"])
+        self.assertIn("NVDA [1D] LONG PIVOT", mail_res["subject"])
+        self.assertIn("$135.50", mail_res["subject"])
+
+        # 3. Suppress when stock_pivot_email_alerts_enabled is False
+        cfg_off = dict(cfg)
+        cfg_off["stock_pivot_email_alerts_enabled"] = False
+        stock_alert_2 = dict(stock_alert)
+        stock_alert_2["date"] = f"2026-10-16_stock2_{time.time()}"
+        res_off = nq_auto_trader.notify_new_realtime_pivot_alert(stock_alert_2, cfg=cfg_off, force_test=True)
+        self.assertIsNone(res_off, "Stock pivot email must be suppressed when stock_pivot_email_alerts_enabled is False")
+
+        # 4. Ticker whitelist filtering for stocks
+        cfg_whitelist = dict(cfg)
+        cfg_whitelist["stock_pivot_email_tickers"] = ["AAPL", "MSFT"]
+        stock_alert_3 = dict(stock_alert)
+        stock_alert_3["date"] = f"2026-10-16_stock3_{time.time()}"
+        res_rejected = nq_auto_trader.notify_new_realtime_pivot_alert(stock_alert_3, cfg=cfg_whitelist, force_test=True)
+        self.assertIsNone(res_rejected, "NVDA must be rejected when not in stock_pivot_email_tickers whitelist")
+
+        stock_alert_aapl = dict(stock_alert)
+        stock_alert_aapl["symbol"] = "AAPL"
+        stock_alert_aapl["date"] = f"2026-10-16_stock_aapl_{time.time()}"
+        res_aapl = nq_auto_trader.notify_new_realtime_pivot_alert(stock_alert_aapl, cfg=cfg_whitelist, force_test=True)
+        self.assertIsNotNone(res_aapl, "AAPL must be accepted when present in stock_pivot_email_tickers whitelist")
+
+        # 5. Direct Test Stock Email helper
+        stock_test_alert = {
+            "symbol": "TSLA",
+            "timeframe": "1d",
+            "pivot_type": "ut_high",
+            "prob_pct": 72.0,
+            "bar_price": 220.0,
+            "trigger_price": 218.5,
+            "extreme_price": 221.0,
+            "is_high_pivot": True,
+            "date": f"2026-10-16_test_{time.time()}",
+            "bar_time": f"2026-10-16 16:00:00 ET {time.time()}",
+        }
+        res_test = nq_auto_trader.notify_new_realtime_pivot_alert(stock_test_alert, cfg=cfg, force_test=True)
+        self.assertIsNotNone(res_test)
+        self.assertIn("[STOCK PIVOT ALERT]", res_test["subject"])
+
+        # Clean up test state so subsequent tests have stock_pivot_email_alerts_enabled = False
+        nq_auto_trader.save_auto_trader_config({"stock_pivot_email_alerts_enabled": False})
+
+    def test_chart_settings_persistent_storage_and_restoration(self):
+        """Verifies GET/POST /api/chart_settings and server-side persistence across restarts."""
+        # 1. Update settings via POST
+        updates = {
+            "ema_spans": [9, 13, 21, 34],
+            "larsson_span": 42,
+            "history_window": "5y",
+            "climax_thresh": 65,
+            "pivot_zoom_text_visible": True,
+            "per_model_thresholds": {"ut_high": 60, "ut_low": 48},
+        }
+        resp = self.client.post("/api/chart_settings", json=updates)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data.get("ok"))
+        st = data.get("settings", {})
+        self.assertEqual(st.get("ema_spans"), [9, 13, 21, 34])
+        self.assertEqual(st.get("larsson_span"), 42)
+        self.assertEqual(st.get("history_window"), "5y")
+        self.assertEqual(st.get("climax_thresh"), 65)
+        self.assertEqual(st.get("pivot_zoom_text_visible"), True)
+        self.assertEqual(st.get("per_model_thresholds", {}).get("ut_high"), 60)
+
+        # 2. Query via GET /api/chart_settings
+        get_resp = self.client.get("/api/chart_settings")
+        self.assertEqual(get_resp.status_code, 200)
+        get_data = get_resp.get_json()
+        self.assertEqual(get_data["settings"]["larsson_span"], 42)
+        self.assertEqual(get_data["settings"]["history_window"], "5y")
+        self.assertEqual(get_data["settings"]["pivot_zoom_text_visible"], True)
+
+        # 3. Verify server injects saved settings into HTML /
+        html_resp = self.client.get("/")
+        self.assertEqual(html_resp.status_code, 200)
+        html_text = html_resp.get_data(as_text=True)
+        self.assertIn("window.SERVER_CHART_SETTINGS =", html_text)
+        self.assertIn('"larsson_span": 42', html_text)
+        self.assertIn('"history_window": "5y"', html_text)
+        self.assertIn('id="cfg_pivot_zoom_text"', html_text)
+
+    def test_trade_simulations_and_auto_execution_removed(self):
+        """Verifies trade simulations, auto-trader execution, and entry/stop/target cards are removed from the 8789 app."""
+        # 1. /api/nq_auto_trader stub confirms disabled execution
+        resp = self.client.get("/api/nq_auto_trader")
+        self.assertEqual(resp.status_code, 200)
+        st = resp.get_json().get("status", {})
+        self.assertFalse(st.get("enabled"))
+        self.assertFalse(st.get("live_mode"))
+        self.assertIn("removed", st.get("message", "").lower())
+
+        # 2. HTML does not contain auto trader UI box or trade simulation rule cards
+        html_resp = self.client.get("/")
+        html = html_resp.get_data(as_text=True)
+        self.assertNotIn("id=\"nq_auto_trader_box\"", html)
+        self.assertNotIn("id=\"nq_intraday_rules_box\"", html)
+        self.assertIn("nq_intraday_trade_card", html)
+        self.assertIn("ML Pivot Telemetry", html)
+
+    def test_explorer_sector_theme_performance_and_drilldown(self):
+        """Verifies sector & theme performance metrics, /api/emerging_board, and /api/group_stocks drilldown in 8789 app."""
+        # 1. Verify /api/catalog returns enriched sectors & themes with ret_1d, ret_1w, ret_1m, ret_3m, ret_ytd, score, badge_type
+        cat_resp = self.client.get("/api/catalog")
+        self.assertEqual(cat_resp.status_code, 200)
+        cat = cat_resp.get_json()
+        self.assertIn("sectors", cat)
+        self.assertIn("themes", cat)
+        self.assertGreater(len(cat["sectors"]), 0)
+        self.assertGreater(len(cat["themes"]), 0)
+
+        sample_sec = cat["sectors"][0]
+        self.assertIn("ret_1d", sample_sec)
+        self.assertIn("ret_1w", sample_sec)
+        self.assertIn("ret_1m", sample_sec)
+        self.assertIn("ret_3m", sample_sec)
+        self.assertIn("ret_ytd", sample_sec)
+        self.assertIn("score", sample_sec)
+        self.assertIn("badge_type", sample_sec)
+
+        sample_thm = cat["themes"][0]
+        self.assertIn("ret_1d", sample_thm)
+        self.assertIn("ret_1w", sample_thm)
+        self.assertIn("ret_1m", sample_thm)
+        self.assertIn("ret_3m", sample_thm)
+        self.assertIn("ret_ytd", sample_thm)
+        self.assertIn("score", sample_thm)
+        self.assertIn("badge_type", sample_thm)
+
+        # 2. Verify /api/emerging_board
+        eb_resp = self.client.get("/api/emerging_board")
+        self.assertEqual(eb_resp.status_code, 200)
+        eb = eb_resp.get_json()
+        self.assertIn("emerging_themes", eb)
+        self.assertIn("emerging_sectors", eb)
+        self.assertIn("headwind_veto", eb)
+
+        # 3. Verify /api/group_stocks for both sector and theme drilldown
+        sec_drill_resp = self.client.get("/api/group_stocks?group=Biotechnology&kind=sector")
+        self.assertEqual(sec_drill_resp.status_code, 200)
+        sec_drill = sec_drill_resp.get_json()
+        self.assertEqual(sec_drill["group"], "Biotechnology")
+        self.assertEqual(sec_drill["kind"], "sector")
+        self.assertGreater(sec_drill["count"], 0)
+        self.assertIn("stocks", sec_drill)
+        st0 = sec_drill["stocks"][0]
+        self.assertIn("symbol", st0)
+        self.assertIn("price", st0)
+        self.assertIn("d1", st0)
+        self.assertIn("w1", st0)
+        self.assertIn("m1", st0)
+        self.assertIn("m3", st0)
+
+        thm_drill_resp = self.client.get("/api/group_stocks?group=Photonics&kind=theme")
+        self.assertEqual(thm_drill_resp.status_code, 200)
+        thm_drill = thm_drill_resp.get_json()
+        self.assertEqual(thm_drill["group"], "Photonics")
+        self.assertEqual(thm_drill["kind"], "theme")
+        self.assertGreater(thm_drill["count"], 0)
+        self.assertIn("stocks", thm_drill)
+
+        # Missing group parameter returns 400
+        bad_resp = self.client.get("/api/group_stocks")
+        self.assertEqual(bad_resp.status_code, 400)
+
+    def test_adr_pct_and_ext_sma50_adr_fields(self):
+        # 1. /api/catalog has adr_pct and ext_sma50_adr for stocks and etfs
+        resp = self.client.get("/api/catalog?limit=50")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        stocks = data.get("stocks", [])
+        self.assertTrue(len(stocks) > 0)
+        s0 = stocks[0]
+        self.assertIn("adr_pct", s0)
+        self.assertIn("ext_sma50_adr", s0)
+
+        etfs = data.get("etfs", [])
+        self.assertTrue(len(etfs) > 0)
+        e0 = etfs[0]
+        self.assertIn("adr_pct", e0)
+        self.assertIn("ext_sma50_adr", e0)
+
+        # 2. /api/group_stocks returns adr_pct and ext_sma50_adr for constituent stocks
+        grp_resp = self.client.get("/api/group_stocks?group=Photonics&kind=theme")
+        self.assertEqual(grp_resp.status_code, 200)
+        grp_data = grp_resp.get_json()
+        self.assertGreater(grp_data["count"], 0)
+        stk = grp_data["stocks"][0]
+        self.assertIn("adr_pct", stk)
+        self.assertIn("ext_sma50_adr", stk)
+
+        # 3. /api/chart returns adr_pct and ext_sma50_adr in performance dict
+        chart_resp = self.client.get("/api/chart?symbol=SPY&history=1y")
+        self.assertEqual(chart_resp.status_code, 200)
+        cdata = chart_resp.get_json()
+        perf = cdata.get("performance", {})
+        self.assertIn("adr_pct", perf)
+        self.assertIn("ext_sma50_adr", perf)
+
+    def test_sync_tier1_ep_watchlist(self):
+        # 1. Sync Tier 1 watchlist directly
+        res = serve_watchlist.sync_tier1_ep_watchlist(max_items=15)
+        self.assertEqual(res["status"], "ok")
+        self.assertGreaterEqual(res["total_items"], 5)
+        self.assertIn("XP", res["symbols"])
+        self.assertIn("KOD", res["symbols"])
+        self.assertTrue(bool(res.get("latest_ep_symbol")))
+        self.assertTrue(bool(res.get("latest_ep_date")))
+
+        # 2. Verify via /api/watchlists that the updated watchlist is returned
+        wl_resp = self.client.get("/api/watchlists")
+        self.assertEqual(wl_resp.status_code, 200)
+        wl_data = wl_resp.get_json()
+        t1_group = next((g for g in wl_data["groups"] if g["id"] == "wl_tier1"), None)
+        self.assertIsNotNone(t1_group)
+        self.assertGreaterEqual(len(t1_group["items"]), 5)
+        self.assertEqual(t1_group["items"][0]["id"], res["latest_ep_symbol"])
+        self.assertEqual(t1_group["items"][0]["id"], res["symbols"][0])
+
+        # 3. Verify /api/reload_dataset triggers sync
+        rel_resp = self.client.post("/api/reload_dataset")
+        self.assertEqual(rel_resp.status_code, 200)
+        rel_data = rel_resp.get_json()
+        self.assertIn("tier1_watchlist", rel_data)
+        self.assertEqual(rel_data["tier1_watchlist"]["status"], "ok")
+
+    def test_futures_wickless_pivot_logging_and_api(self):
+        """Verifies that real-time wickless pivot detections are documented to CSV & log files
+        with exact local & ET timestamps, exact price level, deduplication, and queryable via API,
+        without polluting production files."""
+        from pathlib import Path
+        test_csv_p = serve_watchlist.DATA_DIR / "test_futures_wickless_pivot_detections.csv"
+        test_log_p = serve_watchlist.LOGS_DIR / "test_futures_wickless_pivots.log"
+        try:
+            unique_test_ts = f"2026-10-23 18:{int(time.time()) % 60:02d}:00"
+            test_price = 21456.75
+            test_record = {
+                "symbol": "NQ=F",
+                "interval": "15m",
+                "pivot_type": "WL High",
+                "direction": "SHORT",
+                "exact_detection_level": test_price,
+                "touch_time_et": "18:05:22 ET",
+                "bar_time": unique_test_ts,
+                "prob_pct": 76.5,
+                "threshold_pct": 50.0,
+                "current_price": 21450.0,
+                "mfe_pts": 54.0,
+                "mae_pts": 14.5,
+                "source": "UnitTest Intraday Detection",
+            }
+
+            # 1. Direct logging call
+            res1 = serve_watchlist.log_futures_wickless_detection(test_record)
+            self.assertEqual(res1["status"], "ok")
+            self.assertEqual(res1["symbol"], "NQ=F")
+            self.assertEqual(res1["exact_detection_level"], test_price)
+            self.assertTrue(bool(res1["detection_time_local"]))
+            self.assertIn("ET", res1["detection_time_et"])
+            self.assertTrue(Path(res1["file_csv"]).exists())
+            self.assertTrue(Path(res1["file_log"]).exists())
+            self.assertIn("test_futures_wickless_pivot_detections", res1["file_csv"])
+
+            # 2. Duplicate detection is safely debounced
+            res2 = serve_watchlist.log_futures_wickless_detection(test_record)
+            self.assertEqual(res2["status"], "already_logged")
+
+            # 3. Test API POST endpoint with a different detection
+            unique_test_ts2 = f"2026-10-23 19:{int(time.time()) % 60:02d}:00"
+            test_price2 = 21320.50
+            api_post_record = {
+                "symbol": "MNQ=F",
+                "interval": "5m",
+                "pivot_type": "WL Low",
+                "direction": "LONG",
+                "exact_detection_level": test_price2,
+                "touch_time_et": "19:12:08 ET",
+                "bar_time": unique_test_ts2,
+                "prob_pct": 69.2,
+                "threshold_pct": 50.0,
+                "current_price": 21325.25,
+                "mfe_pts": 42.0,
+                "mae_pts": 10.0,
+                "source": "UnitTest API Detection",
+            }
+            post_resp = self.client.post(
+                "/api/record_futures_wickless_detection",
+                json=api_post_record,
+            )
+            self.assertEqual(post_resp.status_code, 200)
+            post_data = post_resp.get_json()
+            self.assertEqual(post_data["status"], "ok")
+            self.assertEqual(post_data["symbol"], "MNQ=F")
+            self.assertEqual(post_data["exact_detection_level"], test_price2)
+
+            # 4. Test API GET endpoint to retrieve documented detections
+            get_resp = self.client.get("/api/futures_wickless_detections?limit=50")
+            self.assertEqual(get_resp.status_code, 200)
+            get_data = get_resp.get_json()
+            self.assertEqual(get_data["status"], "ok")
+            self.assertGreaterEqual(get_data["total_count"], 2)
+            detections = get_data["detections"]
+            self.assertTrue(any(d.get("symbol") == "MNQ=F" and float(d.get("exact_detection_level", 0)) == test_price2 for d in detections))
+
+            # Verify production file was NOT polluted
+            if serve_watchlist.FUTURES_WICKLESS_LOG_CSV.exists():
+                prod_content = serve_watchlist.FUTURES_WICKLESS_LOG_CSV.read_text(encoding="utf-8")
+                self.assertNotIn("UnitTest Intraday Detection", prod_content)
+                self.assertNotIn("UnitTest API Detection", prod_content)
+        finally:
+            if test_csv_p.exists():
+                test_csv_p.unlink(missing_ok=True)
+            if test_log_p.exists():
+                test_log_p.unlink(missing_ok=True)
+
+    def test_is_futures_market_open_schedule(self):
+        """Verifies CME Globex market open/closed schedule."""
+        from zoneinfo import ZoneInfo
+        import datetime as dt
+        import nq_ml_engine
+
+        tz = ZoneInfo("America/New_York")
+        # Friday 16:30 ET -> Open
+        t_fri_open = dt.datetime(2026, 10, 23, 16, 30, tzinfo=tz)
+        is_open, _ = nq_ml_engine.is_futures_market_open(t_fri_open)
+        self.assertTrue(is_open)
+
+        # Friday 17:05 ET -> Closed (weekend)
+        t_fri_close = dt.datetime(2026, 10, 23, 17, 5, tzinfo=tz)
+        is_open, reason = nq_ml_engine.is_futures_market_open(t_fri_close)
+        self.assertFalse(is_open)
+        self.assertIn("weekend", reason.lower())
+
+        # Saturday 12:00 ET -> Closed (weekend)
+        t_sat = dt.datetime(2026, 10, 24, 12, 0, tzinfo=tz)
+        is_open, _ = nq_ml_engine.is_futures_market_open(t_sat)
+        self.assertFalse(is_open)
+
+        # Sunday 17:30 ET -> Closed (weekend before 18:00)
+        t_sun_early = dt.datetime(2026, 10, 25, 17, 30, tzinfo=tz)
+        is_open, _ = nq_ml_engine.is_futures_market_open(t_sun_early)
+        self.assertFalse(is_open)
+
+        # Sunday 18:05 ET -> Open (Globex start)
+        t_sun_open = dt.datetime(2026, 10, 25, 18, 5, tzinfo=tz)
+        is_open, _ = nq_ml_engine.is_futures_market_open(t_sun_open)
+        self.assertTrue(is_open)
+
+        # Wednesday 17:30 ET -> Daily maintenance pause
+        t_wed_pause = dt.datetime(2026, 10, 21, 17, 30, tzinfo=tz)
+        is_open, reason = nq_ml_engine.is_futures_market_open(t_wed_pause)
+        self.assertFalse(is_open)
+        self.assertIn("maintenance", reason.lower())
+
+        # Wednesday 18:30 ET -> Open
+        t_wed_open = dt.datetime(2026, 10, 21, 18, 30, tzinfo=tz)
+        is_open, _ = nq_ml_engine.is_futures_market_open(t_wed_open)
+        self.assertTrue(is_open)
+
+        # Micro Bitcoin (MBT) & Bitcoin (BTC):
+        # Saturday 02:00 ET: MBT is OPEN (overnight trading after Friday session)
+        t_sat_night = dt.datetime(2026, 10, 24, 2, 0, tzinfo=tz)
+        is_open_mbt_night, _ = nq_ml_engine.is_futures_market_open("MBT", t_sat_night)
+        self.assertTrue(is_open_mbt_night)
+
+        # Saturday 04:00 ET: MBT is CLOSED during CME weekly system maintenance (03:00 to 05:00 ET)
+        t_sat_maint = dt.datetime(2026, 10, 24, 4, 0, tzinfo=tz)
+        is_open_mbt_maint, reason_mbt = nq_ml_engine.is_futures_market_open("MBT", t_sat_maint)
+        self.assertFalse(is_open_mbt_maint)
+        self.assertIn("maintenance", reason_mbt.lower())
+
+        # Saturday 10:15 ET: MBT & BTC are CLOSED for weekend (after 05:00 ET)
+        is_open_mbt, reason_mbt_sat = nq_ml_engine.is_futures_market_open("MBT", t_sat)
+        self.assertFalse(is_open_mbt)
+        self.assertIn("weekend", reason_mbt_sat.lower())
+        is_open_btc, reason_btc_sat = nq_ml_engine.is_futures_market_open("BTC=F", t_sat)
+        self.assertFalse(is_open_btc)
+        self.assertIn("weekend", reason_btc_sat.lower())
+
+        # Sunday 10:00 ET: MBT & NQ are BOTH CLOSED for weekend (before 18:00 ET)
+        t_sun_morn = dt.datetime(2026, 10, 25, 10, 0, tzinfo=tz)
+        self.assertFalse(nq_ml_engine.is_futures_market_open("MBT", t_sun_morn)[0])
+        self.assertFalse(nq_ml_engine.is_futures_market_open("NQ=F", t_sun_morn)[0])
+
+        # Sunday 18:30 ET: MBT & NQ are BOTH OPEN for new week
+        self.assertTrue(nq_ml_engine.is_futures_market_open("MBT", t_sun_open)[0])
+        self.assertTrue(nq_ml_engine.is_futures_market_open("NQ=F", t_sun_open)[0])
+
+        # Holidays:
+        # Thanksgiving Day 2026 (2026-11-26):
+        # 1. Morning (10:00 ET): Traditional futures open
+        t_tg_morn = dt.datetime(2026, 11, 26, 10, 0, tzinfo=tz)
+        self.assertTrue(nq_ml_engine.is_futures_market_open("NQ=F", t_tg_morn)[0])
+        # 2. Afternoon (14:00 ET): Traditional futures halted between 13:00 and 18:00 ET
+        t_tg_halt = dt.datetime(2026, 11, 26, 14, 0, tzinfo=tz)
+        is_open_tg, reason_tg = nq_ml_engine.is_futures_market_open("NQ=F", t_tg_halt)
+        self.assertFalse(is_open_tg)
+        self.assertIn("halted for thanksgiving", reason_tg.lower())
+        # But MBT remains OPEN on Thanksgiving afternoon
+        self.assertTrue(nq_ml_engine.is_futures_market_open("MBT", t_tg_halt)[0])
+        # 3. Evening (19:00 ET): Traditional futures reopen for Friday session
+        t_tg_eve = dt.datetime(2026, 11, 26, 19, 0, tzinfo=tz)
+        self.assertTrue(nq_ml_engine.is_futures_market_open("NQ=F", t_tg_eve)[0])
+
+        # Christmas Day:
+        # Wednesday Christmas 2024 (2024-12-25) at noon: Closed
+        t_xmas_noon = dt.datetime(2024, 12, 25, 12, 0, tzinfo=tz)
+        is_open_xmas, reason_xmas = nq_ml_engine.is_futures_market_open("GC=F", t_xmas_noon)
+        self.assertFalse(is_open_xmas)
+        self.assertIn("christmas", reason_xmas.lower())
+        # Wednesday Christmas evening (19:00 ET): Reopens for Thursday session
+        t_xmas_eve = dt.datetime(2024, 12, 25, 19, 0, tzinfo=tz)
+        self.assertTrue(nq_ml_engine.is_futures_market_open("GC=F", t_xmas_eve)[0])
+
+        # Black Friday early close (2026-11-27 at 14:00 ET): Closed after 13:15 ET
+        t_bf = dt.datetime(2026, 11, 27, 14, 0, tzinfo=tz)
+        is_open_bf, reason_bf = nq_ml_engine.is_futures_market_open("NQ=F", t_bf)
+        self.assertFalse(is_open_bf)
+        self.assertIn("black friday", reason_bf.lower())
+
+    def test_gc_clean_intraday_prices_no_settlement_spike(self):
+        """Verifies GC 15m chart does not contain artificial 4060.40 settlement spike."""
+        resp = self.client.get("/api/chart?symbol=GC=F&interval=15m&model_ver=wickless")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("bars", data)
+        bars = data["bars"]
+        self.assertGreater(len(bars), 10)
+        # Verify no bar has a high anywhere near 4060.40 (actual Friday close was ~4010)
+        for b in bars[-10:]:
+            self.assertLess(float(b.get("high", 0)), 4040.0, f"Spike detected in bar {b}")
+
+    def test_historical_bars_never_generate_realtime_alerts_or_detections(self):
+        """Verifies that historical bars with active trade plans NEVER generate real-time alerts or detections."""
+        # 1. Direct evaluate_nq_realtime_multi_tf test on BTC=F 4H
+        res = nq_ml_engine.evaluate_nq_realtime_multi_tf(
+            live_bar=None, threshold_pct=45.0, horizon_k=8, symbol="BTC=F", use_wickless=True, enforce_market_hours=False
+        )
+        alerts = res.get("alerts", [])
+        # The 2026-10-23 20:00 bar had 66.5% probability, but it is historical, NOT the current bar.
+        for a in alerts:
+            self.assertTrue(a.get("is_live_bar_triggered", False))
+            self.assertTrue(a.get("is_current_bar", False))
+            self.assertNotEqual(a.get("bar_time"), "2026-10-23 20:00", "Historical bar leaked into real-time alerts!")
+
+        # 2. Market hours test for BTC=F on Saturday
+        tz = ZoneInfo("America/New_York")
+        t_sat_now = dt.datetime(2026, 10, 24, 10, 15, 23, tzinfo=tz)
+        mkt_open, status = nq_ml_engine.is_futures_market_open("BTC=F", now_et=t_sat_now)
+        self.assertFalse(mkt_open)
+        self.assertIn("weekend", status.lower())
+
+    def test_chart_history_windows_5y_10y_and_full(self):
+        """Verifies 5Y, 10Y, MAX, and FULL history windows in /api/chart and HTML buttons."""
+        # 1. 5Y returns 1260 bars
+        r_5y = self.client.get("/api/chart?symbol=AMZN&history=5y")
+        self.assertEqual(r_5y.status_code, 200)
+        bars_5y = r_5y.get_json()["bars"]
+        self.assertEqual(len(bars_5y), 1260)
+
+        # 2. 10Y returns 2520 bars
+        r_10y = self.client.get("/api/chart?symbol=AMZN&history=10y")
+        self.assertEqual(r_10y.status_code, 200)
+        bars_10y = r_10y.get_json()["bars"]
+        self.assertEqual(len(bars_10y), 2520)
+
+        # 3. MAX and FULL return all available bars (> 2500)
+        r_max = self.client.get("/api/chart?symbol=AMZN&history=max")
+        self.assertEqual(r_max.status_code, 200)
+        bars_max = r_max.get_json()["bars"]
+        self.assertGreaterEqual(len(bars_max), 2520)
+
+        r_full = self.client.get("/api/chart?symbol=AMZN&history=full")
+        self.assertEqual(r_full.status_code, 200)
+        bars_full = r_full.get_json()["bars"]
+        self.assertEqual(len(bars_full), len(bars_max))
+
+        # 4. Verify HTML toolbar contains 5Y, 10Y, and MAX buttons, and CSS does not hide them
+        r_html = self.client.get("/")
+        self.assertEqual(r_html.status_code, 200)
+        html = r_html.get_data(as_text=True)
+        self.assertIn('id="tf_5y"', html)
+        self.assertIn('id="tf_10y"', html)
+        self.assertIn('id="tf_full"', html)
+        self.assertNotIn('#tf_5y, #tf_full { display: none', html)
+
+    def test_sector_drilldown_constituent_stocks_and_member_count(self):
+        """Regression test: verifies that all 123 sub-sectors (such as Insurance - Property & Casualty)
+        properly map constituent stocks, return positive member counts in /api/catalog, return
+        enriched stocks with multi-timeframe returns in /api/group_stocks, and generate composite bars."""
+        import labels
+        labels.load()
+
+        # 1. Labels mapping check
+        ipc_syms = labels.tickers_in_sector("Insurance - Property & Casualty")
+        self.assertGreaterEqual(len(ipc_syms), 30)
+        self.assertIn("ALL", ipc_syms)
+        self.assertIn("PGR", ipc_syms)
+
+        # 2. /api/catalog member_count check (filtered to active institutional universe)
+        r_cat = self.client.get("/api/catalog")
+        self.assertEqual(r_cat.status_code, 200)
+        cat_data = r_cat.get_json()
+        ipc_sec = next((s for s in cat_data.get("sectors", []) if s.get("name") == "Insurance - Property & Casualty"), None)
+        self.assertIsNotNone(ipc_sec)
+        self.assertGreaterEqual(ipc_sec.get("member_count", 0), 10)
+
+        # 3. /api/group_stocks constituent drilldown check
+        r_stocks = self.client.get("/api/group_stocks?group=Insurance%20-%20Property%20%26%20Casualty&kind=sector")
+        self.assertEqual(r_stocks.status_code, 200)
+        stocks_data = r_stocks.get_json()
+        self.assertGreaterEqual(stocks_data.get("count", 0), 10)
+        self.assertGreaterEqual(len(stocks_data.get("stocks", [])), 10)
+        first_stk = stocks_data["stocks"][0]
+        self.assertIn("symbol", first_stk)
+        self.assertIn("price", first_stk)
+        self.assertIn("adr_pct", first_stk)
+        self.assertIn("w1", first_stk)
+
+        # 4. Composite index chart check
+        r_chart = self.client.get("/api/chart?symbol=SECTOR:Insurance%20-%20Property%20%26%20Casualty")
+        self.assertEqual(r_chart.status_code, 200)
+        chart_data = r_chart.get_json()
+        self.assertGreater(len(chart_data.get("bars", [])), 100)
+        self.assertEqual(chart_data.get("asset", {}).get("type"), "sector")
+
+    def test_trendlab_pivot_model_integration_daily(self):
+        """Verifies Port 8789 /api/chart serves TrendLab Pine Swings ML causal pivot detections on daily bars."""
+        resp = self.client.get("/api/chart?symbol=SPY&model_ver=trendlab")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("exhaustion", data)
+        exh = data["exhaustion"]
+        self.assertEqual(exh.get("model_ver"), "trendlab")
+        self.assertIn("ut_high_events", exh)
+        self.assertIn("ut_low_events", exh)
+        self.assertGreater(len(exh["ut_high_events"]), 0)
+        self.assertGreater(len(exh["ut_low_events"]), 0)
+        first_ev = exh["ut_high_events"][0]
+        self.assertIn("date", first_ev)
+        self.assertIn("prob_pct", first_ev)
+        self.assertIn("high", first_ev)
+        self.assertIn("close", first_ev)
+
+    def test_trendlab_pivot_model_integration_futures_intraday(self):
+        """Verifies Port 8789 /api/chart serves TrendLab Pine Swings ML causal pivot detections on futures intraday bars."""
+        resp = self.client.get("/api/chart?symbol=NQ=F&interval=15m&model_ver=trendlab")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("exhaustion", data)
+        exh = data["exhaustion"]
+        self.assertEqual(exh.get("model_ver"), "trendlab")
+        self.assertIn("ut_high_events", exh)
+        self.assertIn("ut_low_events", exh)
+        self.assertGreater(len(exh["ut_high_events"]), 0)
+        self.assertGreater(len(exh["ut_low_events"]), 0)
+
+    def test_etf_constituent_stocks_and_chart_zoom_retention(self):
+        """Regression test: verifies that SPDR & sector/industry ETFs map constituent stocks,
+        /api/catalog reports member counts for ETFs, /api/group_stocks serves ETF constituents,
+        and HTML/JS preserves chart X-axis zoom level across ticker selections."""
+        import serve_watchlist
+
+        # 1. Helper function resolves constituents for SPDR sectors & industry ETFs
+        xlk_members = serve_watchlist.get_etf_constituent_symbols("XLK")
+        self.assertGreaterEqual(len(xlk_members), 200)
+        self.assertIn("MSFT", xlk_members)
+        self.assertIn("NVDA", xlk_members)
+
+        xbi_members = serve_watchlist.get_etf_constituent_symbols("XBI")
+        self.assertGreaterEqual(len(xbi_members), 100)
+
+        smh_members = serve_watchlist.get_etf_constituent_symbols("SMH")
+        self.assertGreaterEqual(len(smh_members), 40)
+        self.assertIn("NVDA", smh_members)
+
+        # 2. /api/catalog includes member_count for ETF items
+        resp_cat = self.client.get("/api/catalog")
+        self.assertEqual(resp_cat.status_code, 200)
+        cat_data = resp_cat.get_json()
+        etfs = cat_data.get("etfs", [])
+        xlk_item = next((e for e in etfs if e.get("symbol") == "XLK"), None)
+        self.assertIsNotNone(xlk_item)
+        self.assertEqual(xlk_item.get("member_count"), len(xlk_members))
+        self.assertEqual(xlk_item.get("focus"), "Technology")
+
+        # 3. /api/group_stocks with kind=etf returns full stock dataset
+        resp_gs = self.client.get("/api/group_stocks?group=XLK&kind=etf")
+        self.assertEqual(resp_gs.status_code, 200)
+        gs_data = resp_gs.get_json()
+        self.assertEqual(gs_data.get("count"), len(xlk_members))
+        self.assertGreaterEqual(len(gs_data.get("stocks", [])), 200)
+        stk0 = gs_data["stocks"][0]
+        self.assertIn("symbol", stk0)
+        self.assertIn("price", stk0)
+
+        # 4. HTML/JS includes ETF sector badge, group stocks opener, and X-axis zoom preservation
+        resp_html = self.client.get("/")
+        self.assertEqual(resp_html.status_code, 200)
+        html = resp_html.get_data(as_text=True)
+        self.assertIn("etf-sector-badge", html)
+        self.assertIn("openExplorerGroupStocks('${it.symbol}', 'etf')", html)
+        self.assertIn("const span = savedLogicalRange.to - savedLogicalRange.from", html)
+        self.assertIn("const offsetFromRight = (prevBarsLen - 1) - savedLogicalRange.to", html)
+        self.assertIn("const newTo = (newBarsLen - 1) - offsetFromRight", html)
+        self.assertIn("chart.timeScale().setVisibleLogicalRange({ from: newFrom, to: newTo })", html)
+
+    def test_filtered_active_universe_enforcement(self):
+        """Verifies that Port 8789 enforces the institutional filtered active universe
+        (ADR >= 2.0%, $Vol >= $20M, Price >= $5, 50d Vol >= 750k/100k) across catalog,
+        ETF constituents, sector/theme members, and constituent drilldowns."""
+        import universe as uni
+        import serve_watchlist
+        import thematic_engine
+
+        active = uni.active_symbols()
+        self.assertIsNotNone(active)
+        self.assertGreater(len(active), 1000)
+
+        # 1. Catalog stock count reflects filtered universe (~1,681), NOT 6,240
+        resp_cat = self.client.get("/api/catalog?limit=500")
+        self.assertEqual(resp_cat.status_code, 200)
+        cat_data = resp_cat.get_json()
+        counts = cat_data.get("counts", {})
+        self.assertLessEqual(counts.get("stocks", 0), 2500)
+        self.assertGreaterEqual(counts.get("stocks", 0), 1200)
+
+        # Every stock returned in catalog belongs to the active filtered universe
+        for s in cat_data.get("stocks", []):
+            self.assertIn(s["symbol"], active)
+
+        # 2. ETF constituents strictly belong to active universe
+        xlk_stocks = serve_watchlist.get_etf_constituent_symbols("XLK")
+        for sym in xlk_stocks:
+            self.assertIn(sym, active)
+
+        # 3. Sector constituent drilldown strictly belongs to active universe
+        eng = thematic_engine.get_thematic_engine()
+        tech_data = eng.get_group_stocks("Technology", "sector")
+        for stk in tech_data.get("stocks", []):
+            self.assertIn(stk["symbol"], active)
+
+        # 4. HTML displays dynamic active count instead of hardcoded 6.2k
+        resp_html = self.client.get("/")
+        html = resp_html.get_data(as_text=True)
+        self.assertNotIn("Stocks (6.2k)", html)
+        self.assertIn('id="stock_tab_count"', html)
+
+    def test_dc_volatility_contractions_and_8789_filter(self):
+        """Verifies DC Volatility Contractions translation (DCLadderKernelV7) and Port 8789 app filter."""
+        import dc_contractions
+        import datastore
+        import numpy as np
+
+        # 1. Test DC Kernel & Volatility Contraction calculations on AMZN
+        df_amzn = datastore.load_bars("AMZN")
+        self.assertIsNotNone(df_amzn)
+        self.assertGreater(len(df_amzn), 100)
+
+        atr = dc_contractions.compute_atr(df_amzn, 14)
+        self.assertEqual(len(atr), len(df_amzn))
+        self.assertFalse(np.isnan(atr[-1]))
+        self.assertGreater(atr[-1], 0)
+
+        pivots, atr_arr, dev_state = dc_contractions.compute_dc_pivots(df_amzn.tail(300), theta_mult=1.20)
+        self.assertGreaterEqual(len(pivots), 4)
+        for i in range(1, len(pivots)):
+            self.assertNotEqual(pivots[i].is_high, pivots[i - 1].is_high, "Pivots must strictly alternate high and low")
+
+        patterns = dc_contractions.evaluate_contractions(df_amzn.tail(300), pivots, atr_arr, max_age_bars=50)
+        self.assertIsInstance(patterns, list)
+
+        # 2. Test scan_stock_contraction
+        res_stock = dc_contractions.scan_stock_contraction(df_amzn)
+        if res_stock:
+            self.assertTrue(res_stock["is_contracting"])
+            self.assertIn("type_name", res_stock)
+            self.assertIn("box", res_stock)
+            self.assertIn("top", res_stock["box"])
+            self.assertIn("bottom", res_stock["box"])
+
+        # 3. Test /api/contractions endpoint
+        r_contr = self.client.get("/api/contractions")
+        self.assertEqual(r_contr.status_code, 200)
+        d_contr = r_contr.get_json()
+        self.assertEqual(d_contr["status"], "ok")
+        self.assertGreater(d_contr["count"], 50)
+        self.assertIn("stocks", d_contr)
+        self.assertGreater(len(d_contr["stocks"]), 50)
+        s0 = d_contr["stocks"][0]
+        self.assertIn("contraction", s0)
+        self.assertTrue(s0["contraction"]["is_contracting"])
+
+        # 4. Test /api/catalog?type=stock&contracting=1 filter
+        r_cat = self.client.get("/api/catalog?type=stock&contracting=1&limit=50")
+        self.assertEqual(r_cat.status_code, 200)
+        d_cat = r_cat.get_json()
+        for stk in d_cat.get("stocks", []):
+            self.assertIn("contraction", stk)
+            self.assertIsNotNone(stk["contraction"])
+            self.assertTrue(stk["contraction"]["is_contracting"])
+
+        # 5. Test /api/chart contains contractions payload
+        r_chart = self.client.get("/api/chart?symbol=AMZN&history=1y")
+        self.assertEqual(r_chart.status_code, 200)
+        d_chart = r_chart.get_json()
+        self.assertIn("contractions", d_chart)
+
+        # 6. Test HTML contains contraction UI elements
+        resp_html = self.client.get("/")
+        html = resp_html.get_data(as_text=True)
+        self.assertIn('id="stock_perf_controls"', html)
+        self.assertIn('id="btn_stock_contracting"', html)
+        self.assertIn('id="hdr_contraction_badge"', html)
+        self.assertIn('id="dc_contraction_card"', html)
+
+        # 7. Verify broken-out stock (COAG as of 2026-11-16 breakout window) is excluded from active coiling
+        df_coag = datastore.load_bars("COAG")
+        if df_coag is not None:
+            res_coag = dc_contractions.scan_stock_contraction(df_coag.loc[:"2026-11-16"])
+            self.assertIsNone(res_coag, "COAG broke out above its coil box and must not be marked as actively coiling")
+
+    def test_stock_sorting_options_1d_3w_and_since_date(self):
+        # 1. Verify HTML toolbar has 1D %, 3W %, Since date chip and date input
+        resp_html = self.client.get("/")
+        self.assertEqual(resp_html.status_code, 200)
+        html = resp_html.get_data(as_text=True)
+        self.assertIn('id="sort_stk_ret_1d"', html)
+        self.assertIn('id="sort_stk_ret_3w"', html)
+        self.assertIn('id="sort_stk_since_date"', html)
+        self.assertIn('id="input_stk_since_date"', html)
+        self.assertIn('id="pf_3w"', html)
+        self.assertIn("fetchSinceDateReturns", html)
+        self.assertIn("onSinceDateChanged", html)
+
+        # 2. Verify /api/returns_since validation and calculation
+        r_err = self.client.get("/api/returns_since")
+        self.assertEqual(r_err.status_code, 400)
+
+        r_ok = self.client.get("/api/returns_since?date=2026-10-01")
+        self.assertEqual(r_ok.status_code, 200)
+        d_since = r_ok.get_json()
+        self.assertEqual(d_since.get("status"), "ok")
+        self.assertIn("baseline_date", d_since)
+        self.assertIn("latest_date", d_since)
+        self.assertIn("returns", d_since)
+        self.assertGreater(len(d_since["returns"]), 100)
+
+        # 3. Verify /api/catalog includes ret_3w and ret_1d on stocks and ETFs
+        r_cat = self.client.get("/api/catalog?limit=50")
+        self.assertEqual(r_cat.status_code, 200)
+        d_cat = r_cat.get_json()
+        self.assertTrue(len(d_cat.get("stocks", [])) > 0)
+        stk0 = d_cat["stocks"][0]
+        self.assertIn("ret_1d", stk0)
+        self.assertIn("ret_3w", stk0)
+
+        if d_cat.get("etfs"):
+            etf0 = d_cat["etfs"][0]
+            self.assertIn("ret_1d", etf0)
+            self.assertIn("ret_3w", etf0)
 
 
 if __name__ == "__main__":

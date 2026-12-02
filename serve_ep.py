@@ -2061,12 +2061,20 @@ document.addEventListener('keydown', (e) => {
       toggleChartFullscreen();
     }
   }
-  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'j' || e.key === 'k' || e.key === ' ') && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
     const ws = document.querySelector('.workspace');
-    if (ws && ws.classList.contains('fullscreen-chart-mode')) {
+    const isFs = ws && ws.classList.contains('fullscreen-chart-mode');
+    if (e.key === 'ArrowDown' || e.key === 'j' || e.key === ' ' || (isFs && e.key === 'ArrowRight')) {
       e.preventDefault();
-      stepFilteredStock(e.key === 'ArrowRight' ? 1 : -1);
+      stepFilteredStock(1);
+      const sel = document.querySelector('tbody tr.selected');
+      if (sel) sel.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp' || e.key === 'k' || (isFs && e.key === 'ArrowLeft')) {
+      e.preventDefault();
+      stepFilteredStock(-1);
+      const sel = document.querySelector('tbody tr.selected');
+      if (sel) sel.scrollIntoView({ block: 'nearest' });
     }
   }
 });
@@ -4060,7 +4068,9 @@ function loadChart(ev) {
       let evIdx = (data.event_index != null) ? data.event_index : data.bars.findIndex(b => b.time === ev.date);
       if (evIdx < 0) evIdx = data.bars.length - 1;
       const fromIdx = Math.max(0, evIdx - 35);
-      const toIdx = Math.min(data.bars.length - 1, evIdx + 110);
+      const rawTo = Math.min(data.bars.length - 1, evIdx + 110);
+      const toIdx = rawTo >= data.bars.length - 1 ? (data.bars.length - 1 + 14) : rawTo;
+      chart.timeScale().applyOptions({ rightOffset: 14 });
       chart.timeScale().setVisibleLogicalRange({ from: fromIdx, to: toIdx });
     }
     requestAnimationFrame(() => {

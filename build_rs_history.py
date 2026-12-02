@@ -16,6 +16,7 @@ Output:
       raw_rs        float32
       ret_1d        float32
       ret_1w        float32
+      ret_3w        float32
       ret_1m        float32
       ret_3m        float32
       ret_6m        float32
@@ -123,6 +124,7 @@ def compute_rs_matrices(symbols: List[str], dates: pd.DatetimeIndex) -> Dict[str
     # Returns
     r_1d = (df_c / df_c.shift(1) - 1.0) * 100.0
     r_1w = (df_c / df_c.shift(5) - 1.0) * 100.0
+    r_3w = (df_c / df_c.shift(15) - 1.0) * 100.0
     r_1m = (df_c / df_c.shift(21) - 1.0) * 100.0
     r_3m = (df_c / df_c.shift(63) - 1.0) * 100.0
     r_6m = (df_c / df_c.shift(126) - 1.0) * 100.0
@@ -175,6 +177,7 @@ def compute_rs_matrices(symbols: List[str], dates: pd.DatetimeIndex) -> Dict[str
         "raw_rs": raw_rs,
         "ret_1d": r_1d,
         "ret_1w": r_1w,
+        "ret_3w": r_3w,
         "ret_1m": r_1m,
         "ret_3m": r_3m,
         "ret_6m": r_6m,
@@ -204,7 +207,14 @@ def build(since: Optional[str] = None, start: str = START_DEFAULT) -> None:
     names_map, etf_map = _load_universe_metadata()
     labels.load()
 
-    all_symbols = datastore.list_symbols()
+    import universe as uni
+    active_set = uni.active_symbols()
+    if active_set:
+        all_symbols = sorted(s for s in datastore.list_symbols() if s in active_set and not uni.is_future(s))
+        print(f"Filtered to institutional active universe: {len(all_symbols)} symbols (excluding non-universe / futures).", flush=True)
+    else:
+        all_symbols = [s for s in datastore.list_symbols() if not uni.is_future(s)]
+
     spy = datastore.load_bars("SPY")
     if spy is None:
         raise RuntimeError("SPY bars not found in datastore")
@@ -273,6 +283,7 @@ def build(since: Optional[str] = None, start: str = START_DEFAULT) -> None:
                 "raw_rs": sub_raw.round(2),
                 "ret_1d": matrices["ret_1d"].loc[dt, active_syms].astype("float32").round(2),
                 "ret_1w": matrices["ret_1w"].loc[dt, active_syms].astype("float32").round(2),
+                "ret_3w": matrices["ret_3w"].loc[dt, active_syms].astype("float32").round(2),
                 "ret_1m": matrices["ret_1m"].loc[dt, active_syms].astype("float32").round(2),
                 "ret_3m": matrices["ret_3m"].loc[dt, active_syms].astype("float32").round(2),
                 "ret_6m": matrices["ret_6m"].loc[dt, active_syms].astype("float32").round(2),

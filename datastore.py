@@ -21,8 +21,36 @@ import pandas as pd
 import config
 import universe as uni
 
+
+def ensure_maxfiles():
+    """Ensure sufficient file descriptors on macOS (raising from default 256 to 65536)."""
+    try:
+        import resource as _resource
+        soft, hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
+        want = 65536 if hard == _resource.RLIM_INFINITY else min(65536, hard)
+        if soft < want:
+            _resource.setrlimit(_resource.RLIMIT_NOFILE, (want, hard))
+    except Exception:
+        pass
+
+
+ensure_maxfiles()
+
+
+def configure_yfinance_safe():
+    """Configures thread-safe, SQLite-free dummy caches for yfinance to prevent file lock corruption."""
+    try:
+        import yfinance.cache as yc
+        yc._TzCacheManager._tz_cache = yc._TzCacheDummy()
+        yc._CookieCacheManager._Cookie_cache = yc._CookieCacheDummy()
+        yc._ISINCacheManager._isin_cache = yc._ISINCacheDummy()
+    except Exception:
+        pass
+
+
 try:
     import yfinance as yf
+    configure_yfinance_safe()
 except ImportError:  # pragma: no cover
     yf = None
 
@@ -573,10 +601,12 @@ def repair_tiingo_5m(sym: str) -> bool:
 
 def _download_batch(symbols: list[str], start: dt.date, end: dt.date | None = None) -> dict:
     """One multi-ticker yfinance call -> {symbol: df}."""
+    ensure_maxfiles()
+    configure_yfinance_safe()
     out = {}
     data = yf.download(
         tickers=" ".join(symbols), start=str(start), end=str(end) if end else None,
-        group_by="ticker", auto_adjust=True, threads=True, progress=False,
+        group_by="ticker", auto_adjust=True, threads=min(20, len(symbols)), progress=False,
     )
     if data is None or data.empty:
         return out
@@ -644,6 +674,10 @@ def app_critical_etfs() -> set[str]:
         "XLK", "XLV", "XLF", "XLE", "XLI", "XLY", "XLP", "XLC", "XLB", "XLRE", "XLU",
         "XBI", "XOP", "XME", "XAR", "XHB", "XRT", "KRE", "KBE", "XSD", "XSW", "XHE", "XPH", "XES",
         "SMH", "SOXX", "IGV", "IBB", "ARKK", "ITA", "ITB", "TAN", "URA", "GDX", "SIL", "COPX", "OIH", "HACK", "BOTZ",
+        # Institutional Sub-Industry & Thematic ETFs
+        "IGF", "PHO", "USO", "FCG", "WCLD", "IHI", "BUG", "TLT", "CLOU", "IHF", "PBJ", "XHS", "SCHH",
+        "IBUY", "KIE", "PPH", "PEJ", "BETZ", "IPAY", "EWZ", "SHLD", "PBE", "CIBR", "ILF", "AMLP", "FFTY",
+        "GENZ", "KCE", "UFO", "MOO", "ARKG", "IYT",
     }
     try:
         import build_labels
@@ -659,11 +693,35 @@ def app_critical_etfs() -> set[str]:
     return etfs
 
 
+MEGA_CAP_LEADERS: set[str] = {
+    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "GOOG", "META", "TSLA", "AVGO", "BRK-B",
+    "JPM", "LLY", "V", "UNH", "XOM", "MA", "COST", "HD", "PG", "NFLX", "AMD", "CRM", "DELL", "HPE",
+}
+
+
+def user_watchlist_symbols() -> set[str]:
+    """Extracts all active user-curated watchlist symbols so they never go stale."""
+    wl_path = config.DATA_DIR / "user_watchlists.json"
+    syms: set[str] = set()
+    if wl_path.exists():
+        try:
+            with open(wl_path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            for g in d.get("groups", []):
+                for it in g.get("items", []):
+                    s = str(it.get("id", "")).upper().strip()
+                    if s:
+                        syms.add(s)
+        except Exception:
+            pass
+    return syms
+
+
 def update_daily(full: bool = False) -> None:
     """Fetch the missing tail for the cached tickers. Normal/daily use (full=False) updates the active
     universe PLUS the app-critical ETFs (app_critical_etfs — always covered so theme/rotation reads
-    never go stale). The full refresh (full=True) updates every universe and cached name so all
-    symbols across all apps remain up to date."""
+    never go stale), mega-cap benchmark leaders, and all user watchlists. The full refresh (full=True)
+    updates every universe and cached name so all symbols across all apps remain up to date."""
     if yf is None:
         raise SystemExit("pip install yfinance")
     config.BARS_DIR.mkdir(parents=True, exist_ok=True)
@@ -677,12 +735,8 @@ def update_daily(full: bool = False) -> None:
                 symbols.append(s)
                 existing_syms.add(s)
     app_etfs = app_critical_etfs()
-    # ALWAYS-COVER set: structural ETFs + the =F futures. Futures are yfinance dailies (uni.FUTURES) but
-    # were covered ONLY by the weekly full=True run (app_critical_etfs excludes them as "separate store"
-    # — true for their intraday 5m base, NOT for the daily store data/bars/ that FRAMES + charts read).
-    # A missed/failed weekly run left every future's daily chart ~26 days stale (Amir 2026-07-28); pull
-    # them every daily run like the ETFs. Daily-only — the intraday futures store stays on its own path.
-    always = app_etfs | uni.FUTURES_SYMBOLS
+    # ALWAYS-COVER set: structural ETFs + the =F futures + mega-cap leaders + user watchlists.
+    always = app_etfs | uni.FUTURES_SYMBOLS | MEGA_CAP_LEADERS | user_watchlist_symbols()
     if not full:
         active = uni.active_symbols()                  # daily: the active (liquid) universe ...
         if active is not None:
@@ -759,6 +813,11 @@ def update_daily(full: bool = False) -> None:
             batch = cohort_syms[i:i + config.BATCH_SIZE]
             try:
                 got = _download_batch(batch, start, end)
+                if len(got) < len(batch) and len(batch) > 1:
+                    missing = [s for s in batch if s not in got]
+                    if missing and len(missing) <= 25:
+                        retry_got = _download_batch(missing, start, end)
+                        got.update(retry_got)
             except Exception as e:
                 print(f"  batch {i}: {e} — skipping this run")
                 continue

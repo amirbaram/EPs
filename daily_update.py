@@ -39,6 +39,9 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import datastore
+datastore.ensure_maxfiles()
+
 import config
 import datastore
 import trading_calendar
@@ -46,15 +49,25 @@ import update_rs_database
 import update_qm_database
 import scripts.update_ep_dataset as ep_updater
 import sim_optimized_ep_strategy
+import build_perf_history
+import thematic_engine
+import serve_watchlist
 
 PID_FILE = ROOT / "data" / "daily_updater.pid"
 LOG_FILE = ROOT / "logs" / "daily_update.log"
 TARGET_SERVERS = [
+    (8780, "Daily Setup Scanner & Point-in-Time Backtester"),
     (8782, "Historical EP Review & Strategy Backtester"),
+    (8783, "EP Live Follow-Through Tracker"),
     (8785, "QM Setup & EP Cross-Reference Explorer"),
     (8786, "Institutional RS Universe Explorer"),
     (8787, "Optimized EP Strategy Explorer"),
     (8789, "Universal Chart Viewer, Ratio Analyzer & Watchlist Studio"),
+    (8790, "ML Pivot Ground-Truth Inspector & Training Data Explorer"),
+    (8791, "LBR & Shannon Quantitative Screener & Playbook Studio"),
+    (8792, "Martin Luk 5-Layer Stock Selection & Watchlist Studio"),
+    (8793, "Quantitative Trend, ATH & EMA Alignment Screener"),
+    (8794, "Theme & Industry TradingView Watchlist Exporter"),
 ]
 PIVOT_MODEL_PATHS = [
     ROOT / "data" / "models" / "uptrend_pivot_high_classifier.pkl",
@@ -102,7 +115,7 @@ def reload_server(port: int, app_name: str) -> Dict[str, Any]:
     url = f"http://127.0.0.1:{port}/api/reload_dataset"
     try:
         req = urllib.request.Request(url, method="POST")
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=45) as resp:
             if resp.status == 200:
                 raw = resp.read().decode("utf-8")
                 try:
@@ -189,6 +202,24 @@ def get_dataset_timestamps() -> Dict[str, Any]:
         oldest_mtime = min(p.stat().st_mtime for p in PIVOT_MODEL_PATHS)
         pivot_models_latest = dt.datetime.fromtimestamp(oldest_mtime).strftime("%Y-%m-%d %H:%M")
 
+    t1_latest = None
+    t1_count = 0
+    wl_path = ROOT / "data" / "user_watchlists.json"
+    if wl_path.exists():
+        try:
+            with open(wl_path, "r", encoding="utf-8") as f:
+                wl_data = json.load(f)
+            for g in wl_data.get("groups", []):
+                if g.get("id") == "wl_tier1" or "tier 1" in str(g.get("name", "")).lower():
+                    t1_items = g.get("items", [])
+                    t1_count = len(t1_items)
+                    if t1_items:
+                        first = t1_items[0]
+                        t1_latest = f"{first.get('id')} ({first.get('notes', '')})"
+                    break
+        except Exception:
+            pass
+
     return {
         "spy_bars_latest": spy_latest,
         "rsp_bars_latest": rsp_latest,
@@ -202,6 +233,8 @@ def get_dataset_timestamps() -> Dict[str, Any]:
         "opt_strategy_count": opt_count,
         "pivot_models_ready": f"{pivot_models_ready}/{len(PIVOT_MODEL_PATHS)}",
         "pivot_models_latest": pivot_models_latest,
+        "tier1_watchlist_count": t1_count,
+        "tier1_watchlist_latest": t1_latest,
     }
 
 
@@ -224,8 +257,25 @@ def run_pipeline(
         "success": False,
     }
 
+    # Inter-process lock to prevent duplicate concurrent runs
+    lock_path = ROOT / "data" / "daily_update.lock"
+    lock_file = None
+    try:
+        import fcntl
+        lock_file = open(lock_path, "w")
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, IOError):
+        logger.warning("⚠️ Another daily update pipeline run is currently in progress. Skipping duplicate concurrent run.")
+        summary["error"] = "locked"
+        return summary
+
+    try:
+        datastore.configure_yfinance_safe()
+    except Exception:
+        pass
+
     # STEP 1: Download latest EOD daily bars across ALL universe & ETF tickers
-    logger.info(f"▶ STEP 1/7: Downloading incremental daily bars from yfinance (full_universe={full_bars})...")
+    logger.info(f"▶ STEP 1/9: Downloading incremental daily bars from yfinance (full_universe={full_bars})...")
     t0 = time.time()
     try:
         if not skip_download:
@@ -240,7 +290,7 @@ def run_pipeline(
         summary["steps"]["bars_download"] = {"status": "error", "error": str(e)}
 
     # STEP 2: Update Institutional RS Database
-    logger.info("▶ STEP 2/7: Synchronizing Institutional RS Database (Port 8786)...")
+    logger.info("▶ STEP 2/9: Synchronizing Institutional RS Database (Port 8786)...")
     t0 = time.time()
     try:
         rs_updated = update_rs_database.update_database(force=force)
@@ -254,7 +304,7 @@ def run_pipeline(
         summary["steps"]["rs_database"] = {"status": "error", "error": str(e)}
 
     # STEP 3: Update EP Historical Study Dataset (Port 8782)
-    logger.info("▶ STEP 3/7: Scanning fresh EPs, V2 conviction models & simulations (Port 8782)...")
+    logger.info("▶ STEP 3/9: Scanning fresh EPs, V2 conviction models & simulations (Port 8782)...")
     t0 = time.time()
     try:
         ep_updater.update_pipeline(skip_download=True, full_download=False, dry_run=False)
@@ -265,7 +315,7 @@ def run_pipeline(
         summary["steps"]["ep_study"] = {"status": "error", "error": str(e)}
 
     # STEP 4: Update QM Setups Database & EP Cross-References (Port 8785)
-    logger.info("▶ STEP 4/7: Mining QM Setups & cross-referencing EP igniters (Port 8785)...")
+    logger.info("▶ STEP 4/9: Mining QM Setups & cross-referencing EP igniters (Port 8785)...")
     t0 = time.time()
     try:
         qm_updated = update_qm_database.run_update(force=force)
@@ -279,7 +329,7 @@ def run_pipeline(
         summary["steps"]["qm_setups"] = {"status": "error", "error": str(e)}
 
     # STEP 5: Update Optimized EP Strategy Dataset (Port 8787)
-    logger.info("▶ STEP 5/7: Synchronizing Optimized EP Strategy dataset (Port 8787)...")
+    logger.info("▶ STEP 5/9: Synchronizing Optimized EP Strategy dataset (Port 8787)...")
     t0 = time.time()
     try:
         sim_optimized_ep_strategy.run_optimization()
@@ -292,8 +342,24 @@ def run_pipeline(
         logger.error(f"❌ Error updating Optimized EP Strategy: {e}")
         summary["steps"]["optimized_ep_strategy"] = {"status": "error", "error": str(e)}
 
-    # STEP 6: Verify / Retrain the 4 Structural Swing-Pivot ML Models (Port 8789)
-    logger.info("▶ STEP 6/7: Verifying 4 Structural Swing-Pivot ML Models (Port 8789)...")
+    # STEP 6: Update Sector & Thematic Momentum Engine (Port 8783)
+    logger.info("▶ STEP 6/9: Updating Sector & Thematic Momentum Engine (Port 8783)...")
+    t0 = time.time()
+    try:
+        cutoff_date = (dt.datetime.now() - dt.timedelta(days=45)).strftime("%Y-%m-%d")
+        build_perf_history.build(since=cutoff_date)
+        thematic_engine.get_thematic_engine(force_rebuild=True)
+        summary["steps"]["thematic_engine"] = {
+            "status": "ok",
+            "duration_s": round(time.time() - t0, 1),
+        }
+        logger.info(f"✅ Thematic Momentum Engine updated in {time.time() - t0:.1f}s.")
+    except Exception as e:
+        logger.error(f"❌ Error updating Thematic Momentum Engine: {e}")
+        summary["steps"]["thematic_engine"] = {"status": "error", "error": str(e)}
+
+    # STEP 7: Verify / Retrain the 4 Structural Swing-Pivot ML Models (Port 8789)
+    logger.info("▶ STEP 7/9: Verifying Structural Swing-Pivot ML Models (Port 8789)...")
     t0 = time.time()
     try:
         pm_res = update_pivot_models_if_needed(force=retrain_models)
@@ -303,8 +369,45 @@ def run_pipeline(
         logger.error(f"❌ Error verifying/updating Structural Pivot Models: {e}")
         summary["steps"]["pivot_models"] = {"status": "error", "error": str(e)}
 
-    # STEP 7: Hot-reload active servers across all 5 ports
-    logger.info("▶ STEP 7/7: Notifying live dashboard applications (8782, 8785, 8786, 8787, 8789)...")
+    # STEP 8: Synchronize Tier 1 EP Focus Watchlist (Port 8789)
+    logger.info("▶ STEP 8/9: Synchronizing 8789 Tier 1 EP Focus Watchlist with latest EPs...")
+    t0 = time.time()
+    try:
+        wl_res = serve_watchlist.sync_tier1_ep_watchlist(max_items=20)
+        wl_res["duration_s"] = round(time.time() - t0, 1)
+        summary["steps"]["tier1_watchlist"] = wl_res
+        logger.info(
+            f"✅ Tier 1 EP Focus Watchlist updated: {wl_res.get('total_items', 0)} stocks "
+            f"(added: {wl_res.get('new_items_added', 0)}, latest: {wl_res.get('latest_ep_symbol')} on {wl_res.get('latest_ep_date')})."
+        )
+    except Exception as e:
+        logger.error(f"❌ Error synchronizing Tier 1 EP Focus Watchlist: {e}")
+        summary["steps"]["tier1_watchlist"] = {"status": "error", "error": str(e)}
+
+    # STEP 8b: Generate & Export Martin Luk Watchlists (Port 8789 / TradingView Exports)
+    logger.info("▶ STEP 8b: Generating Martin Luk Watchlists (Lead, Mediocre, Lag, Potent, Long/Short)...")
+    t0 = time.time()
+    try:
+        import build_luk_watchlists
+        luk_res = build_luk_watchlists.run_luk_pipeline()
+        luk_duration = round(time.time() - t0, 1)
+        summary["steps"]["martin_luk_watchlists"] = {
+            "status": "ok",
+            "duration_s": luk_duration,
+            "counts": luk_res.get("counts", {}),
+            "market_regime": luk_res.get("market_regime", {}),
+        }
+        logger.info(
+            f"✅ Martin Luk Watchlists updated in {luk_duration}s: "
+            f"Long: {luk_res['counts'].get('consider_long', 0)}, Short: {luk_res['counts'].get('consider_short', 0)}, "
+            f"Regime: {luk_res['market_regime'].get('regime')} ({luk_res['market_regime'].get('breadth_ratio')}%)"
+        )
+    except Exception as e:
+        logger.error(f"❌ Error generating Martin Luk Watchlists: {e}")
+        summary["steps"]["martin_luk_watchlists"] = {"status": "error", "error": str(e)}
+
+    # STEP 9: Hot-reload active servers across all 8 ports
+    logger.info("▶ STEP 9/9: Notifying live dashboard applications (8780, 8782, 8783, 8785, 8786, 8787, 8789, 8790)...")
     for port, app_name in TARGET_SERVERS:
         summary["server_reloads"][str(port)] = reload_server(port, app_name)
 
@@ -315,6 +418,13 @@ def run_pipeline(
     logger.info("══════════════════════════════════════════════════════════════════════════════")
     logger.info(f"🎉 DAILY RETRIEVAL & UPDATE PIPELINE COMPLETED IN {elapsed_total}s")
     logger.info("══════════════════════════════════════════════════════════════════════════════")
+    if lock_file is not None:
+        try:
+            import fcntl
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            lock_file.close()
+        except Exception:
+            pass
     return summary
 
 
@@ -495,12 +605,24 @@ def main():
     parser.add_argument("--active-only", action="store_true", help="Update only active liquid subset instead of full universe")
     parser.add_argument("--retrain-models", action="store_true", help="Force retrain of the 4 structural swing-pivot ML models")
     parser.add_argument("--force", action="store_true", help="Force recalculation across all databases")
+    parser.add_argument("--sync-tier1", action="store_true", help="Synchronize the 8789 app's Tier 1 EP focus watchlist immediately and exit")
     args = parser.parse_args()
     use_full_bars = not args.active_only
 
     if args.stop:
         success = stop_daemon()
         sys.exit(0 if success else 1)
+
+    if args.sync_tier1:
+        setup_logger(log_to_stdout=True)
+        res = serve_watchlist.sync_tier1_ep_watchlist(max_items=20)
+        logger.info(
+            f"✅ Tier 1 EP Focus Watchlist synchronized: {res.get('total_items', 0)} stocks "
+            f"(added: {res.get('new_items_added', 0)}, updated: {res.get('existing_items_updated', 0)}, "
+            f"latest: {res.get('latest_ep_symbol')} on {res.get('latest_ep_date')})."
+        )
+        reload_server(8789, "Universal Chart Viewer & Watchlist Studio")
+        sys.exit(0)
 
     if args.status or args.check:
         running, pid = is_daemon_running()
@@ -521,6 +643,7 @@ def main():
         print(f"  • Port 8782 (EP)   : {ts['ep_study_latest'] or 'None'} ({ts['ep_events_count']:,} total events)")
         print(f"  • Port 8785 (QM)   : {ts['qm_setups_latest'] or 'None'} ({ts['qm_setups_count']:,} total setups)")
         print(f"  • Port 8789 (ML)   : {ts['pivot_models_ready']} Pivot Models ({ts['pivot_models_latest'] or 'None'})")
+        print(f"  • Port 8789 (Tier 1 WL): {ts['tier1_watchlist_count']} stocks (latest: {ts['tier1_watchlist_latest'] or 'None'})")
         print("══════════════════════════════════════════════════════════════════════════════")
         sys.exit(0)
 

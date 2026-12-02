@@ -29,6 +29,11 @@ CURATED_ETFS = {
     "AIQ", "BBH", "BLOK", "CIBR", "CLOU", "COPX", "DRAM", "DRIV", "ESPO", "FDN",
     "IBUY", "IHI", "IXC", "MOO", "MSOS", "NLR", "PBW", "PPH", "QTUM", "WGMI",
     "SOCL", "SIL", "FFTY",     # theme-tracker parity (Social Media / Silver Miners / Growth)
+    # institutional industry & thematic groups
+    "AMLP", "BETZ", "BTF", "BUG", "EWZ", "FCG", "FOTO", "GENZ", "IDNA", "IDRV",
+    "IGF", "IHF", "ILF", "IPAY", "KCE", "KIE", "PBE", "PBJ", "PEJ", "PHO",
+    "RSP", "SCHH", "SHLD", "TLT", "UFO", "USO", "WCLD", "XES", "XHE", "XHS",
+    "XPH", "XSD", "XSW",
 }
 
 # Continuous futures (yfinance `=F`) for macro / index / commodity context. Kept in the universe

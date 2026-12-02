@@ -383,6 +383,8 @@ def main() -> None:
 
         # Target universe: Common stocks with bar files + all EP symbols with bars
         candidate_syms = sorted(common.intersection(bar_syms).union(ep_syms.intersection(bar_syms)))
+        # Exclude futures and indices from equity QM mining
+        candidate_syms = [s for s in candidate_syms if not uni.is_future(s) and not s.startswith("^") and not uni.is_index(s)]
 
         # Filter out negligible files (< 15KB)
         sym_list = []
@@ -409,7 +411,17 @@ def main() -> None:
     with ProcessPoolExecutor(max_workers=args.workers, max_tasks_per_child=50, initializer=_init_worker, initargs=(ep_map,)) as ex:
         for i in range(0, total, chunk_size):
             chunk = sym_list[i : i + chunk_size]
-            results = list(ex.map(scan_single_symbol, chunk))
+            try:
+                results = list(ex.map(scan_single_symbol, chunk, timeout=120))
+            except Exception as exc:
+                sys.stdout.write(f"\nWarning: Chunk {i} pool issue ({exc}). Retrying chunk sequentially...\n")
+                sys.stdout.flush()
+                results = []
+                for s in chunk:
+                    try:
+                        results.append(scan_single_symbol(s))
+                    except Exception:
+                        pass
             chunk_setups = []
             for res in results:
                 chunk_setups.extend(res)

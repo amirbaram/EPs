@@ -1,0 +1,644 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+//  DC Volatility Contractions [DCLadderKernelV7]
+//
+//  Recognizes and marks volatility contraction patterns (VCP / Coils / Wedges)
+//  using Directional Change (DC) swings detected by the DCLadderKernelV7 library.
+//
+//  CONTRACTION TYPES SUPPORTED:
+//  ─────────────────────────────────────────────────────────────────────────
+//  1. TYPE 1: BILATERAL / SYMMETRICAL SWING CONTRACTION (Primary)
+//     Evaluates alternating directional swings:
+//       - Current swing height <= (fraction * previous same-direction swing height)
+//       - AND previous opposite swing height <= (fraction * its previous same-direction swing height)
+//     Fraction is user-configurable (default: 0.50).
+//     Allows chaining N consecutive contractions (default: 1):
+//       - When N = 1:
+//           Same-dir: S[0] <= frac * S[2]
+//           Opp-dir:  S[1] <= frac * S[3]
+//       - When N = 2:
+//           Same-dir: S[0] <= frac * S[2] <= frac^2 * S[4]  (current < prev < prev-prev)
+//           Opp-dir:  S[1] <= frac * S[3] <= frac^2 * S[5]  (current < prev < prev-prev)
+//       - When N = k:
+//           S[2*(i-1)]   <= frac * S[2*i]     for i = 1..k
+//           S[2*(i-1)+1] <= frac * S[2*i+1]   for i = 1..k
+//
+//  2. TYPE 2: CONSECUTIVE ALTERNATE-LEG FUNNEL
+//     Every consecutive leg is strictly smaller than the immediately preceding
+//     leg by a user fraction: S[0] <= frac * S[1] <= frac^2 * S[2] ... for M legs.
+//
+//  3. TYPE 3: ASCENDING COIL (FLAT TOP RESISTANCE)
+//     High pivots align horizontally within tolerance while down-swings contract
+//     sharply, forming higher lows compressing into a breakout shelf.
+//
+//  4. TYPE 4: DESCENDING COIL (FLAT BOTTOM SUPPORT)
+//     Low pivots align horizontally within tolerance while up-swings contract
+//     sharply, forming lower highs pressing down onto support.
+//
+//  5. TYPE 5: SIDEWAYS INSIDE-BAR COMPRESSION
+//     Native to DCLadderKernelV7: runs of contracting inside bars sitting within
+//     a single directional swing (detected via sidewaysTick).
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("DC Volatility Contractions [DCLadderKernelV7]", "DC Volatility Contractions", overlay = true, max_bars_back = 4900, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+import relievedDinosa36511/DCLadderKernelV7/1 as kern
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  INPUTS & CONFIGURATION
+// ═════════════════════════════════════════════════════════════════════════════
+
+grp1 = "TYPE 1: BILATERAL SWING CONTRACTION (MAIN)"
+t1_enable     = input.bool(true,  "Enable Type 1 Contraction Detection", group = grp1)
+t1_fraction   = input.float(0.50, "Contraction Fraction (Max Ratio)", minval = 0.05, maxval = 1.0, step = 0.05, group = grp1, tooltip = "Swing height must be <= this fraction of the previous same-direction swing height. Example: 0.50 means the swing must contract by at least 50% (height <= 0.50 * prior).")
+t1_consec     = input.int(1,      "Consecutive Contractions Required (N)", minval = 1, maxval = 5, group = grp1, tooltip = "Number of consecutive contraction stages required. 1 = current swing < prev same AND prev opp < prev-prev opp. 2 = current < prev < prev-prev for both up and down swings.")
+t1_measUnit   = input.string("Price Points", "Height Measurement Unit", options = ["Price Points", "Percentage (%)", "ATR Multiples"], group = grp1, tooltip = "How swing height is measured when evaluating contraction ratios.")
+t1_colUp      = input.color(color.rgb(0, 200, 115),  "Bullish Coil Color (Ended on Up-Swing)", inline = "t1col", group = grp1)
+t1_colDn      = input.color(color.rgb(255, 75, 75),  "Bearish Coil Color (Ended on Down-Swing)", inline = "t1col", group = grp1)
+
+grpVol = "VOLUME CONTRACTION FILTER"
+t1_volFilter  = input.bool(false, "Require Volume Contraction During Rectangle", group = grpVol, tooltip = "When enabled, Type 1 contraction is validated ONLY if volume also contracts across the rectangle period.")
+t1_volMode    = input.string("Half-over-Half (2nd Half < 1st Half)", "Volume Contraction Method", options = ["Half-over-Half (2nd Half < 1st Half)", "Recent Leg vs Prior Leg", "Linear Regression (Negative Slope)", "Volume Dry-up vs 20 SMA"], group = grpVol, tooltip = "Method used to verify volume contraction during the rectangle period.")
+t1_volMaxRatio= input.float(1.00, "Max Volume Contraction Ratio", minval = 0.10, maxval = 2.00, step = 0.05, group = grpVol, tooltip = "For Half-over-Half and Leg-vs-Leg: Ratio of recent volume to prior volume must be <= this threshold (1.0 = strictly lower, 0.8 = 20% dry-up). For Dry-up vs 20 SMA: recent volume must be <= this multiple of 20 SMA.")
+
+grp2 = "ADDITIONAL CONTRACTION PATTERNS"
+t2_enable     = input.bool(true,  "Enable Type 2: Consecutive Alternate-Leg Funnel", group = grp2)
+t2_legs       = input.int(3,      "  Type 2 Min Consecutive Shrinking Legs", minval = 2, maxval = 6, group = grp2, tooltip = "Each leg must be smaller than the leg immediately preceding it.")
+t2_fraction   = input.float(0.75, "  Type 2 Leg Contraction Fraction", minval = 0.10, maxval = 1.0, step = 0.05, group = grp2)
+t2_col        = input.color(color.rgb(255, 175, 40), "  Type 2 Funnel Color", group = grp2)
+
+t3_enable     = input.bool(true,  "Enable Type 3: Ascending Coil (Flat Top)", group = grp2)
+t4_enable     = input.bool(true,  "Enable Type 4: Descending Coil (Flat Bottom)", group = grp2)
+t34_flatTol   = input.float(0.35, "  Flat Boundary Tolerance (× ATR)", minval = 0.05, step = 0.05, group = grp2, tooltip = "Maximum vertical difference between equal pivots to qualify as flat resistance or support.")
+t3_col        = input.color(color.rgb(38, 166, 154), "  Ascending Coil Color", group = grp2)
+t4_col        = input.color(color.rgb(239, 83, 80),  "  Descending Coil Color", group = grp2)
+
+t5_enable     = input.bool(true,  "Enable Type 5: Sideways Inside-Bar Compression", group = grp2)
+t5_minBars    = input.int(2,      "  Type 5 Min Inside Bars", minval = 1, maxval = 10, group = grp2)
+t5_col        = input.color(color.rgb(170, 110, 255), "  Inside-Bar Box Color", group = grp2)
+
+grpVis = "VISUALS & DISPLAY"
+showSwings    = input.bool(true,  "Show Directional ZigZag Swing Lines", group = grpVis)
+showDevSwing  = input.bool(true,  "  Continue ZigZag to Developing Swing", group = grpVis, tooltip = "Continues the zigzag line from the last confirmed pivot to the live developing swing extreme.")
+devSwingStyle = input.string("Solid", "  Developing Swing Line Style", options = ["Solid", "Dashed", "Dotted"], group = grpVis)
+swingColUp    = input.color(color.new(color.teal, 35), "  Up-Swing Line Color", inline = "swCol", group = grpVis)
+swingColDn    = input.color(color.new(color.maroon, 35), "  Down-Swing Line Color", inline = "swCol", group = grpVis)
+showBoundLines= input.bool(true,  "Draw Converging Boundary Trendlines", group = grpVis)
+showZones     = input.bool(true,  "Draw Shaded Contraction Zone Boxes", group = grpVis)
+t1_boxOrigin  = input.string("Full Swing Sequence (from origin pivot)", "  Type 1 Box Span", options = ["Full Swing Sequence (from origin pivot)", "Coil Consolidation (from peak/turn)"], group = grpVis, tooltip = "Full Swing Sequence starts the box at the base pivot where the initial compared swing originated (e.g. at the bottom of the first up-swing at cursor). Coil Consolidation starts at the first reversal peak.")
+showLabels    = input.bool(true,  "Show Contraction Detail Labels", group = grpVis)
+showTableHUD  = input.bool(true,  "Show Real-Time Telemetry HUD Table", group = grpVis)
+hudPos        = input.string("Top Right", "  HUD Table Position", options = ["Top Right", "Bottom Right", "Top Left", "Bottom Left"], group = grpVis)
+
+grpK = "DC KERNEL ENGINE (DCLadderKernelV7)"
+autoTheta     = input.bool(true,  "Auto-Snapped Reversal Threshold (θ)", group = grpK, tooltip = "Automatically selects institutional theta based on timeframe (1.05 intraday, 1.2 daily, 1.3 weekly, 1.4 monthly).")
+manualTheta   = input.float(1.20, "Manual Reversal Threshold (θ in ATR)", minval = 0.20, step = 0.05, group = grpK)
+atrLength     = input.int(14,     "ATR Length", minval = 1, group = grpK)
+eqTolTicks    = input.float(2.0,  "Equal Pivot Tolerance (Ticks)", minval = 0.0, step = 0.5, group = grpK)
+structConfirm = input.bool(true,  "Require Structural Confirmation Bar", group = grpK, tooltip = "Reversal bar must clear the previous bar extreme (high > high[1] for low turn; low < low[1] for high turn).")
+intrabarOn    = input.bool(true,  "Intrabar Evaluation", group = grpK)
+ordOn         = input.bool(true,  "Measure Intrabar Order from Child TF", group = grpK, tooltip = "Measures which extreme printed first on outside bars via child timeframe.")
+ordTfSel      = input.string("Auto (≈ chart/12)", "Child Timeframe", options = ["Auto (≈ chart/12)", "1", "5", "15", "60"], group = grpK)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  DCLADDER KERNEL SETUP & REVERSAL PARAMETERS
+// ═════════════════════════════════════════════════════════════════════════════
+
+f_autoTheta(string tf) =>
+    float sec = timeframe.in_seconds(tf)
+    sec >= 2592000 ? 1.40 : sec >= 604800 ? 1.30 : sec >= 86400 ? 1.20 : 1.05
+
+float thetaUsed = autoTheta ? f_autoTheta(timeframe.period) : manualTheta
+float atrVal    = ta.atr(atrLength)
+float eqTolVal  = syminfo.mintick * eqTolTicks
+array<float> tierMul = array.from(1.0)
+
+// Intrabar order measurement from child timeframe
+f_childTf() =>
+    float s = timeframe.in_seconds(timeframe.period) / 12.0
+    s <= 60 ? "1" : s <= 300 ? "5" : s <= 900 ? "15" : "60"
+
+string ordTf = ordTfSel == "Auto (≈ chart/12)" ? f_childTf() : ordTfSel
+[chH, chL]   = request.security_lower_tf(syminfo.tickerid, ordTf, [high, low])
+int ordSrc   = ordOn ? kern.orderFromChild(chH, chL) : 0
+
+// PivotBook & SidewaysBook state management
+var kern.PivotBook pb = kern.newPivotBook(1, 128)
+var kern.SidewaysBook swb = kern.newSidewaysBook(1, 64)
+
+// Per-bar kernel ticks
+[confMask, devMask] = kern.pivotTick(pb, thetaUsed, atrVal, eqTolVal, structConfirm, intrabarOn, tierMul, ordSrc)
+[swOpen, swClose]   = kern.sidewaysTick(swb, t5_minBars, eqTolVal, confMask)
+
+bool pivotConfirmed = kern.bitGet(confMask, 0)
+int totalPivotsEver = array.get(pb.cnt, 0)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  SWING EXTRACTION & MEASUREMENT HELPERS
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Height calculator supporting Price, Percentage, and ATR units
+f_swingHeight(float pStart, float pEnd, float currAtr, string unit) =>
+    float h = math.abs(pEnd - pStart)
+    if unit == "Percentage (%)"
+        h := (pStart > 0 ? (h / pStart) * 100.0 : 0.0)
+    else if unit == "ATR Multiples"
+        h := (currAtr > 0 ? h / currAtr : 0.0)
+    h
+
+// Volume contraction evaluator across the rectangle window [startBar, endBar]
+f_evalVolumeContraction(int startBar, int endBar, string mode, float maxRatio, int bMid) =>
+    bool ok = true
+    float volRatio = na
+    string vInfo = ""
+    if not na(startBar) and startBar < endBar
+        int span = endBar - startBar + 1
+        int offStart = endBar - startBar
+        
+        if mode == "Half-over-Half (2nd Half < 1st Half)"
+            int halfSpan = math.max(1, int(math.floor(span / 2.0)))
+            float vol1 = 0.0
+            float vol2 = 0.0
+            for k = 0 to halfSpan - 1
+                vol1 := vol1 + nz(volume[offStart - k])
+                vol2 := vol2 + nz(volume[k])
+            float avg1 = vol1 / halfSpan
+            float avg2 = vol2 / halfSpan
+            volRatio := avg1 > 0 ? avg2 / avg1 : 1.0
+            ok := volRatio <= maxRatio
+            float shrinkPct = (1.0 - volRatio) * 100.0
+            vInfo := "Vol: " + str.tostring(volRatio, "#.##") + "x (" + (shrinkPct >= 0 ? str.tostring(shrinkPct, "#") + "% dry-up" : "+" + str.tostring(-shrinkPct, "#") + "% exp") + ")"
+            
+        else if mode == "Linear Regression (Negative Slope)"
+            float sumX = 0.0
+            float sumY = 0.0
+            float sumXY = 0.0
+            float sumXX = 0.0
+            for i = 0 to span - 1
+                float xi = float(i)
+                float yi = nz(volume[offStart - i])
+                sumX := sumX + xi
+                sumY := sumY + yi
+                sumXY := sumXY + xi * yi
+                sumXX := sumXX + xi * xi
+            float n = float(span)
+            float denom = n * sumXX - sumX * sumX
+            float slope = denom != 0 ? (n * sumXY - sumX * sumY) / denom : 0.0
+            ok := slope < 0
+            volRatio := slope
+            vInfo := "Vol Slope: " + (slope < 0 ? "Declining 📉" : "Rising 📈")
+
+        else if mode == "Recent Leg vs Prior Leg"
+            int offMid = not na(bMid) ? math.max(1, endBar - bMid) : int(math.floor(span / 2.0))
+            int nRecent = math.min(span - 1, offMid)
+            int nPrior  = span - nRecent
+            if nRecent > 0 and nPrior > 0
+                float volRecent = 0.0
+                for k = 0 to nRecent - 1
+                    volRecent := volRecent + nz(volume[k])
+                float volPrior = 0.0
+                for k = nRecent to span - 1
+                    volPrior := volPrior + nz(volume[k])
+                float avgRecent = volRecent / nRecent
+                float avgPrior  = volPrior / nPrior
+                volRatio := avgPrior > 0 ? avgRecent / avgPrior : 1.0
+                ok := volRatio <= maxRatio
+                float shrinkPct = (1.0 - volRatio) * 100.0
+                vInfo := "Vol Leg: " + str.tostring(volRatio, "#.##") + "x (" + (shrinkPct >= 0 ? str.tostring(shrinkPct, "#") + "% dry-up" : "+" + str.tostring(-shrinkPct, "#") + "% exp") + ")"
+            else
+                ok := true
+                vInfo := "Vol: N/A"
+
+        else if mode == "Volume Dry-up vs 20 SMA"
+            float vSma = ta.sma(volume, 20)
+            int nRecent = math.max(1, math.min(span, endBar - nz(bMid, startBar)))
+            float volRecent = 0.0
+            for k = 0 to nRecent - 1
+                volRecent := volRecent + nz(volume[k])
+            float avgRecent = volRecent / nRecent
+            volRatio := vSma > 0 ? avgRecent / vSma : 1.0
+            ok := volRatio <= maxRatio
+            vInfo := "Vol/SMA20: " + str.tostring(volRatio, "#.##") + "x"
+    [ok, volRatio, vInfo]
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  DRAWING STORAGE (Ring buffers to avoid Pine Script limits)
+// ═════════════════════════════════════════════════════
+
+var array<line>  a_lines  = array.new_line()
+var array<box>   a_boxes  = array.new_box()
+var array<label> a_labels = array.new_label()
+
+f_addLine(int x1, float y1, int x2, float y2, color col, int width, string styleStr) =>
+    string st = styleStr == "dashed" ? line.style_dashed : styleStr == "dotted" ? line.style_dotted : line.style_solid
+    line l = line.new(x1, y1, x2, y2, xloc = xloc.bar_index, color = col, width = width, style = st)
+    array.push(a_lines, l)
+    if array.size(a_lines) > 400
+        line.delete(array.shift(a_lines))
+    l
+
+f_addBox(int left, float top, int right, float bottom, color borderCol, color bgCol) =>
+    box b = box.new(left, top, right, bottom, xloc = xloc.bar_index, border_color = borderCol, bgcolor = bgCol, border_width = 1, border_style = line.style_dashed)
+    array.push(a_boxes, b)
+    if array.size(a_boxes) > 300
+        box.delete(array.shift(a_boxes))
+    b
+
+f_addLabel(int x, float y, string txt, color col, color textCol, bool isUp) =>
+    label lbl = label.new(x, y, txt, xloc = xloc.bar_index, color = col, textcolor = textCol, style = isUp ? label.style_label_up : label.style_label_down, size = size.normal)
+    array.push(a_labels, lbl)
+    if array.size(a_labels) > 300
+        label.delete(array.shift(a_labels))
+    lbl
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  SWING ZIGZAG DISPLAY
+// ═════════════════════════════════════════════════════
+
+// 1. Confirmed swings: drawn permanently when each pivot confirms
+if pivotConfirmed and totalPivotsEver >= 2 and showSwings
+    [p0, b0, cb0, hi0, tg0, bd0] = kern.pivotAt(pb, 0, 0)
+    [p1, b1, cb1, hi1, tg1, bd1] = kern.pivotAt(pb, 0, 1)
+    if not na(p0) and not na(p1) and not na(b0) and not na(b1)
+        color lCol = hi0 ? swingColUp : swingColDn
+        f_addLine(b1, p1, b0, p0, lCol, 2, "solid")
+
+// 2. Developing swing: dynamic live line continuing to current developing extreme
+var line devLine = na
+if showSwings and showDevSwing and totalPivotsEver >= 1
+    [p0, b0, cb0, hi0, tg0, bd0] = kern.pivotAt(pb, 0, 0)
+    [devD, devEP, devEB, devEBody] = kern.devPivot(pb, 0)
+    if devD != 0 and not na(devEP) and not na(devEB) and not na(p0) and not na(b0) and devEB >= b0
+        color devCol = devD == 1 ? swingColUp : swingColDn
+        string devSt = devSwingStyle == "Dashed" ? line.style_dashed : devSwingStyle == "Dotted" ? line.style_dotted : line.style_solid
+        if na(devLine)
+            devLine := line.new(b0, p0, devEB, devEP, xloc = xloc.bar_index, color = devCol, width = 2, style = devSt)
+        else
+            line.set_xy1(devLine, b0, p0)
+            line.set_xy2(devLine, devEB, devEP)
+            line.set_color(devLine, devCol)
+            line.set_style(devLine, devSt)
+else if not na(devLine)
+    line.set_xy1(devLine, na, na)
+    line.set_xy2(devLine, na, na)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  CONTRACTION RECOGNITION ENGINES
+// ═════════════════════════════════════════════════════
+
+var string lastContractionType = "None"
+var int    lastContractionBar  = na
+var float  lastContractionRatio= na
+var string lastContractionDetail= ""
+
+bool sigType1 = false
+bool sigType2 = false
+bool sigType3 = false
+bool sigType4 = false
+
+if pivotConfirmed
+    // Pivots:
+    // P0: latest confirmed pivot (back 0)
+    // P1: prior pivot (back 1)
+    // P2: 2 pivots back
+    // ...
+    // Swings:
+    // Swing 0 = P1 -> P0 (Height H0)
+    // Swing 1 = P2 -> P1 (Height H1, opposite direction)
+    // Swing 2 = P3 -> P2 (Height H2, same direction as Swing 0)
+    // Swing 3 = P4 -> P3 (Height H3, same direction as Swing 1)
+    // Swing 4 = P5 -> P4 (Height H4, same direction as Swing 0, 2)
+    // Swing 5 = P6 -> P5 (Height H5, same direction as Swing 1, 3)
+
+    [p0, b0, cb0, hi0, tg0, bd0] = kern.pivotAt(pb, 0, 0)
+    [p1, b1, cb1, hi1, tg1, bd1] = kern.pivotAt(pb, 0, 1)
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 1. TYPE 1: BILATERAL SWING CONTRACTION ENGINE
+    // ─────────────────────────────────────────────────────────────────────────
+    if t1_enable
+        // To check N consecutive contractions, we need up to swing 2*N + 1,
+        // which connects P[2*N + 2] to P[2*N + 1]. Thus we need 2*N + 2 confirmed pivots.
+        int pivotsNeeded = 2 * t1_consec + 2
+        if totalPivotsEver >= pivotsNeeded
+            bool t1_valid = true
+            string detailStr = ""
+            float maxR = 0.0
+
+            for step = 1 to t1_consec
+                // Same-direction indices:
+                int sSame0 = 2 * (step - 1)
+                int sSame1 = 2 * step
+                // Opposite-direction indices:
+                int sOpp0  = 2 * (step - 1) + 1
+                int sOpp1  = 2 * step + 1
+
+                [pS0_a, bS0_a, cbS0_a, hiS0_a, tgS0_a, bdS0_a] = kern.pivotAt(pb, 0, sSame0)
+                [pS0_b, bS0_b, cbS0_b, hiS0_b, tgS0_b, bdS0_b] = kern.pivotAt(pb, 0, sSame0 + 1)
+                [pS1_a, bS1_a, cbS1_a, hiS1_a, tgS1_a, bdS1_a] = kern.pivotAt(pb, 0, sSame1)
+                [pS1_b, bS1_b, cbS1_b, hiS1_b, tgS1_b, bdS1_b] = kern.pivotAt(pb, 0, sSame1 + 1)
+
+                [pO0_a, bO0_a, cbO0_a, hiO0_a, tgO0_a, bdO0_a] = kern.pivotAt(pb, 0, sOpp0)
+                [pO0_b, bO0_b, cbO0_b, hiO0_b, tgO0_b, bdO0_b] = kern.pivotAt(pb, 0, sOpp0 + 1)
+                [pO1_a, bO1_a, cbO1_a, hiO1_a, tgO1_a, bdO1_a] = kern.pivotAt(pb, 0, sOpp1)
+                [pO1_b, bO1_b, cbO1_b, hiO1_b, tgO1_b, bdO1_b] = kern.pivotAt(pb, 0, sOpp1 + 1)
+
+                float hSame0 = f_swingHeight(pS0_b, pS0_a, atrVal, t1_measUnit)
+                float hSame1 = f_swingHeight(pS1_b, pS1_a, atrVal, t1_measUnit)
+                float hOpp0  = f_swingHeight(pO0_b, pO0_a, atrVal, t1_measUnit)
+                float hOpp1  = f_swingHeight(pO1_b, pO1_a, atrVal, t1_measUnit)
+
+                if na(hSame0) or na(hSame1) or na(hOpp0) or na(hOpp1) or hSame1 <= 0 or hOpp1 <= 0
+                    t1_valid := false
+                    break
+
+                float rSame = hSame0 / hSame1
+                float rOpp  = hOpp0 / hOpp1
+
+                // Test user contraction fraction condition
+                if rSame > t1_fraction or rOpp > t1_fraction
+                    t1_valid := false
+                    break
+
+                maxR := math.max(maxR, math.max(rSame, rOpp))
+                string stepTag = t1_consec > 1 ? "Step " + str.tostring(step) + ": " : ""
+                detailStr := detailStr + (detailStr != "" ? "\n" : "") + stepTag + (hi0 ? "Up" : "Dn") + " " + str.tostring(rSame, "#.##") + "x (" + str.tostring((1.0 - rSame) * 100.0, "#") + "% shrink), " + (hi0 ? "Dn" : "Up") + " " + str.tostring(rOpp, "#.##") + "x (" + str.tostring((1.0 - rOpp) * 100.0, "#") + "% shrink)"
+
+            // Collect bounding extremes over the pattern duration
+            int boxBack = t1_boxOrigin == "Full Swing Sequence (from origin pivot)" ? 2 * t1_consec + 2 : 2 * t1_consec + 1
+            [pOld, bOld, cbOld, hiOld, tgOld, bdOld] = kern.pivotAt(pb, 0, boxBack)
+            [pMid, bMid, cbMid, hiMid, tgMid, bdMid] = kern.pivotAt(pb, 0, 2)
+
+            // Volume Contraction Evaluation over rectangle period
+            [volOk, volRatio, volInfo] = f_evalVolumeContraction(bOld, bar_index, t1_volMode, t1_volMaxRatio, bMid)
+            if t1_volFilter and not volOk
+                t1_valid := false
+
+            if t1_valid
+                sigType1 := true
+                color coilCol = hi0 ? t1_colUp : t1_colDn
+                lastContractionType := "Type 1: Symmetrical (" + str.tostring(t1_consec) + "N)"
+                lastContractionBar  := bar_index
+                lastContractionRatio:= maxR
+                lastContractionDetail:= detailStr + (volInfo != "" ? " · " + volInfo : "")
+
+                float maxP = p0
+                float minP = p0
+                for k = 0 to boxBack
+                    [pk, bk, cbk, hik, tgk, bdk] = kern.pivotAt(pb, 0, k)
+                    maxP := math.max(maxP, pk)
+                    minP := math.min(minP, pk)
+
+                // 1) Shaded zone box
+                if showZones and not na(bOld)
+                    f_addBox(bOld, maxP, bar_index, minP, coilCol, color.new(coilCol, 88))
+
+                // 2) Converging boundary lines
+                int oldestBack = 2 * t1_consec + 1
+                if showBoundLines and not na(bOld)
+                    // Highs boundary: connect highest preceding high to newest high
+                    // Lows boundary: connect lowest preceding low to newest low
+                    int bHi1 = na
+                    int bHi0 = na
+                    int bLo1 = na
+                    int bLo0 = na
+                    float pHi1 = na
+                    float pHi0 = na
+                    float pLo1 = na
+                    float pLo0 = na
+                    for k = 0 to oldestBack
+                        [pk, bk, cbk, hik, tgk, bdk] = kern.pivotAt(pb, 0, k)
+                        if hik
+                            if na(bHi0)
+                                bHi0 := bk
+                                pHi0 := pk
+                            else if na(bHi1)
+                                bHi1 := bk
+                                pHi1 := pk
+                        else
+                            if na(bLo0)
+                                bLo0 := bk
+                                pLo0 := pk
+                            else if na(bLo1)
+                                bLo1 := bk
+                                pLo1 := pk
+
+                    if not na(bHi0) and not na(bHi1)
+                        f_addLine(bHi1, pHi1, bHi0, pHi0, coilCol, 2, "solid")
+                    if not na(bLo0) and not na(bLo1)
+                        f_addLine(bLo1, pLo1, bLo0, pLo0, coilCol, 2, "solid")
+
+                // 3) Information Label
+                if showLabels
+                    string vTag = volInfo != "" ? "\n" + volInfo : ""
+                    string lblText = "⚡ VCP COIL (Type 1, N=" + str.tostring(t1_consec) + ")\n" +
+                                     "Max Ratio: " + str.tostring(maxR, "#.##") + "x (≤ " + str.tostring(t1_fraction, "#.##") + "x)" + vTag + "\n" +
+                                     detailStr
+                    float lblY = hi0 ? p0 + 0.8 * nz(atrVal) : p0 - 0.8 * nz(atrVal)
+                    f_addLabel(b0, lblY, lblText, coilCol, color.white, not hi0)
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 2. TYPE 2: CONSECUTIVE ALTERNATE-LEG FUNNEL ENGINE
+    // ─────────────────────────────────────────────────────────────────────────
+    if t2_enable and totalPivotsEver >= t2_legs + 1
+        bool t2_valid = true
+        for leg = 0 to t2_legs - 2
+            [pA, bA, cbA, hiA, tgA, bdA] = kern.pivotAt(pb, 0, leg)
+            [pB, bB, cbB, hiB, tgB, bdB] = kern.pivotAt(pb, 0, leg + 1)
+            [pC, bC, cbC, hiC, tgC, bdC] = kern.pivotAt(pb, 0, leg + 2)
+
+            float hCurr = f_swingHeight(pB, pA, atrVal, t1_measUnit)
+            float hPrev = f_swingHeight(pC, pB, atrVal, t1_measUnit)
+
+            if na(hCurr) or na(hPrev) or hPrev <= 0 or hCurr > t2_fraction * hPrev
+                t2_valid := false
+                break
+
+        if t2_valid
+            sigType2 := true
+            lastContractionType := "Type 2: Alternate Funnel (" + str.tostring(t2_legs) + " legs)"
+            lastContractionBar  := bar_index
+            lastContractionRatio:= t2_fraction
+            lastContractionDetail:= str.tostring(t2_legs) + " consecutive alternate swings shrinking < " + str.tostring(t2_fraction, "#.##") + "x"
+
+            [pEarliest, bEarliest, cbE, hiE, tgE, bdE] = kern.pivotAt(pb, 0, t2_legs)
+            if showZones and not na(bEarliest)
+                float maxP2 = math.max(p0, p1)
+                float minP2 = math.min(p0, p1)
+                for k = 0 to t2_legs
+                    [pk, bk, cbk, hik, tgk, bdk] = kern.pivotAt(pb, 0, k)
+                    maxP2 := math.max(maxP2, pk)
+                    minP2 := math.min(minP2, pk)
+                f_addBox(bEarliest, maxP2, bar_index, minP2, t2_col, color.new(t2_col, 88))
+
+            if showLabels
+                string txt = "🔻 FUNNEL (Type 2, " + str.tostring(t2_legs) + " Legs)\n" +
+                             "Leg-by-leg shrink ≤ " + str.tostring(t2_fraction, "#.##") + "x"
+                float y = hi0 ? p0 + 0.8 * nz(atrVal) : p0 - 0.8 * nz(atrVal)
+                f_addLabel(b0, y, txt, t2_col, color.black, not hi0)
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 3. TYPE 3: ASCENDING COIL (FLAT TOP RESISTANCE)
+    // ─────────────────────────────────────────────────────────────────────────
+    // Needs 4 pivots: P0, P1, P2, P3
+    // Pattern: Highs (P0 and P2 if hi0, or P1 and P3 if not hi0) are nearly equal,
+    // while Lows are rising and down-swing contracts.
+    if t3_enable and totalPivotsEver >= 4
+        int idxHi0 = hi0 ? 0 : 1
+        int idxHi1 = hi0 ? 2 : 3
+        int idxLo0 = hi0 ? 1 : 0
+        int idxLo1 = hi0 ? 3 : 2
+
+        [pH0, bH0, cbH0, hiH0, tgH0, bdH0] = kern.pivotAt(pb, 0, idxHi0)
+        [pH1, bH1, cbH1, hiH1, tgH1, bdH1] = kern.pivotAt(pb, 0, idxHi1)
+        [pL0, bL0, cbL0, hiL0, tgL0, bdL0] = kern.pivotAt(pb, 0, idxLo0)
+        [pL1, bL1, cbL1, hiL1, tgL1, bdL1] = kern.pivotAt(pb, 0, idxLo1)
+
+        float flatDiff = math.abs(pH0 - pH1)
+        bool flatTop   = flatDiff <= t34_flatTol * atrVal
+        bool risingLows= pL0 > pL1 + 0.10 * atrVal
+
+        // Down swings: earlier down was (pH1 -> pL1), recent down was (pH0 -> pL0)
+        float hDnRecent = math.abs(pH0 - pL0)
+        float hDnPrior  = math.abs(pH1 - pL1)
+        bool dnContract = hDnPrior > 0 and (hDnRecent / hDnPrior) <= t1_fraction
+
+        if flatTop and risingLows and dnContract
+            sigType3 := true
+            lastContractionType := "Type 3: Ascending Coil"
+            lastContractionBar  := bar_index
+            lastContractionRatio:= hDnRecent / hDnPrior
+            lastContractionDetail:= "Flat Top at " + str.tostring(pH0, "#.##") + " · Higher Lows · Down-leg " + str.tostring(hDnRecent / hDnPrior, "#.##") + "x"
+
+            if showBoundLines
+                // Horizontal resistance
+                f_addLine(bH1, pH1, bar_index, pH0, t3_col, 2, "solid")
+                // Rising support
+                f_addLine(bL1, pL1, bL0, pL0, t3_col, 2, "solid")
+
+            if showZones
+                f_addBox(bH1, math.max(pH0, pH1), bar_index, pL1, t3_col, color.new(t3_col, 88))
+
+            if showLabels
+                string txt = "📈 ASCENDING COIL (Flat Top)\n" +
+                             "Res: " + str.tostring((pH0 + pH1) / 2.0, "#.##") + " · Pullback " + str.tostring((hDnRecent / hDnPrior) * 100.0, "#") + "%"
+                float y = hi0 ? p0 + 0.8 * nz(atrVal) : p0 - 0.8 * nz(atrVal)
+                f_addLabel(b0, y, txt, t3_col, color.white, not hi0)
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 4. TYPE 4: DESCENDING COIL (FLAT BOTTOM SUPPORT)
+    // ─────────────────────────────────────────────────────────────────────────
+    if t4_enable and totalPivotsEver >= 4
+        int idxLo0 = not hi0 ? 0 : 1
+        int idxLo1 = not hi0 ? 2 : 3
+        int idxHi0 = not hi0 ? 1 : 0
+        int idxHi1 = not hi0 ? 3 : 2
+
+        [pL0_4, bL0_4, cbL0_4, hiL0_4, tgL0_4, bdL0_4] = kern.pivotAt(pb, 0, idxLo0)
+        [pL1_4, bL1_4, cbL1_4, hiL1_4, tgL1_4, bdL1_4] = kern.pivotAt(pb, 0, idxLo1)
+        [pH0_4, bH0_4, cbH0_4, hiH0_4, tgH0_4, bdH0_4] = kern.pivotAt(pb, 0, idxHi0)
+        [pH1_4, bH1_4, cbH1_4, hiH1_4, tgH1_4, bdH1_4] = kern.pivotAt(pb, 0, idxHi1)
+
+        float flatDiff = math.abs(pL0_4 - pL1_4)
+        bool flatBot   = flatDiff <= t34_flatTol * atrVal
+        bool fallingHighs = pH0_4 < pH1_4 - 0.10 * atrVal
+
+        // Up swings: earlier up was (pL1 -> pH1), recent up was (pL0 -> pH0)
+        float hUpRecent = math.abs(pH0_4 - pL0_4)
+        float hUpPrior  = math.abs(pH1_4 - pL1_4)
+        bool upContract = hUpPrior > 0 and (hUpRecent / hUpPrior) <= t1_fraction
+
+        if flatBot and fallingHighs and upContract
+            sigType4 := true
+            lastContractionType := "Type 4: Descending Coil"
+            lastContractionBar  := bar_index
+            lastContractionRatio:= hUpRecent / hUpPrior
+            lastContractionDetail:= "Flat Bottom at " + str.tostring(pL0_4, "#.##") + " · Lower Highs · Up-leg " + str.tostring(hUpRecent / hUpPrior, "#.##") + "x"
+
+            if showBoundLines
+                // Horizontal support
+                f_addLine(bL1_4, pL1_4, bar_index, pL0_4, t4_col, 2, "solid")
+                // Falling resistance
+                f_addLine(bH1_4, pH1_4, bH0_4, pH0_4, t4_col, 2, "solid")
+
+            if showZones
+                f_addBox(bL1_4, pH1_4, bar_index, math.min(pL0_4, pL1_4), t4_col, color.new(t4_col, 88))
+
+            if showLabels
+                string txt = "📉 DESCENDING COIL (Flat Bottom)\n" +
+                             "Supp: " + str.tostring((pL0_4 + pL1_4) / 2.0, "#.##") + " · Bounce " + str.tostring((hUpRecent / hUpPrior) * 100.0, "#") + "%"
+                float y = hi0 ? p0 + 0.8 * nz(atrVal) : p0 - 0.8 * nz(atrVal)
+                f_addLabel(b0, y, txt, t4_col, color.white, not hi0)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  5. TYPE 5: SIDEWAYS INSIDE-BAR COMPRESSION (DCLadderKernelV7 Sideways)
+// ═════════════════════════════════════════════════════
+
+bool sigType5 = false
+if t5_enable
+    bool swClosed = kern.bitGet(swClose, 0)
+    if swClosed
+        [swB0, swB1, swHi, swLo, swBars] = kern.sidewaysAt(swb, 0, 0)
+        if not na(swB0) and not na(swB1) and swBars >= t5_minBars
+            sigType5 := true
+            lastContractionType := "Type 5: Inside-Bar Coil"
+            lastContractionBar  := bar_index
+            lastContractionRatio:= (swHi - swLo) / (nz(atrVal) > 0 ? atrVal : 1.0)
+            lastContractionDetail:= str.tostring(swBars) + " inside bars in range [" + str.tostring(swLo, "#.##") + " - " + str.tostring(swHi, "#.##") + "]"
+
+            if showZones
+                f_addBox(swB0, swHi, swB1, swLo, t5_col, color.new(t5_col, 85))
+            if showLabels
+                f_addLabel(swB1, swHi + 0.4 * nz(atrVal), "📦 INSIDE COIL (" + str.tostring(swBars) + " bars)", t5_col, color.white, false)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  REAL-TIME TELEMETRY HUD TABLE
+// ═════════════════════════════════════════════════════
+
+var table hud = table.new(
+     hudPos == "Top Right" ? position.top_right : hudPos == "Bottom Right" ? position.bottom_right : hudPos == "Top Left" ? position.top_left : position.bottom_left,
+     2, 9, bgcolor = color.rgb(18, 22, 34, 40), border_color = color.rgb(55, 65, 85), border_width = 1
+ )
+
+if showTableHUD and barstate.islast
+    table.cell(hud, 0, 0, "DC Contraction Telemetry", bgcolor = color.rgb(30, 40, 60), text_color = color.white, text_size = size.small)
+    table.cell(hud, 1, 0, "DCLadderKernelV7", bgcolor = color.rgb(30, 40, 60), text_color = color.rgb(130, 180, 255), text_size = size.small)
+
+    table.cell(hud, 0, 1, "θ (Reversal Threshold)", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    table.cell(hud, 1, 1, str.tostring(thetaUsed, "#.##") + " × ATR (" + str.tostring(atrVal, "#.##") + ")", text_color = color.white, text_size = size.tiny)
+
+    table.cell(hud, 0, 2, "Type 1 Setup", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    table.cell(hud, 1, 2, "Ratio ≤ " + str.tostring(t1_fraction, "#.##") + " | " + str.tostring(t1_consec) + "N step(s)", text_color = color.rgb(255, 215, 0), text_size = size.tiny)
+
+    table.cell(hud, 0, 3, "Volume Filter", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    string vHud = t1_volFilter ? "ON (" + (t1_volMode == "Half-over-Half (2nd Half < 1st Half)" ? "½/½ ≤ " + str.tostring(t1_volMaxRatio, "#.##") + "x" : t1_volMode) + ")" : "OFF (Price Only)"
+    table.cell(hud, 1, 3, vHud, text_color = t1_volFilter ? color.rgb(130, 220, 255) : color.rgb(170, 175, 185), text_size = size.tiny)
+
+    table.cell(hud, 0, 4, "Confirmed Pivots", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    table.cell(hud, 1, 4, str.tostring(totalPivotsEver), text_color = color.white, text_size = size.tiny)
+
+    [hudDevD, hudDevEP, hudDevEB, _] = kern.devPivot(pb, 0)
+    string devStr = hudDevD == 1 ? "▲ Up-Leg to " + str.tostring(hudDevEP, "#.##") : hudDevD == -1 ? "▼ Dn-Leg to " + str.tostring(hudDevEP, "#.##") : "Idle"
+    table.cell(hud, 0, 5, "Developing Swing", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    table.cell(hud, 1, 5, devStr, text_color = hudDevD == 1 ? color.rgb(120, 230, 150) : hudDevD == -1 ? color.rgb(255, 140, 140) : color.white, text_size = size.tiny)
+
+    table.cell(hud, 0, 6, "Last Contraction", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    table.cell(hud, 1, 6, lastContractionType, text_color = color.rgb(100, 255, 180), text_size = size.tiny)
+
+    table.cell(hud, 0, 7, "Contraction Age", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    string ageStr = na(lastContractionBar) ? "None yet" : str.tostring(bar_index - lastContractionBar) + " bars ago"
+    table.cell(hud, 1, 7, ageStr, text_color = color.white, text_size = size.tiny)
+
+    table.cell(hud, 0, 8, "Latest Detail", text_color = color.rgb(180, 190, 205), text_size = size.tiny)
+    string shortDetail = lastContractionDetail == "" ? "Awaiting coil confirmation" : str.replace_all(lastContractionDetail, "\n", " · ")
+    table.cell(hud, 1, 8, shortDetail, text_color = color.rgb(220, 225, 235), text_size = size.tiny)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  TRADINGVIEW ALERTS
+// ═════════════════════════════════════════════════════
+
+alertcondition(sigType1, "Type 1: Symmetrical Contraction (Bilateral Coil)", "DCLadder: Symmetrical Volatility Contraction Pattern (Type 1) Confirmed on {{ticker}}")
+alertcondition(sigType2, "Type 2: Consecutive Funnel Contraction", "DCLadder: Alternate-Leg Funnel Contraction (Type 2) Confirmed on {{ticker}}")
+alertcondition(sigType3, "Type 3: Ascending Coil (Flat Top)", "DCLadder: Ascending Flat-Top Coil (Type 3) Confirmed on {{ticker}}")
+alertcondition(sigType4, "Type 4: Descending Coil (Flat Bottom)", "DCLadder: Descending Flat-Bottom Coil (Type 4) Confirmed on {{ticker}}")
+alertcondition(sigType5, "Type 5: Sideways Inside-Bar Compression", "DCLadder: Sideways Inside-Bar Compression (Type 5) Confirmed on {{ticker}}")
+alertcondition(sigType1 or sigType2 or sigType3 or sigType4 or sigType5, "Any Volatility Contraction", "DCLadder: Volatility Contraction Detected on {{ticker}}")

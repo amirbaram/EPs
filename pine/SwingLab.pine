@@ -1,0 +1,668 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+//  DC MTF Swing Lab — the Swing Lab, run on FOUR TIMEFRAMES at once.
+//
+//  A direct fork of DCLadderSwingLab (Amir, 2026-08-06). Everything that
+//  describes a swing — straightness, smoothness, acceleration, bar overlap,
+//  streak, shape, pullback, angle, the sideways-swing enclosing lines and their
+//  shape names — is the SAME CODE, copied across unchanged. Read that file's
+//  header for what each number means; it is not repeated here.
+//
+//  WHAT IS DIFFERENT, and only this:
+//
+//  1. FOUR TIMEFRAMES. T0 is the chart. T1/T2/T3 are its parents, derived
+//     automatically at roughly 4–6× steps by v11's own f_autoTF ladder, snapped
+//     to commonly-used timeframes (15m → 1h / 4h / 1D · 5m → 30m / 2h / 8h ·
+//     1h → 4h / 1D / 1W · 1D → 1W / 1M / 3M). Change the chart timeframe and
+//     the whole ladder follows.
+//
+//  2. ONE LANE PER TIMEFRAME, not two. The Swing Lab's SLOW/FAST pair was two
+//     θ ("theta" — the reversal size, in ATR multiples, that a counter-move has
+//     to clear before a pivot is confirmed) on ONE timeframe. Here each
+//     timeframe runs at its OWN default θ, so the coarse swings come from
+//     coarse BARS instead of from a stretched threshold. Only the fast lane
+//     survives the fork, one instance per timeframe.
+//
+//  3. θ IS PER TIMEFRAME, from v11's ladder verbatim — 1.05 intraday, 1.2 daily
+//     and up, 1.3 weekly and up, 1.4 monthly and up. A move that is a real leg
+//     on a daily chart is a wiggle on a monthly one, so each degree up needs a
+//     wider reversal to count. Keyed to the TIMEFRAME and never to the tier
+//     number, exactly as v11 does it: a 1D row reads identically whether it is
+//     the chart you are standing on or the second parent of a 15m chart.
+//
+//  4. THE PARENTS RUN INSIDE request.security, on their own real bars. Each
+//     parent gets its own kernel book, its own ATR, its own rings and its own
+//     sideways book, all fed by that timeframe's bars — no resampling, no
+//     simulated ladder. Because a parent's answers can only come back as plain
+//     series, the LABEL TEXT is built inside the request and returned as a
+//     string; the main script only draws.
+//
+//  5. DRAWN AT TIMES, not bar numbers (xloc.bar_time) — a parent's pivot bar
+//     has no chart-bar index of its own. And each vertex is moved to the CHART
+//     BAR THAT ACTUALLY MADE THE EXTREME (Amir, chart, 2026-08-06): a parent bar
+//     carries one timestamp, the moment it opened, so drawing a 1-hour pivot
+//     there put the high up to an hour left of where price made it and the swing
+//     line turned in the wrong place. See f_xring below.
+//
+//  ── ONE HONEST LIMITATION ───────────────────────────────────────────────────
+//  The Swing Lab measures each bar's INTRABAR ORDER (which of a bar's two
+//  extremes printed first) by reading child-timeframe bars, so an outside bar's
+//  turn is a fact rather than a guess off the bar's body. Pine forbids a
+//  lower-timeframe request INSIDE a higher-timeframe one, so the three parents
+//  cannot have it: they fall back to the body guess (the V6 kernel's original
+//  behaviour). T0, the chart timeframe, still measures it. This is a platform
+//  limit, not a choice — and it is the one thing that can make a parent row here
+//  differ from opening that parent as the chart and running the Swing Lab.
+//
+//  Imports the kernel read-only; modifies no library.
+// ─────────────────────────────────────────────────────────────────────────────
+indicator("DC MTF Swing Lab", "DC MTF Swing Lab", overlay = true, max_bars_back = 4900, max_lines_count = 500, max_labels_count = 500)
+
+import relievedDinosa36511/DCLadderKernelV7/1 as kern
+
+// ── inputs ───────────────────────────────────────────────────────────────────
+grpT = "TIMEFRAMES"
+grpX = "FEATURES — advanced"
+grpW = "SIDEWAYS SWINGS"
+grpO = "INTRABAR ORDER"
+
+nTiersIn = input.int(4, "Timeframes (T0 = chart + up to 3 parents = 4 max)", minval = 1, maxval = 4, group = grpT, tooltip = "Parents are derived from the CHART timeframe at roughly 4–6× steps (15m → 1h / 4h / 1D). Lower this to stop drawing the coarsest tiers. It also clamps itself: on a chart where the ladder saturates (a 1W chart would give 1M → 3M → 3M) the duplicate tier is dropped.", display = display.none)
+
+show0 = input.bool(true,  "T0 chart TF — line", inline = "t0", group = grpT, display = display.none)
+lab0  = input.bool(true,  "labels", inline = "t0", group = grpT, display = display.none)
+sw0   = input.bool(false, "sideways", inline = "t0", group = grpT, display = display.none)
+col0  = input.color(color.rgb(93, 135, 255), "", inline = "t0", group = grpT, display = display.none)
+
+show1 = input.bool(true,  "T1 first parent — line", inline = "t1", group = grpT, display = display.none)
+lab1  = input.bool(true,  "labels", inline = "t1", group = grpT, display = display.none)
+sw1   = input.bool(false, "sideways", inline = "t1", group = grpT, display = display.none)
+col1  = input.color(color.rgb(240, 160, 70), "", inline = "t1", group = grpT, display = display.none)
+
+show2 = input.bool(true,  "T2 second parent — line", inline = "t2", group = grpT, display = display.none)
+lab2  = input.bool(false, "labels", inline = "t2", group = grpT, display = display.none)
+sw2   = input.bool(false, "sideways", inline = "t2", group = grpT, display = display.none)
+col2  = input.color(color.rgb(120, 200, 130), "", inline = "t2", group = grpT, display = display.none)
+
+show3 = input.bool(true,  "T3 third parent — line", inline = "t3", group = grpT, display = display.none)
+lab3  = input.bool(false, "labels", inline = "t3", group = grpT, display = display.none)
+sw3   = input.bool(false, "sideways", inline = "t3", group = grpT, display = display.none)
+col3  = input.color(color.rgb(215, 120, 210), "", inline = "t3", group = grpT, display = display.none)
+
+labOff = input.float(1.0, "Label offset (× that timeframe's ATR, from the pivot)", minval = 0.0, step = 0.1, group = grpT, tooltip = "Each tier's labels sit this far off its own pivots, measured in that timeframe's own ATR — so a 1D label clears its bars by as much as a 15m label clears its own.", display = display.none)
+
+angleRef    = input.float(1.0, "Angle reference (ATR/bar reading as 45°)", minval = 0.05, step = 0.05, group = grpX, tooltip = "DCLadderPoles' own constant, unchanged by default. Angle = atan((height in ATR ÷ bars) ÷ this).", display = display.none)
+buildThresh = input.float(0.05, "BUILDING / CLIMAX cut (ATR per bar)", minval = 0.0, step = 0.01, group = grpX, tooltip = "Acceleration = second-half pace minus first-half pace, in ATR per bar. Beyond +this → BUILDING. Beyond −this → CLIMAX. In between → EVEN.", display = display.none)
+streakCap   = input.int(300, "Streak lookback cap (bars)", minval = 20, maxval = 2000, group = grpX, display = display.none)
+ringCap     = input.int(3000, "Ring capacity (bars)", minval = 200, maxval = 4900, group = grpX, display = display.none)
+
+swMinBars = input.int(1, "Minimum inside bars", minval = 1, maxval = 20, group = grpW, tooltip = "How many inside bars a run needs before it counts as a sideways swing. At 1 the first inside bar already makes one. Raise it to see only the longer coils. Each tier's own show-toggle lives in TIMEFRAMES.", display = display.none)
+
+ordOn    = input.bool(true, "Measure the order from a child timeframe (chart TF only)", group = grpO, tooltip = "When one bar holds both a new extreme AND the counter-move that would turn it, only the part of the bar AFTER the extreme is a real bounce — so the engine has to know whether the high or the low printed first. Without this it guesses from the bar's body. Pine forbids a lower-timeframe request inside a higher-timeframe one, so this can only apply to the CHART timeframe; the three parents always use the guess.", display = display.none)
+ordTfSel = input.string("Auto (≈ chart/12)", "Child timeframe", options = ["Auto (≈ chart/12)", "1", "5", "15", "60"], group = grpO, display = display.none)
+ordDbg   = input.bool(false, "Label the order on every outside bar", group = grpO, tooltip = "An OUTSIDE bar is one that both makes a higher high AND a lower low than the bar before it — the case where the order genuinely matters and the bar's own shape says least about it. This marks every one of them with which extreme printed first and, crucially, WHERE THAT ANSWER CAME FROM: 'measured' (read off child bars) or 'GUESS' (inferred from the bar's body, which is all Pine allows on a parent timeframe). Use it to check the detection before trusting anything drawn on top of it.", display = display.none)
+
+// ── the θ ladder and the parent chain, both verbatim from v11 ────────────────
+f_theta(string tf) =>
+    float sec = timeframe.in_seconds(tf)
+    sec >= 2592000 ? 1.4 : sec >= 604800 ? 1.3 : sec >= 86400 ? 1.2 : 1.05
+
+// next commonly-used timeframe ≈4–6× the child (a common TF wins over a strict
+// ratio, e.g. 8h→1D is 3×)
+f_autoTF(float m) =>
+    m <= 1 ? "5" : m <= 2 ? "10" : m <= 3 ? "15" : m <= 5 ? "30" : m <= 10 ? "60" : m <= 15 ? "60" : m <= 20 ? "120" : m <= 30 ? "120" : m <= 45 ? "240" : m <= 60 ? "240" : m <= 120 ? "480" : m <= 240 ? "1D" : m <= 720 ? "2D" : m <= 2880 ? "1W" : m <= 10080 ? "1M" : m <= 43800 ? "3M" : m <= 131400 ? "6M" : "12M"
+
+float baseMin = timeframe.in_seconds(timeframe.period) / 60.0
+string tfe0 = timeframe.period
+string tfe1 = f_autoTF(baseMin)
+string tfe2 = f_autoTF(timeframe.in_seconds(tfe1) / 60.0)
+string tfe3 = f_autoTF(timeframe.in_seconds(tfe2) / 60.0)
+
+// DEDUPE GUARD (v11, found on the 1W chart: 1M→3M→3M): if a computed parent
+// equals its child the chain has saturated — clamp the effective tier count so
+// "no duplicate tiers" holds on ANY chart TF, and save the redundant request.
+int nTiers = nTiersIn
+if nTiers > 3 and tfe3 == tfe2
+    nTiers := 3
+if nTiers > 2 and tfe2 == tfe1
+    nTiers := 2
+if nTiers > 1 and tfe1 == tfe0
+    nTiers := 1
+
+// ── the intrabar order, measured — CHART TIMEFRAME ONLY (see header) ─────────
+f_childTf() =>
+    float s = timeframe.in_seconds(timeframe.period) / 12.0
+    s <= 60 ? "1" : s <= 300 ? "5" : s <= 900 ? "15" : "60"
+string ordTf = ordTfSel == "Auto (≈ chart/12)" ? f_childTf() : ordTfSel
+[chH, chL] = request.security_lower_tf(syminfo.tickerid, ordTf, [high, low])
+int ordSrc = ordOn ? kern.orderFromChild(chH, chL) : 0
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  EVERYTHING IN THIS BLOCK IS DCLadderSwingLab's CODE, UNCHANGED.
+//  f_metrics · f_streak · f_fitEdge · f_swShape · f_shape · f_pct · f_sgn.
+//  See that file for the reasoning behind each one — including the two
+//  2026-08-06 fixes (the path carried out to the pivot prices so straightness
+//  cannot exceed 100%, and int(math.floor(w / 2.0)) because `w / 2` is FLOAT
+//  division in Pine and the int declaration does not truncate it).
+// ═════════════════════════════════════════════════════════════════════════════
+f_metrics(array<float> cls, array<float> cabs, array<int> cflp, array<float> covl, int w, float atr, int endOff, float pStart, float pEnd, int dir) =>
+    int n = array.size(cls)
+    float straight = na
+    float smooth = na
+    float accel = na
+    float overlap = na
+    float angle = na
+    int iEnd = n - 1 - endOff
+    int i0   = iEnd - w
+    float height = na(pStart) or na(pEnd) ? na : math.abs(pEnd - pStart)
+    if i0 >= 0 and iEnd < n and w >= 1 and not na(atr) and atr > 0
+        float gross = array.get(cabs, iEnd) - array.get(cabs, i0)
+        if not na(pStart)
+            gross += math.abs(array.get(cls, i0) - pStart)
+        if not na(pEnd)
+            gross += math.abs(pEnd - array.get(cls, iEnd))
+        straight := gross > 0 and not na(height) ? height / gross : na
+        if w >= 3
+            int flips = array.get(cflp, iEnd) - array.get(cflp, i0 + 1)
+            smooth := 1.0 - (1.0 * flips / (w - 1))
+        float ov = array.get(covl, iEnd) - array.get(covl, i0)
+        overlap := ov / w
+        int half = int(math.floor(w / 2.0))
+        if w >= 3 and half >= 1
+            int iMid = iEnd - (w - half)
+            float dC1 = array.get(cls, iMid) - array.get(cls, i0)
+            float dC2 = array.get(cls, iEnd) - array.get(cls, iMid)
+            float rate1 = dC1 / (half * atr)
+            float rate2 = dC2 / ((w - half) * atr)
+            accel := dir * (rate2 - rate1)
+        float heightAtr = na(height) ? na : height / atr
+        angle := na(heightAtr) ? na : math.todegrees(math.atan((heightAtr / w) / angleRef))
+    [straight, smooth, accel, overlap, angle]
+
+f_streak(int w, int endOff) =>
+    int lim = math.min(w, streakCap)
+    int best = 0
+    int cur = 0
+    int prevSgn = 0
+    if lim >= 1
+        for i = lim - 1 to 0
+            int k = i + endOff
+            int sgn = close[k] > close[k + 1] ? 1 : close[k] < close[k + 1] ? -1 : 0
+            cur := sgn == 0 ? 0 : sgn == prevSgn ? cur + 1 : 1
+            best := math.max(best, cur)
+            prevSgn := sgn
+    best
+
+int swFitCap = 20
+f_fitEdge(int bLast, int n, bool upper, float atr) =>
+    float y0 = na
+    float y1 = na
+    int base = bar_index - bLast
+    if n == 1
+        float v = upper ? high[base] : low[base]
+        y0 := v
+        y1 := v
+    else if n > 1
+        float eps = nz(atr) * 0.000001
+        float best = na
+        for a = 0 to n - 2
+            float ya = upper ? high[base + (n - 1 - a)] : low[base + (n - 1 - a)]
+            for b = a + 1 to n - 1
+                float yb = upper ? high[base + (n - 1 - b)] : low[base + (n - 1 - b)]
+                float m = (yb - ya) / (b - a)
+                float c = ya - m * a
+                bool ok = true
+                float cost = 0.0
+                for k = 0 to n - 1
+                    float yk = upper ? high[base + (n - 1 - k)] : low[base + (n - 1 - k)]
+                    float gap = upper ? (m * k + c) - yk : yk - (m * k + c)
+                    if gap < -eps
+                        ok := false
+                    cost += gap
+                if ok and (na(best) or cost < best)
+                    best := cost
+                    y0 := c
+                    y1 := m * (n - 1) + c
+    [y0, y1]
+
+f_swShape(float tY0, float tY1, float bY0, float bY1) =>
+    float riseT = tY1 - tY0
+    float riseB = bY1 - bY0
+    float w0 = tY0 - bY0
+    float w1 = tY1 - bY1
+    float cut = math.max((w0 + w1) * 0.05, 1e-9)
+    bool tUp = riseT > cut
+    bool tDn = riseT < -cut
+    bool bUp = riseB > cut
+    bool bDn = riseB < -cut
+    bool conv = w0 > 0 and w1 < w0 * 0.8
+    bool divg = w0 > 0 and w1 > w0 * 1.25
+    string s = ""
+    if not tUp and not tDn and bUp
+        s := "ASC TRI"
+    if s == "" and not tUp and not tDn and bDn
+        s := "BROAD ↓"
+    if s == "" and not bUp and not bDn and tDn
+        s := "DESC TRI"
+    if s == "" and not bUp and not bDn and tUp
+        s := "BROAD ↑"
+    if s == "" and tDn and bUp
+        s := "SYM TRI"
+    if s == "" and tUp and bDn
+        s := "MEGAPHONE"
+    if s == "" and tUp and bUp
+        s := conv ? "RISE WEDGE" : divg ? "RISE BROAD" : "RISE CHAN"
+    if s == "" and tDn and bDn
+        s := conv ? "FALL WEDGE" : divg ? "FALL BROAD" : "FALL CHAN"
+    if s == ""
+        s := "RECT"
+    s
+
+f_shape(float accel) =>
+    na(accel) ? "—" : accel > buildThresh ? "BUILDING" : accel < -buildThresh ? "CLIMAX" : "EVEN"
+
+f_pct(float x) => na(x) ? "—" : str.tostring(math.round(x * 100)) + "%"
+f_sgn(float x) => na(x) ? "—" : (x >= 0 ? "+" : "") + str.tostring(x, "#.##")
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  ONE TIMEFRAME'S WHOLE LANE, AS A FUNCTION OF THE CONTEXT IT RUNS IN
+//
+//  Called directly for the chart timeframe and inside request.security for each
+//  parent. Every built-in it touches (bar_index, high/low/close, time, ta.atr)
+//  remaps to whichever timeframe it is running in, so a parent gets its own
+//  kernel book, its own ATR and its own rings off its own real bars.
+//
+//  var state is per CALL SITE, so the four calls are fully independent — the
+//  same pattern DC Tape Table's f_tape and the Swing Lab's f_lane rely on.
+//
+//  It returns SCALARS, not drawings: a parent has no chart-bar index to draw at,
+//  and Pine cannot carry arrays or drawing handles out of a request. So the
+//  label TEXT is built here and comes back as a string, and every position comes
+//  back as a TIME (UNIX ms) for the main script to draw with xloc.bar_time.
+// ═════════════════════════════════════════════════════════════════════════════
+f_tier(string tag, float theta, int ordIn, float lblOff, string ordSrcName) =>
+    var kern.PivotBook pb = kern.newPivotBook(1, 64)
+    var array<float> tierMul = array.new_float(1, 1.0)
+    var array<float> cls  = array.new_float(0)
+    var array<float> cabs = array.new_float(0)
+    var array<int>   cflp = array.new_int(0)
+    var array<float> covl = array.new_float(0)
+    var kern.SidewaysBook swb = kern.newSidewaysBook(1, 64)
+
+    var float swP = na          // most recent confirmed pivot price
+    var int   swB = na          // its BAR (this timeframe's own bar_index)
+    var int   swT = na          // its TIME — what the main script draws at
+    var float swPrevP = na      // the pivot before it, for the pullback ratio
+    var int   swPrevT = na
+
+    // the counter the main script watches for an edge: it ticks once per new
+    // confirmed pivot, which is how a parent tells the chart "a pivot landed"
+    var int    pvCount = 0
+    var float  oPvP = na
+    var int    oPvT = na
+    var float  oPvY = na
+    var int    oPvHi = 0
+    var string oPvTx = ""
+    var float  oPvFromP = na
+    var int    oPvFromT = na
+
+    float atrV  = ta.atr(14)
+    float eqTol = nz(atrV) * 0.1
+
+    [confMask, devMask] = kern.pivotTick(pb, theta, atrV, eqTol, true, true, tierMul, ordIn)
+    [swOpen, swClose]   = kern.sidewaysTick(swb, swMinBars, eqTol, confMask)
+    [devD, devEP, devEB, devEBody] = kern.devPivot(pb, 0)
+
+    bool  rawHit = kern.bitGet(confMask, 0)
+    float rawP = na
+    int   rawB = na
+    bool  rawHi = false
+    if rawHit
+        [m0p, m0b, m0cb, m0hi, m0tg, m0bd] = kern.pivotAt(pb, 0, 0)
+        rawP  := m0p
+        rawB  := m0b
+        rawHi := m0hi
+
+    // ring maintenance — every bar, unconditionally
+    int nPrev = array.size(cls)
+    float prevC = nPrev > 0 ? array.get(cls, nPrev - 1) : close
+    float prevA = nPrev > 0 ? array.get(cabs, nPrev - 1) : 0.0
+    int   prevF = nPrev > 0 ? array.get(cflp, nPrev - 1) : 0
+    float prevV = nPrev > 0 ? array.get(covl, nPrev - 1) : 0.0
+    int sgn = close > prevC ? 1 : close < prevC ? -1 : 0
+    var int lastSgn = 0
+    int flip = sgn != 0 and lastSgn != 0 and sgn != lastSgn ? 1 : 0
+    lastSgn := sgn != 0 ? sgn : lastSgn
+    float rng1 = nz(high[1] - low[1])
+    float ov = rng1 > 0 ? math.max(0.0, math.min(high, high[1]) - math.max(low, low[1])) / rng1 : 0.0
+    array.push(cls, close)
+    array.push(cabs, prevA + math.abs(close - prevC))
+    array.push(cflp, prevF + flip)
+    array.push(covl, prevV + ov)
+    if array.size(cls) > ringCap + 2
+        array.remove(cls, 0)
+        array.remove(cabs, 0)
+        array.remove(cflp, 0)
+        array.remove(covl, 0)
+
+    // ── a pivot confirmed on this bar: describe the leg that arrived at it ────
+    if rawHit
+        float p0 = rawP
+        int   b0 = rawB
+        bool  hi0 = rawHi
+        if not na(swP) and not na(swB) and b0 > swB
+            int w = b0 - swB
+            int barsN = w + 1
+            int endOff = math.max(0, bar_index - b0)
+            float thisLeg = math.abs(p0 - swP)
+            [straight, smooth, accel, overlap, angle] = f_metrics(cls, cabs, cflp, covl, w, atrV, endOff, swP, p0, hi0 ? 1 : -1)
+            int streak = f_streak(w, endOff)
+            float priorLeg = na(swPrevP) ? na : math.abs(swP - swPrevP)
+            float pull = na(priorLeg) or priorLeg <= 0 ? na : thisLeg / priorLeg
+            string shape = f_shape(accel)
+            oPvTx := tag + " " + (hi0 ? "▲ up-leg" : "▼ down-leg") + "\n" +
+               "straight " + f_pct(straight) + " · smooth " + f_pct(smooth) + " · pullback " + f_pct(pull) + "\n" +
+               "accel " + f_sgn(accel) + " · overlap " + f_pct(overlap) + " · streak " + str.tostring(streak) + " · " + shape + "\n" +
+               "angle " + (na(angle) ? "—" : str.tostring(angle, "#") + "°") + "  (" + str.tostring(barsN) + " bars, θ" + str.tostring(theta, "#.##") + ")"
+            oPvFromP := swP
+            oPvFromT := swT
+            oPvP  := p0
+            // the pivot's own bar TIME — bar_index − b0 bars back from here
+            oPvT  := time[math.max(0, bar_index - b0)]
+            oPvHi := hi0 ? 1 : 0
+            oPvY  := p0 + lblOff * nz(atrV) * (hi0 ? 1 : -1)
+            pvCount += 1
+        swPrevP := swP
+        swPrevT := swT
+        swP := p0
+        swB := b0
+        swT := time[math.max(0, bar_index - b0)]
+
+    // ── the DEVELOPING leg — measured to its EXTREME (option A), repaints ─────
+    int    dvOn = 0
+    float  dvP = na
+    int    dvT = na
+    float  dvY = na
+    int    dvHi = 0
+    string dvTx = ""
+    float  dvFromP = na
+    int    dvFromT = na
+    if devD != 0 and not na(swP) and not na(swB)
+        int eb = devEB
+        float ep = devEP
+        if eb > swB
+            int w = eb - swB
+            int barsN = w + 1
+            int endOff = math.max(0, bar_index - eb)
+            bool hi0 = devD == 1
+            float priorLeg = na(swPrevP) ? na : math.abs(swP - swPrevP)
+            float thisLeg  = math.abs(ep - swP)
+            [straight, smooth, accel, overlap, angle] = f_metrics(cls, cabs, cflp, covl, w, atrV, endOff, swP, ep, hi0 ? 1 : -1)
+            int streak = f_streak(w, endOff)
+            float pull = na(priorLeg) or priorLeg <= 0 ? na : thisLeg / priorLeg
+            string shape = f_shape(accel)
+            int sinceExt = math.max(0, bar_index - eb)
+            string extAge = sinceExt == 0 ? "at the " + (hi0 ? "high" : "low") : (hi0 ? "high " : "low ") + str.tostring(sinceExt) + (sinceExt == 1 ? " bar ago" : " bars ago")
+            dvTx := tag + " " + (hi0 ? "▲ up-leg" : "▼ down-leg") + " (live)\n" +
+               "straight " + f_pct(straight) + " · smooth " + f_pct(smooth) + " · pullback " + f_pct(pull) + "\n" +
+               "accel " + f_sgn(accel) + " · overlap " + f_pct(overlap) + " · streak " + str.tostring(streak) + " · " + shape + "\n" +
+               "angle " + (na(angle) ? "—" : str.tostring(angle, "#") + "°") + "  (" + str.tostring(barsN) + " bars · " + extAge + ")"
+            dvOn := 1
+            dvP  := ep
+            dvT  := time[math.max(0, bar_index - eb)]
+            dvY  := (hi0 ? high : low) + lblOff * nz(atrV) * (hi0 ? 1 : -1)
+            dvHi := hi0 ? 1 : 0
+            dvFromP := swP
+            dvFromT := swT
+
+    // ── the live SIDEWAYS run: two enclosing lines + the shape they make ──────
+    int    sOn = 0
+    int    sT0 = na
+    int    sT1 = na
+    float  sTop0 = na
+    float  sTop1 = na
+    float  sBot0 = na
+    float  sBot1 = na
+    float  sY = na
+    string sTx = ""
+    [sB0, sLen, sHi, sLo] = kern.sidewaysLive(swb, 0)
+    if sLen >= swMinBars and not na(sB0) and not na(sHi) and not na(sLo)
+        int sB1  = sB0 + sLen - 1
+        int nFit = math.min(sLen, swFitCap)
+        int xL   = sB1 - (nFit - 1)
+        [tY0, tY1] = f_fitEdge(sB1, nFit, true,  atrV)
+        [bY0, bY1] = f_fitEdge(sB1, nFit, false, atrV)
+        sTx   := f_swShape(tY0, tY1, bY0, bY1)
+        sOn   := 1
+        sT0   := time[math.max(0, bar_index - xL)]
+        sT1   := time[math.max(0, bar_index - sB1)]
+        sTop0 := tY0
+        sTop1 := tY1
+        sBot0 := bY0
+        sBot1 := bY1
+        sY    := bY1 - lblOff * nz(atrV)
+
+    // ── THE OUTSIDE-BAR ORDER, SHOWN FOR CHECKING ───────────────────────────
+    // An OUTSIDE bar makes a higher high AND a lower low than the bar before it.
+    // It is the case where the order matters most and where the bar's own shape
+    // says least — so this is what has to be checked before anything drawn on
+    // top of it can be trusted.
+    //
+    // The point of the label is not the answer, it is the PROVENANCE: measured
+    // off child bars, or guessed from the body. Pine can only measure on the
+    // chart timeframe, so every parent's mark reads GUESS, on purpose and
+    // visibly. Python has no such limit and will not have guesses here at all.
+    //
+    // The body guess is the kernel's own (f_hiFirst): a bar that closed DOWN is
+    // assumed to have made its high first. A doji — open and close identical —
+    // has no body to read, so it is reported honestly as unknown rather than
+    // given an answer.
+    var int    obCount = 0
+    var int    obT = na
+    var float  obY = na
+    var string obTx = ""
+    if high > high[1] and low < low[1]
+        bool measured = ordIn != 0
+        int  eff = ordIn != 0 ? ordIn : close < open ? 1 : close > open ? -1 : 0
+        string which = eff == 1 ? "high first" : eff == -1 ? "low first" : "unknown (no body to read)"
+        obTx := tag + " outside bar\n" + which + " · " + (measured ? "measured (" + ordSrcName + ")" : "GUESS (body)")
+        obT  := time
+        obY  := high + lblOff * nz(atrV) * 0.5
+        obCount += 1
+
+    [pvCount, oPvT, oPvP, oPvY, oPvHi, oPvTx, oPvFromT, oPvFromP,
+     dvOn, dvT, dvP, dvY, dvHi, dvTx, dvFromT, dvFromP,
+     sOn, sT0, sT1, sTop0, sTop1, sBot0, sBot1, sY, sTx, kern.bitGet(swClose, 0) ? 1 : 0,
+     obCount, obT, obY, obTx]
+
+// ── run the four tiers ───────────────────────────────────────────────────────
+// T0 runs in the chart's own context, so it gets the MEASURED intrabar order.
+// The parents run inside request.security and pass 0 (= unknown, use the body
+// guess) — Pine forbids the lower-timeframe request they would need. lookahead
+// stays at its default (off), so a parent's value only surfaces once that
+// parent's bar has closed. That is what keeps the parent rows honest on history.
+[c0, pt0, pp0, py0, ph0, px0, pft0, pfp0, d0, dt0, dp0, dy0, dh0, dx0, dft0, dfp0, s00, st00, st10, stp00, stp10, sbt00, sbt10, sy0, sx0, sc0, o0, ot0, oy0, ox0] = f_tier("T0 " + tfe0, f_theta(tfe0), ordSrc, labOff, ordTf)
+
+[c1, pt1, pp1, py1, ph1, px1, pft1, pfp1, d1, dt1, dp1, dy1, dh1, dx1, dft1, dfp1, s01, st01, st11, stp01, stp11, sbt01, sbt11, sy1, sx1, sc1, o1, ot1, oy1, ox1] = request.security(syminfo.tickerid, tfe1, f_tier("T1 " + tfe1, f_theta(tfe1), 0, labOff, "—"))
+
+[c2, pt2, pp2, py2, ph2, px2, pft2, pfp2, d2, dt2, dp2, dy2, dh2, dx2, dft2, dfp2, s02, st02, st12, stp02, stp12, sbt02, sbt12, sy2, sx2, sc2, o2, ot2, oy2, ox2] = request.security(syminfo.tickerid, tfe2, f_tier("T2 " + tfe2, f_theta(tfe2), 0, labOff, "—"))
+
+[c3, pt3, pp3, py3, ph3, px3, pft3, pfp3, d3, dt3, dp3, dy3, dh3, dx3, dft3, dfp3, s03, st03, st13, stp03, stp13, sbt03, sbt13, sy3, sx3, sc3, o3, ot3, oy3, ox3] = request.security(syminfo.tickerid, tfe3, f_tier("T3 " + tfe3, f_theta(tfe3), 0, labOff, "—"))
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  WHERE A PARENT'S PIVOT BELONGS ON THE X AXIS
+// ═════════════════════════════════════════════════════════════════════════════
+// A parent bar has ONE timestamp — the moment it opened. Drawing a 1-hour pivot
+// there puts the high up to an hour to the left of where price actually made it,
+// and the swing line turns in the wrong place (Amir, chart, 2026-08-06).
+//
+// The pivot is a real event at a real time. So each parent bar is opened up and
+// the CHART bar that made its high — and the one that made its low — is tracked
+// as the parent bar forms. Those are the times the line's vertices belong at.
+//
+// Cost is O(1) per bar per tier: two comparisons and a ring write. `time(tf)`
+// gives the open time of the parent bar the current chart bar belongs to, with
+// no request of its own.
+//
+// The ring is keyed by that open time, which is exactly what the request returns
+// alongside each pivot, so the lookup is a short scan from the newest entry
+// back. A pivot confirms within a few parent bars, so it is always near the end.
+int xrCap = 300
+f_xring(string tf) =>
+    var array<int> kT   = array.new_int(0)     // parent bar open time (the key)
+    var array<int> kHi  = array.new_int(0)     // chart bar time that made its high
+    var array<int> kLo  = array.new_int(0)     // …and its low
+    var array<int> kEnd = array.new_int(0)     // its LAST chart bar, for spans
+    var float rHi = na
+    var float rLo = na
+    int pt = time(tf)
+    bool fresh = na(pt) ? false : (na(pt[1]) or pt != pt[1])
+    if not na(pt)
+        if fresh
+            rHi := high
+            rLo := low
+            array.push(kT, pt)
+            array.push(kHi, time)
+            array.push(kLo, time)
+            array.push(kEnd, time)
+            if array.size(kT) > xrCap
+                array.shift(kT)
+                array.shift(kHi)
+                array.shift(kLo)
+                array.shift(kEnd)
+        if not fresh and array.size(kT) > 0
+            int last = array.size(kT) - 1
+            if high > rHi
+                rHi := high
+                array.set(kHi, last, time)
+            if low < rLo
+                rLo := low
+                array.set(kLo, last, time)
+            array.set(kEnd, last, time)
+    [kT, kHi, kLo, kEnd]
+
+// newest-first scan; returns the parent bar's own open time unchanged when the
+// key is not in the ring (older than the window), so nothing ever draws at na
+f_xat(array<int> kT, array<int> kHi, array<int> kLo, int pt, bool wantHi) =>
+    int found = na
+    int n = array.size(kT)
+    if not na(pt) and n > 0
+        for j = 0 to n - 1
+            int i = n - 1 - j
+            if na(found) and array.get(kT, i) == pt
+                found := array.get(wantHi ? kHi : kLo, i)
+    na(found) ? pt : found
+
+f_xend(array<int> kT, array<int> kEnd, int pt) =>
+    int found = na
+    int n = array.size(kT)
+    if not na(pt) and n > 0
+        for j = 0 to n - 1
+            int i = n - 1 - j
+            if na(found) and array.get(kT, i) == pt
+                found := array.get(kEnd, i)
+    na(found) ? pt : found
+
+[k0T, k0Hi, k0Lo, k0End] = f_xring(tfe0)
+[k1T, k1Hi, k1Lo, k1End] = f_xring(tfe1)
+[k2T, k2Hi, k2Lo, k2End] = f_xring(tfe2)
+[k3T, k3Hi, k3Lo, k3End] = f_xring(tfe3)
+
+// ── DRAWING ──────────────────────────────────────────────────────────────────
+// One block per tier, identical in shape, all at TIMES (xloc.bar_time) because a
+// parent's pivot bar has no chart-bar index of its own.
+//
+// A confirmed pivot draws a PERMANENT line + label the moment that tier's pivot
+// counter ticks. The developing leg reuses ONE line and ONE label per tier and
+// moves them every bar, so the live leg repaints in place instead of littering
+// the chart — the same live-then-freeze pattern the Swing Lab uses.
+//
+// var state is per call site again, so the four f_draw calls keep their own
+// handles and never touch each other's drawings.
+f_draw(int cnt, int pTin, float pP, float pY, int pHi, string pTx, int pfTin, float pfP,
+       int dOn, int dTin, float dP, float dY, int dHi, string dTx, int dfTin, float dfP,
+       int sOn, int sT0, int sT1in, float sTop0, float sTop1, float sBot0, float sBot1, float sY, string sTx, int sEnd,
+       int obCnt, int obTin, float obY, string obTx,
+       array<int> kT, array<int> kHi, array<int> kLo, array<int> kEnd,
+       bool shLine, bool shLab, bool shSw, color col) =>
+    var int   prevCnt = 0
+    var int   prevOb = 0
+
+    // every x below is the parent bar's OPEN time as it came out of the request;
+    // move each one to the chart bar that actually made that extreme. A leg that
+    // ARRIVES at a high started at a low, so its two ends look up opposite sides.
+    int pT  = f_xat(kT, kHi, kLo, pTin,  pHi == 1)
+    int pfT = f_xat(kT, kHi, kLo, pfTin, pHi != 1)
+    int dT  = f_xat(kT, kHi, kLo, dTin,  dHi == 1)
+    int dfT = f_xat(kT, kHi, kLo, dfTin, dHi != 1)
+    int obT = f_xat(kT, kHi, kLo, obTin, true)
+    // a sideways run spans whole bars: it starts at the first bar's open and
+    // ends at its LAST chart bar, not at the last parent bar's open
+    int sT1 = f_xend(kT, kEnd, sT1in)
+    var line  dLn = na
+    var label dLab = na
+    var line  swTop = na
+    var line  swBot = na
+    var label swLab = na
+
+    if cnt != prevCnt and not na(pT) and not na(pfT)
+        if shLine
+            line.new(pfT, pfP, pT, pP, xloc = xloc.bar_time, color = col, width = 1)
+        if shLab
+            label.new(pT, pY, pTx, xloc = xloc.bar_time, style = pHi == 1 ? label.style_label_down : label.style_label_up, color = color.new(col, 78), textcolor = color.new(color.white, 5), size = size.small)
+    prevCnt := cnt
+
+    if dOn == 1 and not na(dT) and not na(dfT)
+        if shLine
+            if na(dLn)
+                dLn := line.new(dfT, dfP, dT, dP, xloc = xloc.bar_time, color = color.new(col, 35), width = 1, style = line.style_dashed)
+            else
+                line.set_xy1(dLn, dfT, dfP)
+                line.set_xy2(dLn, dT, dP)
+                dLn
+        if shLab
+            // the LIVE label rides the CURRENT chart bar so it stays at the
+            // right edge once price pulls back off the extreme; the LINE still
+            // ends at the true extreme
+            if na(dLab)
+                dLab := label.new(time, dY, dTx, xloc = xloc.bar_time, style = dHi == 1 ? label.style_label_down : label.style_label_up, color = color.new(col, 88), textcolor = color.new(color.white, 15), size = size.small)
+            else
+                label.set_xy(dLab, time, dY)
+                label.set_text(dLab, dTx)
+                dLab
+
+    if shSw and sOn == 1 and not na(sT0) and not na(sT1)
+        if na(swTop)
+            swTop := line.new(sT0, sTop0, sT1, sTop1, xloc = xloc.bar_time, color = col, width = 1)
+            swBot := line.new(sT0, sBot0, sT1, sBot1, xloc = xloc.bar_time, color = col, width = 1)
+        else
+            line.set_xy1(swTop, sT0, sTop0)
+            line.set_xy2(swTop, sT1, sTop1)
+            line.set_xy1(swBot, sT0, sBot0)
+            line.set_xy2(swBot, sT1, sBot1)
+            swTop
+        if na(swLab)
+            swLab := label.new(sT1, sY, sTx, xloc = xloc.bar_time, style = label.style_label_up, color = color.new(col, 88), textcolor = color.new(color.white, 15), size = size.small)
+        else
+            label.set_xy(swLab, sT1, sY)
+            label.set_text(swLab, sTx)
+            swLab
+    // the run ended — release the handles so it stands as history and the NEXT
+    // run builds its own lines instead of dragging these ones along
+    if sEnd == 1
+        swTop := na
+        swBot := na
+        swLab := na
+
+    // every outside bar gets a permanent mark saying which extreme printed
+    // first AND whether that was measured or guessed
+    if ordDbg and obCnt != prevOb and not na(obT)
+        label.new(obT, obY, obTx, xloc = xloc.bar_time, style = label.style_label_down, color = color.new(col, 60), textcolor = color.new(color.white, 0), size = size.tiny)
+    prevOb := obCnt
+
+f_draw(c0, pt0, pp0, py0, ph0, px0, pft0, pfp0, d0, dt0, dp0, dy0, dh0, dx0, dft0, dfp0, s00, st00, st10, stp00, stp10, sbt00, sbt10, sy0, sx0, sc0, o0, ot0, oy0, ox0, k0T, k0Hi, k0Lo, k0End, show0, lab0, sw0, col0)
+if nTiers > 1
+    f_draw(c1, pt1, pp1, py1, ph1, px1, pft1, pfp1, d1, dt1, dp1, dy1, dh1, dx1, dft1, dfp1, s01, st01, st11, stp01, stp11, sbt01, sbt11, sy1, sx1, sc1, o1, ot1, oy1, ox1, k1T, k1Hi, k1Lo, k1End, show1, lab1, sw1, col1)
+if nTiers > 2
+    f_draw(c2, pt2, pp2, py2, ph2, px2, pft2, pfp2, d2, dt2, dp2, dy2, dh2, dx2, dft2, dfp2, s02, st02, st12, stp02, stp12, sbt02, sbt12, sy2, sx2, sc2, o2, ot2, oy2, ox2, k2T, k2Hi, k2Lo, k2End, show2, lab2, sw2, col2)
+if nTiers > 3
+    f_draw(c3, pt3, pp3, py3, ph3, px3, pft3, pfp3, d3, dt3, dp3, dy3, dh3, dx3, dft3, dfp3, s03, st03, st13, stp03, stp13, sbt03, sbt13, sy3, sx3, sc3, o3, ot3, oy3, ox3, k3T, k3Hi, k3Lo, k3End, show3, lab3, sw3, col3)

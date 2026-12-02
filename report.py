@@ -1085,8 +1085,9 @@ function histChartAt(sym,date){   // pick ONE fire: everything (marks, anatomy, 
   if(di&&di.value!==d&&typeof load==='function'){di.value=d;            // (scan/awareness/map/perf) as-of
     Promise.resolve(p).finally(()=>load(d));}}   // ...AFTER the chart lands (a cold-date rescan holds the scan lock ~1min)
 async function histChart(sym,fires){lastHistSym=sym;
-  const tc=document.getElementById('tkrcard');if(tc)tc.style.display='block';
-  loadTicker(sym);
+  const tc=document.getElementById('tkrcard'),b=document.getElementById('btntkr');
+  if(isTickerOn()){if(tc)tc.style.display='block';if(b)b.classList.add('on');loadTicker(sym);}
+  else{if(tc)tc.style.display='none';if(b)b.classList.remove('on');}
   const fireDate=(fires&&fires.length)?fires[fires.length-1].date:null;   // MTF pane reads AS OF
   if(fireDate&&fireDate.length>=10)renderMtf(sym,fireDate.slice(0,10));   // the breakout bar (PIT)
   if(cur==='backburner'){                               // fires recomputed on the chosen TF + RSI level
@@ -1754,8 +1755,9 @@ function cacheChart(key,j){CHARTS[key]=j;            // string keys preserve ins
   return j;}
 async function showChart(key){let data=CHARTS[key];
   const p=key.split('|'),sym=p[0],setup=p[1],tf=p[2];
-  curSym=sym;window.curDen=null;const tc=document.getElementById('tkrcard');
-  if(tc&&tc.style.display!=='none')loadTicker(sym);   // card follows the selected row
+  curSym=sym;window.curDen=null;const tc=document.getElementById('tkrcard'),b=document.getElementById('btntkr');
+  if(isTickerOn()&&tc&&tc.style.display!=='none')loadTicker(sym);   // card follows the selected row
+  else if(tc&&!isTickerOn()){tc.style.display='none';if(b)b.classList.remove('on');}
   window.curRow=(TABLES[setup]||[]).find(x=>x.symbol===sym&&x.tf===tf)||null;  // goggles r/R-target
   renderMtf(sym);
   const row=(TABLES[setup]||[]).find(x=>x.symbol===sym&&x.tf===tf)||{};
@@ -2090,9 +2092,18 @@ function measRedraw(){if(!measSvg)return;measSvg.innerHTML='';
 
 // ── Ticker card: sector/themes + performance + structure + live news for the selected symbol ──
 let curSym=null;
+window.tickerCardOn=localStorage.getItem('tickerCardOn')==='1';
+function isTickerOn(){return window.tickerCardOn===true;}
+(function(){
+  const el=document.getElementById('tkrcard'),b=document.getElementById('btntkr');
+  if(b)b.classList.toggle('on',window.tickerCardOn);
+  if(el)el.style.display=window.tickerCardOn?'block':'none';
+})();
 function pctc(v){return v==null?'—':'<span class="'+(v>0?'up':(v<0?'dn':''))+'">'+(v>0?'+':'')+v+'%</span>';}
-async function loadTicker(sym){const el=document.getElementById('tkrcard');if(!el||!sym)return;
-  el.style.display='block';el.innerHTML='<div class="hd">loading '+sym+'…</div>';
+async function loadTicker(sym){const el=document.getElementById('tkrcard'),b=document.getElementById('btntkr');if(!el||!sym)return;
+  if(!isTickerOn()){el.style.display='none';if(b)b.classList.remove('on');return;}
+  el.style.display='block';if(b)b.classList.add('on');
+  el.innerHTML='<div class="hd">loading '+sym+'…</div>';
   try{const j=await(await fetch('/api/ticker?symbol='+encodeURIComponent(sym))).json();
     if(j.error){el.innerHTML='<div class="hd">'+j.error+'</div>';return;}
     const p=j.perf||{},a=j.aware||{},nw=j.news||{};
@@ -2169,12 +2180,15 @@ document.getElementById('btntkr').onclick=()=>{const el=document.getElementById(
   // hidden covers BOTH the normal display:none case and "stranded in a hidden ancestor"
   // (e.g. the card was ⛶-expanded and the overlay closed unexpectedly) — offsetParent is
   // null whenever any ancestor hides the element, so the toggle can't get stuck
-  const hidden=el.style.display==='none'||!el.offsetParent;
+  const hidden=el.style.display==='none'||!el.offsetParent||!window.tickerCardOn;
   if(hidden){if(bigPh)closeBig();                 // pull it back out of the overlay if stranded
-    b.classList.add('on');el.style.display='block';
+    window.tickerCardOn=true;localStorage.setItem('tickerCardOn','1');
+    if(b)b.classList.add('on');if(el)el.style.display='block';
     if(curSym)loadTicker(curSym);
-    else el.innerHTML='<div class="hd">select a row (or click a map/history ticker) to fill this card</div>';}
-  else{el.style.display='none';b.classList.remove('on');}};
+    else if(el)el.innerHTML='<div class="hd">select a row (or click a map/history ticker) to fill this card</div>';}
+  else{
+    window.tickerCardOn=false;localStorage.setItem('tickerCardOn','0');
+    if(el)el.style.display='none';if(b)b.classList.remove('on');}};
 // ── generic panel expansion: MOVE the live element into a full-screen pane (zoom 1.45 makes
 //    every font/layout proportionally larger); closing moves it back where it lived ──
 let bigFrom=null,bigPh=null;
@@ -2196,10 +2210,11 @@ function expBtn(id,title){return '<span class="chip" style="cursor:pointer;margi
 
 // ── map click router: anything on the Map charts itself AND fills the ticker card ──
 function mapPick(kind,key){const el=document.getElementById('tkrcard'),b=document.getElementById('btntkr');
-  if(el){el.style.display='block';if(b)b.classList.add('on');}
-  if(kind==='theme')loadGroupCard('theme='+encodeURIComponent(key));
-  else if(kind==='sector')loadGroupCard('sector_etf='+encodeURIComponent(key));
-  else{curSym=key;renderMtf(key);chartTF(key,'1D');loadTicker(key);}}   // goggles too (mapPick is THE opener)
+  if(kind==='theme'){if(el){el.style.display='block';if(b)b.classList.add('on');}loadGroupCard('theme='+encodeURIComponent(key));}
+  else if(kind==='sector'){if(el){el.style.display='block';if(b)b.classList.add('on');}loadGroupCard('sector_etf='+encodeURIComponent(key));}
+  else{curSym=key;renderMtf(key);chartTF(key,'1D');
+    if(isTickerOn()){if(el)el.style.display='block';if(b)b.classList.add('on');loadTicker(key);}
+    else{if(el)el.style.display='none';if(b)b.classList.remove('on');}}}
 let groupCard=null, groupSort='w1';   // last theme/sector card payload + member sort key
 function drawGroupCard(){const el=document.getElementById('tkrcard'),j=groupCard;if(!el||!j)return;
   const p=j.perf||{};

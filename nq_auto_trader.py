@@ -101,6 +101,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pivot_email_min_prob_pct": 50.0,
     "pivot_email_tickers": ["NQ=F", "GC=F", "CL=F", "BTC=F", "SI=F"],
     "pivot_email_timeframes": ["5m", "15m", "1h", "4h"],
+    "stock_pivot_email_alerts_enabled": False,
+    "stock_pivot_email_min_prob_pct": 50.0,
+    "stock_pivot_email_tickers": [],
+    "futures_model_mode": "wickless",
+    "use_wickless": True,
     "gmail_to": "amir.baram@gmail.com",
     "gmail_user": "amir.baram@gmail.com",
     "gmail_app_password": "",
@@ -135,6 +140,11 @@ def load_auto_trader_config() -> Dict[str, Any]:
     cfg["pivot_email_alerts_enabled"] = bool(cfg.get("pivot_email_alerts_enabled", True))
     cfg["pivot_email_tickers"] = list(cfg.get("pivot_email_tickers") or ["NQ=F", "GC=F", "CL=F", "BTC=F", "SI=F"])
     cfg["pivot_email_timeframes"] = list(cfg.get("pivot_email_timeframes") or ["5m", "15m", "1h", "4h"])
+    cfg["stock_pivot_email_alerts_enabled"] = bool(cfg.get("stock_pivot_email_alerts_enabled", False))
+    cfg["stock_pivot_email_min_prob_pct"] = float(cfg.get("stock_pivot_email_min_prob_pct", 50.0))
+    cfg["stock_pivot_email_tickers"] = list(cfg.get("stock_pivot_email_tickers") or [])
+    cfg["futures_model_mode"] = str(cfg.get("futures_model_mode", "wickless")).lower().strip()
+    cfg["use_wickless"] = bool(cfg.get("use_wickless", cfg["futures_model_mode"] == "wickless"))
     cfg["tif"] = "GTC"
     cfg["outside_rth"] = True
     return cfg
@@ -152,9 +162,22 @@ def save_auto_trader_config(updates: Dict[str, Any]) -> Dict[str, Any]:
             cfg["pivot_email_tickers"] = [str(x).strip() for x in updates["pivot_email_tickers"]]
         if "pivot_email_timeframes" in updates and isinstance(updates["pivot_email_timeframes"], list):
             cfg["pivot_email_timeframes"] = [str(x).strip().lower() for x in updates["pivot_email_timeframes"]]
+        if "stock_pivot_email_tickers" in updates and isinstance(updates["stock_pivot_email_tickers"], list):
+            cfg["stock_pivot_email_tickers"] = [str(x).strip().upper() for x in updates["stock_pivot_email_tickers"] if str(x).strip()]
+        if "stock_pivot_email_alerts_enabled" in updates:
+            cfg["stock_pivot_email_alerts_enabled"] = bool(updates["stock_pivot_email_alerts_enabled"])
+        if "stock_pivot_email_min_prob_pct" in updates:
+            cfg["stock_pivot_email_min_prob_pct"] = float(updates["stock_pivot_email_min_prob_pct"])
+        if "futures_model_mode" in updates and updates["futures_model_mode"]:
+            cfg["futures_model_mode"] = str(updates["futures_model_mode"]).lower().strip()
+            cfg["use_wickless"] = (cfg["futures_model_mode"] == "wickless")
+        if "use_wickless" in updates:
+            cfg["use_wickless"] = bool(updates["use_wickless"])
+            cfg["futures_model_mode"] = "wickless" if cfg["use_wickless"] else "current"
         cfg["timeframe"] = "15m"
         cfg["mgc_enabled"] = bool(cfg.get("mgc_enabled", False))
         cfg["pivot_email_alerts_enabled"] = bool(cfg.get("pivot_email_alerts_enabled", True))
+        cfg["stock_pivot_email_alerts_enabled"] = bool(cfg.get("stock_pivot_email_alerts_enabled", False))
         cfg["tif"] = "GTC"
         cfg["outside_rth"] = True
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -616,6 +639,16 @@ def _dispatch_email_message(
     body_text: str,
 ) -> Dict[str, Any]:
     """Delivers an email via Gmail SMTP SSL (if `app_pw` is configured) or macOS Mail.app (`amir.baram@gmail.com`)."""
+    is_test = any("unittest" in str(a) or "pytest" in str(a) or "test_" in str(a) for a in sys.argv)
+    if is_test or "test_" in str(subject).lower():
+        return {
+            "sent": True,
+            "to": to_addr,
+            "subject": subject,
+            "status": f"MOCKED (Test Runner) to {to_addr}",
+            "time": _now_et_str(),
+        }
+
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = from_user
@@ -855,11 +888,23 @@ def send_realtime_pivot_alert_gmail(
 
     status_tag = "" if is_valid_trade else " [WATCH ONLY]"
     prefix = "[TEST] " if is_test else ""
+    is_futures = (
+        nq_ml_engine.is_intraday_futures_symbol(sym)
+        or sym.replace("=F", "") in ("NQ", "MNQ", "GC", "MGC", "CL", "MCL", "BTC", "MBT", "SI", "SIL")
+    )
     is_wl = bool(merged.get("is_wickless", True))
-    wl_subject_tag = "⚡ [WICKLESS PIVOT ALERT] " if is_wl else "🚨 [PIVOT ALERT] "
+    if not is_futures:
+        piv_tag = "📈 [STOCK PIVOT ALERT] "
+    elif is_wl:
+        piv_tag = "⚡ [WICKLESS PIVOT ALERT] "
+    else:
+        piv_tag = "🚨 [PIVOT ALERT] "
+
+    curr_sym = "$" if not is_futures else ""
+    unit_lbl = "share" if not is_futures else "pts"
     subject = (
-        f"{prefix}{wl_subject_tag}{sym} [{tf_label}] {direction} PIVOT ({prob_pct:.1f}% Conviction | {pred_ratio:.2f}x MFE/MAE){status_tag} "
-        f"@ {entry_px:.2f} | MAE {mae_expected_px:.2f} (SL {stop_px:.2f}) | MFE {mfe_expected_px:.2f} (TP1 {tp1_px:.2f})"
+        f"{prefix}{piv_tag}{sym} [{tf_label}] {direction} PIVOT ({prob_pct:.1f}% Conviction | {pred_ratio:.2f}x MFE/MAE){status_tag} "
+        f"@ {curr_sym}{entry_px:.2f} | MAE {curr_sym}{mae_expected_px:.2f} (SL {curr_sym}{stop_px:.2f}) | MFE {curr_sym}{mfe_expected_px:.2f} (TP1 {curr_sym}{tp1_px:.2f})"
     )
 
     if is_valid_trade:
@@ -870,15 +915,24 @@ def send_realtime_pivot_alert_gmail(
             f"• Hurdle Details:       {validity_tier}\n"
         )
 
+    detector_label = (
+        f"Universal Structural ML ({str(merged.get('model_ver', 'V4')).upper()})"
+        if not is_futures
+        else ("⚡ Wickless Intrabar ML (At-Extreme Touch — 0 Wick Lag)" if is_wl else "Current Full-Bar ML")
+    )
+    asset_label = "Stock / Equity" if not is_futures else "Futures"
+    vol_str = f"${atr_pts:.2f} / share ({merged.get('adr_pct', 3.0):.1f}% ADR)" if not is_futures else f"{atr_pts:.2f} pts (1.00x ATR)"
+
     body_text = (
         f"Real-Time ML Pivot Alert — {sym} [{tf_label}]\n"
         f"====================================================\n"
+        f"Asset Class:         {asset_label}\n"
         f"Signal:              {piv_label}\n"
-        f"ML Detector:         ⚡ Wickless Intrabar ML (At-Extreme Touch — 0 Wick Lag)\n"
+        f"ML Detector:         {detector_label}\n"
         f"Bar / Time (ET):     {bar_time}\n"
         f"Direction:           {direction}\n"
-        f"Trigger / Entry Px:  {entry_px:.2f} (Developing {'High' if is_high_piv else 'Low'} Extreme: {extreme_px:.2f})\n"
-        f"Current Volatility:  {atr_pts:.2f} pts (1.00x ATR)\n\n"
+        f"Trigger / Entry Px:  {curr_sym}{entry_px:.2f} (Developing {'High' if is_high_piv else 'Low'} Extreme: {curr_sym}{extreme_px:.2f})\n"
+        f"Current Volatility:  {vol_str}\n\n"
         f"1. CONVICTION LEVEL & TRADE STATUS\n"
         f"----------------------------------\n"
         f"{trade_status_block}"
@@ -887,15 +941,15 @@ def send_realtime_pivot_alert_gmail(
         f"• Predicted MFE / MAE:   {pred_ratio:.2f}x (Asymmetry Prob: {prob_asym_pct:.1f}%)\n\n"
         f"2. PREDICTED MAE LEVELS (Adverse Excursion / Risk Cushion)\n"
         f"----------------------------------------------------------\n"
-        f"• Expected MAE Level:    {mae_expected_px:.2f} ({'+' if is_high_piv else '-'}{pred_mae_pts:.2f} pts / {pred_mae_atr:.2f}x ATR against entry)\n"
-        f"• 75th-%ile MAE (Q75):   {mae_q75_px:.2f} ({'+' if is_high_piv else '-'}{pred_mae_q75_pts:.2f} pts / {pred_mae_q75_atr:.2f}x ATR adverse tail)\n"
-        f"• Stop-Loss Level (SL):  {stop_px:.2f} ({'+' if is_high_piv else '-'}{stop_dist_pts:.2f} pts / {stop_dist_atr:.2f}x ATR)\n\n"
+        f"• Expected MAE Level:    {curr_sym}{mae_expected_px:.2f} ({'+' if is_high_piv else '-'}{curr_sym}{pred_mae_pts:.2f} {unit_lbl} / {pred_mae_atr:.2f}x ATR against entry)\n"
+        f"• 75th-%ile MAE (Q75):   {curr_sym}{mae_q75_px:.2f} ({'+' if is_high_piv else '-'}{curr_sym}{pred_mae_q75_pts:.2f} {unit_lbl} / {pred_mae_q75_atr:.2f}x ATR adverse tail)\n"
+        f"• Stop-Loss Level (SL):  {curr_sym}{stop_px:.2f} ({'+' if is_high_piv else '-'}{curr_sym}{stop_dist_pts:.2f} {unit_lbl} / {stop_dist_atr:.2f}x ATR)\n\n"
         f"3. PREDICTED MFE LEVELS (Favorable Excursion / Profit Targets)\n"
         f"--------------------------------------------------------------\n"
-        f"• Expected MFE Level:    {mfe_expected_px:.2f} ({'-' if is_high_piv else '+'}{pred_mfe_pts:.2f} pts / {pred_mfe_atr:.2f}x ATR in favor)\n"
-        f"• 70th-%ile MFE (Q70):   {mfe_q70_px:.2f} ({'-' if is_high_piv else '+'}{pred_mfe_q70_pts:.2f} pts / {pred_mfe_q70_atr:.2f}x ATR runner potential)\n"
-        f"• Target 1 (TP1 - 50%):  {tp1_px:.2f} ({'-' if is_high_piv else '+'}{tp1_pts:.2f} pts / {tp1_atr:.2f}x ATR / {rr_t1:.2f}R -> move Stop to BE)\n"
-        f"• Target 2 (TP2 Runner): {tp2_px:.2f} ({'-' if is_high_piv else '+'}{tp2_pts:.2f} pts / {tp2_atr:.2f}x ATR / {rr_t2:.2f}R)\n"
+        f"• Expected MFE Level:    {curr_sym}{mfe_expected_px:.2f} ({'-' if is_high_piv else '+'}{curr_sym}{pred_mfe_pts:.2f} {unit_lbl} / {pred_mfe_atr:.2f}x ATR in favor)\n"
+        f"• 70th-%ile MFE (Q70):   {curr_sym}{mfe_q70_px:.2f} ({'-' if is_high_piv else '+'}{curr_sym}{pred_mfe_q70_pts:.2f} {unit_lbl} / {pred_mfe_q70_atr:.2f}x ATR runner potential)\n"
+        f"• Target 1 (TP1 - 50%):  {curr_sym}{tp1_px:.2f} ({'-' if is_high_piv else '+'}{curr_sym}{tp1_pts:.2f} {unit_lbl} / {tp1_atr:.2f}x ATR / {rr_t1:.2f}R -> move Stop to BE)\n"
+        f"• Target 2 (TP2 Runner): {curr_sym}{tp2_px:.2f} ({'-' if is_high_piv else '+'}{curr_sym}{tp2_pts:.2f} {unit_lbl} / {tp2_atr:.2f}x ATR / {rr_t2:.2f}R)\n"
         f"• Horizon / Time Stop:   {time_exit_lbl}\n"
     )
     return _dispatch_email_message(to_addr, from_user, app_pw, subject, body_text)
@@ -911,13 +965,10 @@ def notify_new_realtime_pivot_alert(
     force_test: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
-    Deduplicates by `(symbol, timeframe, bar_time, direction)` and sends a real-time
-    pivot email if `gmail_enabled` and `pivot_email_alerts_enabled` are True,
-    and `prob_pct >= min_prob_pct` (even if `is_valid_trade` is False).
-
-    STRICT FILTERS:
-    1. ONLY future tickers (NQ=F, GC=F, CL=F, BTC=F, SI=F) are emailed — stocks/ETFs are excluded.
-    2. ONLY Wickless ML detector pivots are emailed.
+    Deduplicates by `(symbol, timeframe, bar_time/date, direction)` and sends a real-time
+    pivot email if `gmail_enabled` is True, and the respective alerts toggle
+    (`pivot_email_alerts_enabled` for futures or `stock_pivot_email_alerts_enabled` for stocks) is True,
+    and `prob_pct >= min_prob_pct`.
     """
     is_test_runner = any("unittest" in str(a) or "pytest" in str(a) or "test_" in str(a) for a in sys.argv)
     if is_test_runner and not force_test:
@@ -925,42 +976,62 @@ def notify_new_realtime_pivot_alert(
 
     with _AUTO_LOCK:
         c = cfg or load_auto_trader_config()
-        if not c.get("gmail_enabled", True) or not c.get("pivot_email_alerts_enabled", True):
+        if not c.get("gmail_enabled", True):
             return None
 
-        min_prob = float(c.get("pivot_email_min_prob_pct", c.get("min_prob_pct", 50.0)))
         tp = alert_or_plan.get("trade_plan") or {}
         prob_v = float(alert_or_plan.get("prob_pct") or tp.get("prob_pct", 0.0) or 0.0)
-        if prob_v < min_prob:
-            return None
 
         sym = str(alert_or_plan.get("symbol") or tp.get("symbol") or "MNQ").upper()
-
-        # Strict Rule 1: Emails will ONLY be sent for future tickers (not stocks/ETFs)
-        if not (
-            nq_ml_engine.is_intraday_futures_symbol(sym)
-            or sym.replace("=F", "") in ("NQ", "MNQ", "GC", "MGC", "CL", "MCL", "BTC", "MBT", "SI", "SIL")
-        ):
-            return None
-
-        # Strict Rule 2: Emails will ONLY be sent if detected with the Wickless ML detector
-        is_wl = bool(alert_or_plan.get("is_wickless", tp.get("is_wickless", False)))
-        if not is_wl and not force_test:
-            return None
-
-        # Strict Rule 3: Emails only sent for selected future tickers
-        allowed_tickers = [str(x).upper().replace("=F", "") for x in c.get("pivot_email_tickers", ["NQ", "GC", "CL", "BTC", "SI"])]
         sym_root = sym.replace("=F", "")
-        root_map = {"MNQ": "NQ", "MGC": "GC", "MCL": "CL", "MBT": "BTC", "SIL": "SI"}
-        norm_sym = root_map.get(sym_root, sym_root)
-        if allowed_tickers and norm_sym not in allowed_tickers and sym_root not in allowed_tickers:
-            return None
+        is_futures = (
+            nq_ml_engine.is_intraday_futures_symbol(sym)
+            or sym_root in ("NQ", "MNQ", "GC", "MGC", "CL", "MCL", "BTC", "MBT", "SI", "SIL")
+        )
 
-        # Strict Rule 4: Emails only sent for selected timeframes
-        tf = str(alert_or_plan.get("timeframe") or tp.get("timeframe") or "15m").lower().strip()
-        allowed_tfs = [str(x).lower().strip() for x in c.get("pivot_email_timeframes", ["5m", "15m", "1h", "4h"])]
-        if allowed_tfs and tf not in allowed_tfs:
-            return None
+        if is_futures:
+            if not c.get("pivot_email_alerts_enabled", True):
+                return None
+
+            min_prob = float(c.get("pivot_email_min_prob_pct", c.get("min_prob_pct", 50.0)))
+            if prob_v < min_prob:
+                return None
+
+            # Strict Rule 2: Emails match user's selected futures model mode (strictly Wickless if wickless is selected)
+            is_wl = bool(alert_or_plan.get("is_wickless", tp.get("is_wickless", False)))
+            user_fut_mode = str(c.get("futures_model_mode", "wickless")).lower()
+            if user_fut_mode == "wickless" and not is_wl:
+                return None
+            elif user_fut_mode == "current" and is_wl:
+                return None
+
+            # Strict Rule 3: Emails only sent for selected future tickers
+            allowed_tickers = [str(x).upper().replace("=F", "") for x in c.get("pivot_email_tickers", ["NQ", "GC", "CL", "BTC", "SI"])]
+            root_map = {"MNQ": "NQ", "MGC": "GC", "MCL": "CL", "MBT": "BTC", "SIL": "SI"}
+            norm_sym = root_map.get(sym_root, sym_root)
+            if allowed_tickers and norm_sym not in allowed_tickers and sym_root not in allowed_tickers:
+                return None
+
+            # Strict Rule 4: Emails only sent for selected timeframes
+            tf = str(alert_or_plan.get("timeframe") or tp.get("timeframe") or "15m").lower().strip()
+            allowed_tfs = [str(x).lower().strip() for x in c.get("pivot_email_timeframes", ["5m", "15m", "1h", "4h"])]
+            if allowed_tfs and tf not in allowed_tfs:
+                return None
+        else:
+            # Stock / ETF
+            if not c.get("stock_pivot_email_alerts_enabled", True):
+                return None
+
+            min_prob = float(c.get("stock_pivot_email_min_prob_pct", c.get("pivot_email_min_prob_pct", 50.0)))
+            if prob_v < min_prob:
+                return None
+
+            stock_tickers = [str(x).upper().strip() for x in (c.get("stock_pivot_email_tickers") or []) if str(x).strip()]
+            if stock_tickers and sym not in stock_tickers and sym_root not in stock_tickers:
+                return None
+
+            tf = str(alert_or_plan.get("timeframe") or tp.get("timeframe") or "1D").lower().strip()
+            is_wl = False
 
         st = load_auto_trader_state()
         b_time = str(alert_or_plan.get("bar_time") or tp.get("bar_time") or alert_or_plan.get("date") or "")
@@ -969,7 +1040,8 @@ def notify_new_realtime_pivot_alert(
             or tp.get("direction")
             or ("SHORT" if alert_or_plan.get("is_high_pivot") else "LONG")
         ).upper()
-        dedup_key = f"{sym}|{tf}|{b_time}|{direction}|wickless"
+        b_date = str(alert_or_plan.get("date") or (b_time.split()[0] if b_time else ""))
+        dedup_key = f"{sym}|{tf}|{b_date if not is_futures else b_time}|{direction}|{'stock' if not is_futures else ('wickless' if is_wl else 'current')}"
 
         alerted_keys = list(st.get("alerted_pivot_keys") or [])
         if dedup_key in alerted_keys:
@@ -984,7 +1056,7 @@ def notify_new_realtime_pivot_alert(
         _append_log(
             st,
             "PIVOT_EMAIL_ALERT",
-            f"Real-time Wickless pivot email ({sym} [{tf.upper()}] {direction} @ {b_time}): {email_res.get('status')}",
+            f"Real-time {'Stock' if not is_futures else ('Wickless' if is_wl else 'Current')} pivot email ({sym} [{tf.upper()}] {direction} @ {b_time or b_date}): {email_res.get('status')}",
         )
         _save_state_unlocked(st)
         return email_res
@@ -2225,6 +2297,9 @@ def get_auto_trader_status() -> Dict[str, Any]:
         "pivot_email_alerts_enabled": bool(cfg.get("pivot_email_alerts_enabled", True)),
         "pivot_email_tickers": list(cfg.get("pivot_email_tickers") or ["NQ=F", "GC=F", "CL=F", "BTC=F", "SI=F"]),
         "pivot_email_timeframes": list(cfg.get("pivot_email_timeframes") or ["5m", "15m", "1h", "4h"]),
+        "stock_pivot_email_alerts_enabled": bool(cfg.get("stock_pivot_email_alerts_enabled", True)),
+        "stock_pivot_email_min_prob_pct": float(cfg.get("stock_pivot_email_min_prob_pct", 50.0)),
+        "stock_pivot_email_tickers": list(cfg.get("stock_pivot_email_tickers") or []),
         "last_email_status": last_email_status,
         "tws_connected": "OFFLINE" not in str(st.get("watchdog_status", "")) and "OFFLINE" not in str(st.get("mgc_watchdog_status", "")),
         "tws_port": (cfg.get("tws_ports") or [7497])[0],
@@ -2238,6 +2313,9 @@ def get_auto_trader_status() -> Dict[str, Any]:
         "pivot_email_alerts_enabled": bool(cfg.get("pivot_email_alerts_enabled", True)),
         "pivot_email_tickers": list(cfg.get("pivot_email_tickers") or ["NQ=F", "GC=F", "CL=F", "BTC=F", "SI=F"]),
         "pivot_email_timeframes": list(cfg.get("pivot_email_timeframes") or ["5m", "15m", "1h", "4h"]),
+        "stock_pivot_email_alerts_enabled": bool(cfg.get("stock_pivot_email_alerts_enabled", True)),
+        "stock_pivot_email_min_prob_pct": float(cfg.get("stock_pivot_email_min_prob_pct", 50.0)),
+        "stock_pivot_email_tickers": list(cfg.get("stock_pivot_email_tickers") or []),
         "status": flat_status,
         "live_performance": live_perf,
         "config": safe_cfg,

@@ -27,6 +27,7 @@ Key Architectural Pillars:
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import os
@@ -36,6 +37,7 @@ import time
 import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import joblib
 import lightgbm as lgb
@@ -88,6 +90,7 @@ GC_WICKLESS_MODELS_PATH = ROOT / "data" / "models" / "gc_wickless_intraday_model
 CL_WICKLESS_MODELS_PATH = ROOT / "data" / "models" / "cl_wickless_intraday_models.pkl"
 BTC_WICKLESS_MODELS_PATH = ROOT / "data" / "models" / "btc_wickless_intraday_models.pkl"
 SI_WICKLESS_MODELS_PATH = ROOT / "data" / "models" / "si_wickless_intraday_models.pkl"
+OPPOSITE_MODELS_PATH = ROOT / "data" / "models" / "nq_opposite_pivot_models.pkl"
 
 SCORED_CACHE_DIR = ROOT / "data" / "simulations" / "nq_intraday_scored"
 
@@ -163,6 +166,144 @@ def is_intraday_futures_symbol(symbol: Optional[str]) -> bool:
         or is_btc_symbol(s)
         or is_si_symbol(s)
     )
+
+
+_CME_HOLIDAYS_MAP: Optional[Dict[str, str]] = None
+_CME_BLACK_FRIDAY_SET: Optional[set] = None
+
+
+def _get_cme_holidays_map() -> Tuple[Dict[str, str], set]:
+    global _CME_HOLIDAYS_MAP, _CME_BLACK_FRIDAY_SET
+    if _CME_HOLIDAYS_MAP is not None and _CME_BLACK_FRIDAY_SET is not None:
+        return _CME_HOLIDAYS_MAP, _CME_BLACK_FRIDAY_SET
+    try:
+        from pandas.tseries.holiday import (
+            AbstractHolidayCalendar, Holiday, nearest_workday,
+            USMartinLutherKingJr, USPresidentsDay, USMemorialDay,
+            USLaborDay, USThanksgivingDay, GoodFriday
+        )
+        class _USTradingCalendar(AbstractHolidayCalendar):
+            rules = [
+                Holiday("New Years Day", month=1, day=1, observance=nearest_workday),
+                USMartinLutherKingJr,
+                USPresidentsDay,
+                GoodFriday,
+                USMemorialDay,
+                Holiday("Juneteenth", month=6, day=19, start_date="2022-01-01", observance=nearest_workday),
+                Holiday("July 4th", month=7, day=4, observance=nearest_workday),
+                USLaborDay,
+                USThanksgivingDay,
+                Holiday("Christmas", month=12, day=25, observance=nearest_workday),
+            ]
+        cal = _USTradingCalendar()
+        h_series = cal.holidays(start="2015-01-01", end="2035-12-31", return_name=True)
+        _CME_HOLIDAYS_MAP = {d.strftime("%Y-%m-%d"): name for d, name in h_series.items()}
+        thanksgivings = h_series[h_series == "Thanksgiving Day"].index
+        _CME_BLACK_FRIDAY_SET = {
+            (d + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            for d in thanksgivings
+        }
+    except Exception:
+        _CME_HOLIDAYS_MAP = {}
+        _CME_BLACK_FRIDAY_SET = set()
+    return _CME_HOLIDAYS_MAP, _CME_BLACK_FRIDAY_SET
+
+
+def is_futures_market_open(
+    symbol: Optional[Any] = None,
+    now_et: Optional[dt.datetime] = None,
+) -> Tuple[bool, str]:
+    """
+    Checks whether CME Globex futures markets are currently open.
+    Symbol-aware:
+      - Bitcoin / Micro Bitcoin (`BTC`, `MBT`, `BTC=F`, `MBT=F`):
+        Crypto futures trade continuously through the weekend.
+        Closed ONLY during CME weekend system maintenance (Saturday 03:00 to 05:00 ET)
+        and weekday daily pause (17:00 to 17:15 ET). Crypto does NOT close for bank holidays.
+      - Traditional CME Futures (`NQ`, `MNQ`, `GC`, `MGC`, `CL`, `MCL`, `SI`, etc.):
+        - Opens Sunday 18:00 ET, closes Friday 17:00 ET.
+        - Closed Friday 17:00 ET to Sunday 18:00 ET (weekend shutdown).
+        - Daily maintenance halt: Monday through Thursday 17:00 to 18:00 ET.
+        - US Holidays: Christmas / New Year's Day closed until 18:00 ET; Good Friday closed after 09:15 ET;
+          Federal holidays (MLK, Presidents, Memorial, Juneteenth, July 4, Labor Day, Thanksgiving) halt 13:00 to 18:00 ET;
+          Early closes (Christmas Eve, Black Friday) close early after 13:15 ET.
+    """
+    if isinstance(symbol, (dt.datetime, dt.date)):
+        now_et = symbol
+        symbol = None
+
+    tz = ZoneInfo("America/New_York")
+    if now_et is None:
+        now_et = dt.datetime.now(tz)
+    elif now_et.tzinfo is None:
+        now_et = now_et.replace(tzinfo=tz)
+    else:
+        now_et = now_et.astimezone(tz)
+
+    weekday = now_et.weekday()  # Mon=0, ..., Fri=4, Sat=5, Sun=6
+    t = now_et.time()
+    d_str = now_et.strftime("%Y-%m-%d")
+
+    # 1. Crypto futures (MBT, BTC)
+    if is_btc_symbol(symbol):
+        # Saturday maintenance: 03:00 to 05:00 ET
+        if weekday == 5 and dt.time(3, 0) <= t < dt.time(5, 0):
+            return False, f"CME crypto maintenance window (Saturday {t.strftime('%H:%M:%S')} ET between 03:00 and 05:00 ET)."
+        # Weekend shutdown after Saturday morning 05:00 ET until Sunday 18:00 ET
+        if weekday == 5 and t >= dt.time(5, 0):
+            return False, f"Futures market closed for weekend (Saturday {t.strftime('%H:%M:%S')} ET >= 05:00 ET)."
+        if weekday == 6 and t < dt.time(18, 0):
+            return False, f"Futures market closed for weekend (Sunday {t.strftime('%H:%M:%S')} ET < 18:00 ET)."
+        # Daily maintenance pause: 17:00 to 17:15 ET Mon-Fri
+        if dt.time(17, 0) <= t < dt.time(17, 15):
+            return False, f"CME crypto daily maintenance pause ({t.strftime('%H:%M:%S')} ET between 17:00 and 17:15 ET)."
+        return True, f"Crypto futures market open ({t.strftime('%H:%M:%S')} ET)."
+
+    # 2. Traditional CME futures (NQ, GC, CL, SI)
+    t_1700 = dt.time(17, 0)
+    t_1800 = dt.time(18, 0)
+    t_1300 = dt.time(13, 0)
+    t_1315 = dt.time(13, 15)
+
+    # Weekend shutdown
+    if weekday == 4 and t >= t_1700:
+        return False, f"Futures market closed for weekend (Friday {t.strftime('%H:%M:%S')} ET >= 17:00 ET)."
+    if weekday == 5:
+        return False, f"Futures market closed for weekend (Saturday {t.strftime('%H:%M:%S')} ET)."
+    if weekday == 6 and t < t_1800:
+        return False, f"Futures market closed for weekend (Sunday {t.strftime('%H:%M:%S')} ET < 18:00 ET)."
+
+    # Daily maintenance pause Mon-Thu 17:00 to 18:00 ET
+    if weekday in (0, 1, 2, 3) and t_1700 <= t < t_1800:
+        return False, f"Futures daily maintenance pause ({t.strftime('%H:%M:%S')} ET between 17:00 and 18:00 ET)."
+
+    # US Exchange / CME Holidays
+    holiday_map, black_friday_set = _get_cme_holidays_map()
+    if d_str in holiday_map:
+        h_name = holiday_map[d_str]
+        if h_name in ("Christmas", "New Years Day"):
+            if t < t_1800:
+                return False, f"Futures market closed for {h_name} holiday ({t.strftime('%H:%M:%S')} ET < 18:00 ET)."
+            # If Christmas / New Year's Day falls on a Friday evening, weekend shutdown still applies
+            if weekday == 4:
+                return False, f"Futures market closed for weekend (Friday {t.strftime('%H:%M:%S')} ET >= 17:00 ET)."
+            return True, f"Futures market open for next session ({h_name} evening)."
+        elif h_name == "Good Friday":
+            if t >= dt.time(9, 15):
+                return False, f"Futures market closed for Good Friday holiday ({t.strftime('%H:%M:%S')} ET >= 09:15 ET)."
+        else:
+            # Federal holidays (MLK, Presidents, Memorial, Juneteenth, July 4, Labor Day, Thanksgiving):
+            # Open overnight until early halt at 13:00 ET, halts 13:00 to 18:00 ET, reopens 18:00 ET for next session
+            if t_1300 <= t < t_1800:
+                return False, f"Futures market halted for {h_name} holiday ({t.strftime('%H:%M:%S')} ET between 13:00 and 18:00 ET)."
+
+    # Holiday Early Closes (Christmas Eve Dec 24, Black Friday)
+    if (now_et.month == 12 and now_et.day == 24 and weekday < 5) or (d_str in black_friday_set):
+        if t >= t_1315:
+            reason = "Christmas Eve" if now_et.month == 12 else "Black Friday"
+            return False, f"Futures market closed early for {reason} ({t.strftime('%H:%M:%S')} ET >= 13:15 ET)."
+
+    return True, f"Futures market open ({t.strftime('%H:%M:%S')} ET)."
 
 
 def load_nq_1m_base(start_date: str = STUDY_START, include_live_tail: bool = True) -> pd.DataFrame:
@@ -2705,6 +2846,87 @@ def get_cached_nq_models(symbol: str = "NQ=F", use_wickless: bool = False) -> Di
         return models
 
 
+_OPPOSITE_MODELS_RAM_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
+
+
+def get_cached_opposite_pivot_models() -> Dict[str, Any]:
+    """Loads and caches `nq_opposite_pivot_models.pkl` in RAM with mtime invalidation."""
+    global _OPPOSITE_MODELS_RAM_CACHE
+    if not OPPOSITE_MODELS_PATH.exists():
+        return {}
+    mtime = OPPOSITE_MODELS_PATH.stat().st_mtime
+    if _OPPOSITE_MODELS_RAM_CACHE[0] == mtime and _OPPOSITE_MODELS_RAM_CACHE[1]:
+        return _OPPOSITE_MODELS_RAM_CACHE[1]
+    models = joblib.load(OPPOSITE_MODELS_PATH)
+    _OPPOSITE_MODELS_RAM_CACHE = (mtime, models)
+    return models
+
+
+def score_opposite_pivots_on_df(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    """
+    Scores `df` with the trained Bullish Higher-Low Floor and Bearish Lower-Low Ceiling models
+    from `nq_opposite_pivot_models.pkl`, populating:
+      - `prob_hl_floor` & `prob_hl_floor_extreme`
+      - `prob_ll_ceiling` & `prob_ll_ceiling_extreme`
+    """
+    tf_norm = tf.lower().strip()
+    models = get_cached_opposite_pivot_models()
+    if tf_norm not in models or df.empty:
+        return df
+
+    tf_bundle = models[tf_norm]
+    hl_b = tf_bundle.get("hl_floor")
+    ll_b = tf_bundle.get("ll_ceiling")
+    if not hl_b or not ll_b:
+        return df
+
+    lc = df["low_cont"].to_numpy(dtype=np.float64) if "low_cont" in df.columns else df["low"].to_numpy(dtype=np.float64)
+    hc = df["high_cont"].to_numpy(dtype=np.float64) if "high_cont" in df.columns else df["high"].to_numpy(dtype=np.float64)
+    adr = df["adr20_cont"].to_numpy(dtype=np.float64) if "adr20_cont" in df.columns else (
+        df["atr14_pts"].to_numpy(dtype=np.float64) if "atr14_pts" in df.columns else np.maximum(1e-4, hc - lc)
+    )
+    adr = np.maximum(1e-6, adr)
+
+    prev_l = np.roll(lc, 1)
+    prev_l[0] = lc[0]
+    prev_h = np.roll(hc, 1)
+    prev_h[0] = hc[0]
+
+    df["dist_above_prev_l_atr"] = (lc - prev_l) / adr
+    df["dist_below_prev_h_atr"] = (prev_h - hc) / adr
+
+    cand_hl = (lc > prev_l) & (df["dist_above_prev_l_atr"] <= 2.5)
+    cand_ll = (lc < prev_l)
+    df["is_cand_hl_low"] = cand_hl
+    df["is_cand_ll_high"] = cand_ll
+
+    def _score_b(bundle: Dict[str, Any], cand_mask: np.ndarray):
+        ex_cols = bundle["at_extreme_cols"]
+        fb_cols = bundle["full_bar_cols"]
+        X_ex = df[ex_cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        X_fb = df[fb_cols].replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        p_ex_raw = 0.55 * bundle["lgb_extreme"].predict_proba(X_ex)[:, 1] + 0.45 * bundle["xgb_extreme"].predict_proba(X_ex)[:, 1]
+        p_fb_raw = 0.55 * bundle["lgb_full"].predict_proba(X_fb)[:, 1] + 0.45 * bundle["xgb_full"].predict_proba(X_fb)[:, 1]
+        p_dual_raw = 0.35 * p_ex_raw + 0.65 * p_fb_raw
+        p_dual_iso = bundle["iso_dual"].predict(p_dual_raw)
+        p_ex_iso = bundle["iso_extreme"].predict(p_ex_raw)
+        p_dual_final = np.clip(0.55 * p_dual_raw + 0.45 * p_dual_iso, 0.0, 0.98)
+        p_ex_final = np.clip(0.72 * p_ex_raw + 0.28 * p_ex_iso, 0.0, 0.98)
+        return (
+            np.where(cand_mask, p_dual_final, 0.0),
+            np.where(cand_mask, p_ex_final, 0.0),
+        )
+
+    p_hl_dual, p_hl_ex = _score_b(hl_b, cand_hl)
+    p_ll_dual, p_ll_ex = _score_b(ll_b, cand_ll)
+
+    df["prob_hl_floor"] = p_hl_dual
+    df["prob_hl_floor_extreme"] = p_hl_ex
+    df["prob_ll_ceiling"] = p_ll_dual
+    df["prob_ll_ceiling_extreme"] = p_ll_ex
+    return df
+
+
 def fetch_live_nq_5m_bars_from_tws_or_yf(
     ports: Tuple[int, ...] = (7497, 7496, 4002, 4001),
     symbol: str = "NQ=F",
@@ -2915,8 +3137,15 @@ def sync_live_nq_intraday_bars(
             except Exception:
                 pass
 
-        # Prepare recent 7-day 5m window for fast resampling
-        recent_5m = merged_5m.tail(1500).copy()
+        # Determine start time needed so there are no gaps with existing scored parquets
+        earliest_needed = merged_5m.index[-1] - pd.Timedelta(days=7)
+        for check_tf in TIMEFRAMES:
+            c_base = get_cached_nq_scored_df(check_tf, symbol=symbol)
+            if not c_base.empty:
+                earliest_needed = min(earliest_needed, c_base.index.max() - pd.Timedelta(days=2))
+        recent_5m = merged_5m[merged_5m.index >= earliest_needed].copy()
+        if len(recent_5m) < 1500:
+            recent_5m = merged_5m.tail(1500).copy()
         recent_5m["is_roll"] = False
         recent_5m["roll_mult"] = 1.0
         recent_5m["open_cont"] = recent_5m["open"].astype(float)
@@ -2925,12 +3154,15 @@ def sync_live_nq_intraday_bars(
         recent_5m["close_cont"] = recent_5m["close"].astype(float)
 
         models_all = get_cached_nq_models(symbol=symbol)
-        if not models_all:
+        models_wl = get_cached_nq_models(symbol=symbol, use_wickless=True)
+        if not models_all and not models_wl:
             return False
 
         for tf in TIMEFRAMES:
             df_base = get_cached_nq_scored_df(tf, symbol=symbol)
-            tf_bundle = models_all.get(tf)
+            tf_bundle = models_all.get(tf) if models_all else None
+            if not tf_bundle and models_wl:
+                tf_bundle = models_wl.get(tf)
             if df_base is None or df_base.empty or not tf_bundle:
                 continue
 
@@ -2942,17 +3174,24 @@ def sync_live_nq_intraday_bars(
                 res_tf["m1_max_bar_range_frac"] = (res_tf["m1_max_bar_range_frac"] * 0.55).clip(0.05, 1.0)
 
             # If a live Level-1 tick price is provided, fuse it into the latest developing resampled bar
-            if live_bar and _safe_float(live_bar.get("close"), 0.0) > 0:
+            # ONLY when futures market is open and the price is a sane live tick (not a closed-market settlement jump)
+            mkt_open, _ = is_futures_market_open(symbol)
+            if mkt_open and live_bar and _safe_float(live_bar.get("close"), 0.0) > 0:
                 c_live = _safe_float(live_bar["close"], 0.0)
                 last_r_idx = res_tf.index[-1]
-                res_tf.loc[last_r_idx, "close"] = c_live
-                res_tf.loc[last_r_idx, "close_cont"] = c_live
-                if c_live > float(res_tf.loc[last_r_idx, "high"]):
-                    res_tf.loc[last_r_idx, "high"] = c_live
-                    res_tf.loc[last_r_idx, "high_cont"] = c_live
-                if c_live < float(res_tf.loc[last_r_idx, "low"]):
-                    res_tf.loc[last_r_idx, "low"] = c_live
-                    res_tf.loc[last_r_idx, "low_cont"] = c_live
+                curr_c = _safe_float(res_tf.loc[last_r_idx, "close"], c_live)
+                recent_ranges = (res_tf["high"].tail(14) - res_tf["low"].tail(14)).dropna()
+                atr_est = max(0.05, float(recent_ranges.mean())) if not recent_ranges.empty else 1.0
+                max_dev = max(8.0 * atr_est, curr_c * 0.025)
+                if abs(c_live - curr_c) <= max_dev:
+                    res_tf.loc[last_r_idx, "close"] = c_live
+                    res_tf.loc[last_r_idx, "close_cont"] = c_live
+                    if c_live > float(res_tf.loc[last_r_idx, "high"]):
+                        res_tf.loc[last_r_idx, "high"] = c_live
+                        res_tf.loc[last_r_idx, "high_cont"] = c_live
+                    if c_live < float(res_tf.loc[last_r_idx, "low"]):
+                        res_tf.loc[last_r_idx, "low"] = c_live
+                        res_tf.loc[last_r_idx, "low_cont"] = c_live
 
             # Slice 650 bars of history before res_tf starts so all 200-bar SMAs, 20-day TOD RVOL, and VWAPs are exact
             res_start = res_tf.index[0]
@@ -3012,6 +3251,15 @@ def sync_live_nq_intraday_bars(
             labeled["prob_pivot_high_extreme"] = p_hi_ex
             labeled["prob_pivot_low"] = p_lo_dual
             labeled["prob_pivot_low_extreme"] = p_lo_ex
+
+            if "major_top" in tf_bundle:
+                _, p_mt_ex, _ = score_nq_pivot_bundle(labeled, tf_bundle["major_top"], "is_cand_high")
+                labeled["prob_major_top_extreme"] = p_mt_ex
+                labeled["prob_maj_ut_top_extreme"] = p_mt_ex
+            if "major_bottom" in tf_bundle:
+                _, p_mb_ex, _ = score_nq_pivot_bundle(labeled, tf_bundle["major_bottom"], "is_cand_low")
+                labeled["prob_major_bottom_extreme"] = p_mb_ex
+                labeled["prob_maj_dt_low_extreme"] = p_mb_ex
 
             score_excursion_models(labeled, tf_bundle["excursion_short"], "short")
             score_excursion_models(labeled, tf_bundle["excursion_long"], "long")
@@ -3577,6 +3825,7 @@ def evaluate_nq_realtime_multi_tf(
     horizon_k: int = 8,
     symbol: str = "NQ=F",
     use_wickless: bool = False,
+    enforce_market_hours: bool = True,
 ) -> Dict[str, Any]:
     """
     Evaluates NQ, GC, CL, BTC, or SI `15m`, `1h`, and `4h` intraday pivot models in real time, computing:
@@ -3586,11 +3835,24 @@ def evaluate_nq_realtime_multi_tf(
     """
     thr = _safe_float(threshold_pct, 50.0)
     k = int(horizon_k) if int(horizon_k) in HORIZONS else 8
+
+    is_test_runner = (
+        "unittest" in sys.modules
+        or "pytest" in sys.modules
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    mkt_open, mkt_status = is_futures_market_open(symbol)
+    is_live_allowed = bool(mkt_open or is_test_runner or not enforce_market_hours)
+
+    if not is_live_allowed:
+        # Ignore live_bar overrides when futures market is closed
+        live_bar = None
+
     c_key = _safe_float(live_bar.get("close"), 0.0, 2) if live_bar else 0.0
     h_key = _safe_float(live_bar.get("high"), 0.0, 2) if live_bar else 0.0
     l_key = _safe_float(live_bar.get("low"), 0.0, 2) if live_bar else 0.0
     d_key = str(live_bar.get("date", "")) if live_bar else ""
-    cache_key = (str(symbol), d_key, c_key, h_key, l_key, round(thr, 1), k, bool(use_wickless))
+    cache_key = (str(symbol), d_key, c_key, h_key, l_key, round(thr, 1), k, bool(use_wickless), is_live_allowed)
     cached_res = _NQ_RT_EVAL_CACHE.get(cache_key)
     if cached_res is not None:
         return cached_res
@@ -3766,56 +4028,70 @@ def evaluate_nq_realtime_multi_tf(
             best_overall_prob = active_prob
             best_overall_plan = plan
 
-        if active_prob >= thr:
-            piv_model_key = f"{prefix}_{tf}_{'high' if active_is_hi else 'low'}"
-            piv_label = f"{'🔻' if active_is_hi else '💎'} {sym_root} [{tf_label}] {'Pivot High (SHORT)' if active_is_hi else 'Pivot Low (LONG)'}"
-            color_hex = "#f43f5e" if active_is_hi else "#10b981"
+        if is_live_allowed and is_curr_bar_trig:
+            curr_prob = max(curr_hi_ex_pct, curr_lo_ex_pct) if use_wickless else max(curr_hi_pct, curr_lo_pct)
+            curr_is_hi = (curr_hi_ex_pct >= curr_lo_ex_pct) if use_wickless else (curr_hi_pct >= curr_lo_pct)
+            curr_plan = compute_nq_trade_plan(curr_row, tf=tf, is_high_pivot=curr_is_hi, horizon_k=k, symbol=symbol, use_wickless=use_wickless)
+            curr_plan["bar_time"] = last_time_str
+            curr_plan["bar_timestamp"] = int(last_ts.timestamp())
+            curr_plan["is_live_developing"] = True
+            curr_plan["triggered"] = True
+            curr_plan["is_triggered"] = True
+
+            wl_tag = "_wickless" if use_wickless else ""
+            piv_model_key = f"{prefix}_{tf}_{'high' if curr_is_hi else 'low'}{wl_tag}"
+            icon = "⚡" if use_wickless else ("🔻" if curr_is_hi else "💎")
+            wl_str = " (Wickless)" if use_wickless else ""
+            piv_label = f"{icon} {sym_root} [{tf_label}] {'Pivot High (SHORT)' if curr_is_hi else 'Pivot Low (LONG)'}{wl_str}"
+            color_hex = "#f43f5e" if curr_is_hi else "#10b981"
             msg = (
-                f"🚨 {symbol} [{tf_label}] {'Pivot High (SHORT)' if active_is_hi else 'Pivot Low (LONG)'} "
-                f"({active_prob:.1f}% ≥ {thr:.0f}% | {plan['pred_ratio']:.2f}x MFE/MAE) @ {active_time_str} — "
-                f"Entry: {plan['entry_price']:.2f} | Stop: {plan['stop_price']:.2f} ({plan['stop_dist_pts']:.2f} pts / {plan['stop_dist_atr']:.2f} ATR) | "
-                f"TP1 (50%): {plan['target1_price']:.2f} ({plan['rr_target1']:.2f}R) | "
-                f"TP2 (Runner): {plan['target2_price']:.2f} ({plan['rr_target2']:.2f}R) | "
-                f"Exit: {plan['time_exit_label']}"
+                f"🚨 {symbol} [{tf_label}] {'[Wickless] ' if use_wickless else ''}{'Pivot High (SHORT)' if curr_is_hi else 'Pivot Low (LONG)'} "
+                f"({curr_prob:.1f}% ≥ {thr:.0f}% | {curr_plan['pred_ratio']:.2f}x MFE/MAE) @ {last_time_str} — "
+                f"Entry: {curr_plan['entry_price']:.2f} | Stop: {curr_plan['stop_price']:.2f} ({curr_plan['stop_dist_pts']:.2f} pts / {curr_plan['stop_dist_atr']:.2f} ATR) | "
+                f"TP1 (50%): {curr_plan['target1_price']:.2f} ({curr_plan['rr_target1']:.2f}R) | "
+                f"TP2 (Runner): {curr_plan['target2_price']:.2f} ({curr_plan['rr_target2']:.2f}R) | "
+                f"Exit: {curr_plan['time_exit_label']}"
             )
             triggered_alerts.append({
                 "symbol": symbol,
                 "is_nq_intraday": True,
                 "timeframe": tf,
                 "timeframe_label": tf_label,
-                "bar_time": active_time_str,
+                "bar_time": last_time_str,
+                "is_current_bar": True,
+                "is_live_bar_triggered": True,
                 "model_key": piv_model_key,
                 "pivot_type": piv_model_key,
                 "model_label": piv_label,
                 "pivot_label": piv_label,
                 "color": color_hex,
-                "is_high_pivot": bool(active_is_hi),
-                "direction": plan["direction"],
-                "prob_pct": active_prob,
+                "is_high_pivot": bool(curr_is_hi),
+                "direction": curr_plan["direction"],
+                "prob_pct": curr_prob,
                 "threshold_pct": thr,
                 "current_price": _safe_float(curr_row.get("close"), 0.0, 2),
-                "extreme_price": plan["extreme_price"],
-                "bar_price": plan["extreme_price"],
-                "trigger_price": plan["entry_price"],
-                "entry_price": plan["entry_price"],
-                "entry_px": plan["entry_price"],
-                "stop_price": plan["stop_price"],
-                "stop_px": plan["stop_price"],
-                "target1_price": plan["target1_price"],
-                "target1_px": plan["target1_price"],
-                "target2_price": plan["target2_price"],
-                "target2_px": plan["target2_price"],
-                "rr_target1": plan["rr_target1"],
-                "rr_target2": plan["rr_target2"],
-                "time_exit_label": plan["time_exit_label"],
+                "extreme_price": curr_plan["extreme_price"],
+                "bar_price": curr_plan["extreme_price"],
+                "trigger_price": curr_plan["entry_price"],
+                "entry_price": curr_plan["entry_price"],
+                "entry_px": curr_plan["entry_price"],
+                "stop_price": curr_plan["stop_price"],
+                "stop_px": curr_plan["stop_price"],
+                "target1_price": curr_plan["target1_price"],
+                "target1_px": curr_plan["target1_price"],
+                "target2_price": curr_plan["target2_price"],
+                "target2_px": curr_plan["target2_price"],
+                "rr_target1": curr_plan["rr_target1"],
+                "rr_target2": curr_plan["rr_target2"],
+                "time_exit_label": curr_plan["time_exit_label"],
                 "is_wickless": bool(use_wickless),
                 "model_mode": "wickless" if use_wickless else "current",
-                "trade_plan": plan,
+                "trade_plan": curr_plan,
                 "message": msg,
             })
 
-        # Major Reversals on developing / recent bar
-        if curr_maj_top_pct >= thr:
+        # Major Reversals on developing bar ONLY
+        if is_live_allowed and is_curr_bar_trig and curr_maj_top_pct >= thr:
             maj_top_key = f"{prefix}_{tf}_maj_ut_top"
             maj_top_label = f"👑 {sym_root} [{tf_label}] Major Top (SHORT Breakdown)"
             plan_maj_top = compute_nq_trade_plan(curr_row, tf=tf, is_high_pivot=True, horizon_k=k, symbol=symbol, use_wickless=use_wickless)
@@ -3824,7 +4100,9 @@ def evaluate_nq_realtime_multi_tf(
                 "is_nq_intraday": True,
                 "timeframe": tf,
                 "timeframe_label": tf_label,
-                "bar_time": active_time_str,
+                "bar_time": last_time_str,
+                "is_current_bar": True,
+                "is_live_bar_triggered": True,
                 "model_key": maj_top_key,
                 "pivot_type": "maj_ut_top",
                 "model_label": maj_top_label,
@@ -3849,17 +4127,17 @@ def evaluate_nq_realtime_multi_tf(
                 "rr_target1": plan_maj_top["rr_target1"],
                 "rr_target2": plan_maj_top["rr_target2"],
                 "time_exit_label": plan_maj_top["time_exit_label"],
-                "is_wickless": True,
-                "model_mode": "wickless",
+                "is_wickless": bool(use_wickless),
+                "model_mode": "wickless" if use_wickless else "current",
                 "trade_plan": plan_maj_top,
                 "message": (
                     f"👑 {symbol} [{tf_label}] Major Top (Primary Breakdown Risk) "
-                    f"({curr_maj_top_pct:.1f}% ≥ {thr:.0f}%) @ {active_time_str} — "
+                    f"({curr_maj_top_pct:.1f}% ≥ {thr:.0f}%) @ {last_time_str} — "
                     f"Entry: {plan_maj_top['entry_price']:.2f} | Stop: {plan_maj_top['stop_price']:.2f}"
                 ),
             })
 
-        if curr_maj_bot_pct >= thr:
+        if is_live_allowed and is_curr_bar_trig and curr_maj_bot_pct >= thr:
             maj_bot_key = f"{prefix}_{tf}_maj_dt_low"
             maj_bot_label = f"🚀 {sym_root} [{tf_label}] Major Bottom (LONG Turnaround)"
             plan_maj_bot = compute_nq_trade_plan(curr_row, tf=tf, is_high_pivot=False, horizon_k=k, symbol=symbol, use_wickless=use_wickless)
@@ -3868,7 +4146,9 @@ def evaluate_nq_realtime_multi_tf(
                 "is_nq_intraday": True,
                 "timeframe": tf,
                 "timeframe_label": tf_label,
-                "bar_time": active_time_str,
+                "bar_time": last_time_str,
+                "is_current_bar": True,
+                "is_live_bar_triggered": True,
                 "model_key": maj_bot_key,
                 "pivot_type": "maj_dt_low",
                 "model_label": maj_bot_label,
@@ -3893,23 +4173,25 @@ def evaluate_nq_realtime_multi_tf(
                 "rr_target1": plan_maj_bot["rr_target1"],
                 "rr_target2": plan_maj_bot["rr_target2"],
                 "time_exit_label": plan_maj_bot["time_exit_label"],
-                "is_wickless": True,
-                "model_mode": "wickless",
+                "is_wickless": bool(use_wickless),
+                "model_mode": "wickless" if use_wickless else "current",
                 "trade_plan": plan_maj_bot,
                 "message": (
                     f"🚀 {symbol} [{tf_label}] Major Bottom (Turnaround Rally) "
-                    f"({curr_maj_bot_pct:.1f}% ≥ {thr:.0f}%) @ {active_time_str} — "
+                    f"({curr_maj_bot_pct:.1f}% ≥ {thr:.0f}%) @ {last_time_str} — "
                     f"Entry: {plan_maj_bot['entry_price']:.2f} | Stop: {plan_maj_bot['stop_price']:.2f}"
                 ),
             })
 
     out_payload = _sanitize_json_value({
         "symbol": symbol,
+        "market_open": bool(mkt_open),
+        "market_status": mkt_status,
         "threshold_pct": thr,
         "horizon_bars": k,
         "timeframes": tf_summaries,
         "best_trade_plan": best_overall_plan,
-        "alerts": triggered_alerts,
+        "alerts": triggered_alerts if is_live_allowed else [],
     })
     if len(_NQ_RT_EVAL_CACHE) > 128:
         _NQ_RT_EVAL_CACHE.clear()

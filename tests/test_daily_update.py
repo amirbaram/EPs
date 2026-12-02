@@ -82,10 +82,20 @@ class TestDailyUpdateOrchestrator(unittest.TestCase):
     @patch("daily_update.ep_updater.update_pipeline")
     @patch("daily_update.update_qm_database.run_update")
     @patch("daily_update.sim_optimized_ep_strategy.run_optimization")
+    @patch("daily_update.build_perf_history.build")
+    @patch("daily_update.thematic_engine.get_thematic_engine")
+    @patch("daily_update.update_pivot_models_if_needed")
+    @patch("daily_update.serve_watchlist.sync_tier1_ep_watchlist")
+    @patch("build_luk_watchlists.run_luk_pipeline")
     @patch("daily_update.reload_server")
     def test_run_pipeline_orchestration(
         self,
         mock_reload,
+        mock_luk,
+        mock_sync_wl,
+        mock_pivot_maint,
+        mock_thematic,
+        mock_perf,
         mock_opt,
         mock_qm,
         mock_ep,
@@ -96,8 +106,15 @@ class TestDailyUpdateOrchestrator(unittest.TestCase):
         mock_rs.return_value = True
         mock_qm.return_value = True
         mock_reload.return_value = {"status": "reloaded"}
+        mock_pivot_maint.return_value = {"status": "up_to_date"}
+        mock_sync_wl.return_value = {"status": "ok", "total_items": 20, "new_items_added": 0}
+        mock_luk.return_value = {
+            "counts": {"consider_long": 10, "consider_short": 5},
+            "market_regime": {"regime": "ROTATIONAL_MIXED", "breadth_ratio": 50.0},
+        }
 
-        res = daily_update.run_pipeline(full_bars=False, force=False, skip_download=False)
+        with patch("fcntl.flock"):
+            res = daily_update.run_pipeline(full_bars=False, force=False, skip_download=False)
 
         self.assertTrue(res["success"])
         self.assertIn("bars_download", res["steps"])

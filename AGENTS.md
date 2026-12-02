@@ -5,12 +5,18 @@ Located at `/Users/amirbaram/Documents/code/EPs`.
 
 ## Primary Applications & Ports
 ```bash
+/Users/amirbaram/Downloads/scan/.venv/bin/python serve.py # Daily Setup Scanner & Point-in-Time Backtester → http://127.0.0.1:8780
 .venv/bin/python serve_ep.py          # Historical Review & Strategy Backtester → http://127.0.0.1:8782
 .venv/bin/python serve_ep_tracker.py  # Live Multi-Quarter EP Tracker & Telemetry → http://127.0.0.1:8783
+.venv/bin/python serve_orchestrator.py # EP Data Orchestrator & Auto-Updater Dashboard → http://127.0.0.1:8784
 .venv/bin/python serve_qm.py          # Historical QM Setup & EP Cross-Reference Explorer → http://127.0.0.1:8785
 .venv/bin/python serve_rs.py          # Relative Strength (RS) Universe Explorer → http://127.0.0.1:8786
 .venv/bin/python serve_optimized_ep.py # Optimized EP Strategy Explorer → http://127.0.0.1:8787
 .venv/bin/python serve_watchlist.py   # Universal Chart Viewer, Ratio Analyzer & Watchlist Studio → http://127.0.0.1:8789
+.venv/bin/python serve_training_pivots.py # ML Pivot Ground-Truth Inspector & Training Data Explorer → http://127.0.0.1:8790
+.venv/bin/python serve_lbr.py         # LBR & Shannon Quantitative Screener & Playbook Studio → http://127.0.0.1:8791
+.venv/bin/python serve_luk.py         # Martin Luk 5-Layer Stock Selection & Watchlist Studio → http://127.0.0.1:8792
+.venv/bin/python serve_custom_scanner.py # Quantitative Trend, ATH & EMA Alignment Screener → http://127.0.0.1:8793
 ```
 Deps: Python 3.13 virtual environment located at `.venv/`. Use `.venv/bin/python` for all execution.
 
@@ -41,12 +47,16 @@ bash scripts/check.sh                 # Byte-compiles core EP modules + runs tes
 ## Directory & File Map
 | Concern | File |
 |---|---|
+| Daily Setup Scanner & Point-in-Time Backtester | `/Users/amirbaram/Downloads/scan/serve.py` (port 8780) |
 | Historical Review Server & Strategy Engine | `serve_ep.py` (port 8782) |
 | Live Multi-Quarter Tracker Server | `serve_ep_tracker.py` (port 8783) |
+| EP Data Orchestrator & Auto-Updater Dashboard | `serve_orchestrator.py` (port 8784) |
 | QM Setup & EP Cross-Reference Server | `serve_qm.py` (port 8785) |
 | Relative Strength (RS) Universe Server | `serve_rs.py` (port 8786) |
 | Optimized EP Strategy Server & UI | `serve_optimized_ep.py` (port 8787) |
 | Universal Chart Viewer, Ratio & Watchlist Server | `serve_watchlist.py` (port 8789) |
+| ML Pivot Ground-Truth Inspector & Training Data Explorer | `serve_training_pivots.py` (port 8790) |
+| LBR & Shannon Quantitative Screener & Playbook Studio | `serve_lbr.py` (port 8791), `lbr/lbr_shannon_engine.py` |
 | Optimized Strategy Full Empirical Report | `docs/OPTIMIZED_EP_TRADING_STRATEGY_REPORT.md` |
 | Optimized Strategy Trade Dataset | `data/simulations/optimized_ep_strategy_trades.parquet` |
 | Daily Historical RS Engine & Query API | `build_rs_history.py` |
