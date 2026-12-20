@@ -31,9 +31,11 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import contraction_engine
 import custom_scanner_engine as cse
 import datastore
 import labels
+import undercut_detectors
 
 PORT = int(os.environ.get("PORT", 8793))
 
@@ -287,6 +289,41 @@ tr.selected { background: rgba(59, 130, 246, 0.18) !important; }
 .pill-stack-super { background: rgba(6, 182, 212, 0.15); color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); }
 .pill-stack-bear { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
 .pill-neutral { background: rgba(100, 116, 139, 0.15); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.2); }
+.chk-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--text-main);
+  user-select: none;
+  white-space: nowrap;
+}
+.coil-badge {
+  display: inline-block;
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-family: 'JetBrains Mono', monospace;
+}
+.coil-aplus { background: rgba(234, 179, 8, 0.16); color: #fbbf24; border: 1px solid rgba(234, 179, 8, 0.4); }
+.coil-coiling { background: rgba(6, 182, 212, 0.16); color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.35); }
+.coil-tight { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.25); }
+.coil-loose { color: #64748b; }
+.coil-pinned { background: rgba(100, 116, 139, 0.12); color: #64748b; border: 1px solid rgba(100, 116, 139, 0.2); }
+.uc-hit { background: rgba(244, 63, 94, 0.16); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.4); }
+.uc-muted { color: #94a3b8; }
+.hud-coil-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-weight: 600;
+  font-family: 'JetBrains Mono', monospace;
+  background: rgba(17, 24, 39, 0.85);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
 
 /* Right Chart Panel */
 .chart-panel {
@@ -297,13 +334,15 @@ tr.selected { background: rgba(59, 130, 246, 0.18) !important; }
   position: relative;
 }
 .chart-header {
-  height: 48px;
+  min-height: 48px;
   background: var(--bg-card);
   border-bottom: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 16px;
+  padding: 6px 16px;
+  gap: 8px;
   flex-shrink: 0;
 }
 .chart-title-box {
@@ -477,6 +516,43 @@ tr.selected { background: rgba(59, 130, 246, 0.18) !important; }
       <option value="Real Estate">Real Estate</option>
     </select>
   </div>
+
+  <!-- Contraction Filters -->
+  <div class="filter-group">
+    <span class="filter-label">Min Coil:</span>
+    <input type="number" id="inp-min-coil" class="form-input" style="width:58px;" min="0" max="100" step="5" placeholder="0" onchange="runScan()"/>
+  </div>
+
+  <div class="filter-group">
+    <span class="filter-label">Coil Tier:</span>
+    <select class="form-select" id="sel-coil-tier" onchange="runScan()">
+      <option value="any" selected>All Tiers</option>
+      <option value="coil_a_plus">Coil A+ (≥80)</option>
+      <option value="coiling_plus">Coiling (≥65)</option>
+      <option value="tightening_plus">Tightening (≥50)</option>
+      <option value="exclude_pinned">Exclude Pinned</option>
+    </select>
+  </div>
+
+  <div class="filter-group">
+    <label class="chk-lbl" title="Show only symbols currently inside TTM BB/KC Squeeze">
+      <input type="checkbox" id="chk-in-squeeze" onchange="runScan()"/>
+      <span>TTM Sqz</span>
+    </label>
+  </div>
+
+  <!-- Daily SwingPivots Undercut Low Filter -->
+  <div class="filter-group">
+    <label class="chk-lbl" title="First undercut of recent confirmed SwingPivots daily low. Positive = below pivot low; 0 = touches/breaches; negative = approaching from above. Resets only on a new confirmed pivot low.">
+      <input type="checkbox" id="chk-undercut-low" onchange="runScan()"/>
+      <span>Undercut Low</span>
+    </label>
+  </div>
+
+  <div class="filter-group">
+    <span class="filter-label" title="ATR-fraction threshold: >0 below pivot low, 0 exact touch, <0 approaching from above">UC Thr (ATR):</span>
+    <input type="number" id="inp-undercut-thr" class="form-input" style="width:64px;" value="0.0" step="0.05" onchange="runScan()"/>
+  </div>
 </div>
 
 <div class="main-content">
@@ -491,6 +567,9 @@ tr.selected { background: rgba(59, 130, 246, 0.18) !important; }
             <th onclick="changeSort('pct_change')">1D %</th>
             <th onclick="changeSort('dist_pct')" class="sort-active" id="th-dist-ath">% from 52W High ▾</th>
             <th onclick="changeSort('atr_pct')">ATR %</th>
+            <th onclick="changeSort('contraction_score')" title="Long-Horizon Contraction Score (0-100)">Coil</th>
+            <th onclick="changeSort('accum_score')" title="Institutional Accumulation Score (0-100)">Accum</th>
+            <th onclick="changeSort('uc_cur_depth_atr')" title="Current bar undercut depth vs recent confirmed SwingPivots low (in ATRs)">UC Low</th>
             <th onclick="changeSort('dollar_vol_m')">$Vol (20D)</th>
             <th>Alignment / Stacking</th>
             <th onclick="changeSort('sector')">Sector</th>
@@ -510,6 +589,7 @@ tr.selected { background: rgba(59, 130, 246, 0.18) !important; }
       <div class="chart-title-box">
         <span class="chart-sym" id="chart-sym">--</span>
         <span class="chart-price" id="chart-price">--</span>
+        <span class="hud-coil-badge" id="hud-coil-badge">--</span>
       </div>
       <div class="chart-hud">
         <div class="hud-item"><span class="dot dot-ema9"></span><span>9 EMA</span></div>
@@ -517,6 +597,14 @@ tr.selected { background: rgba(59, 130, 246, 0.18) !important; }
         <div class="hud-item"><span class="dot dot-ema50"></span><span>50 EMA</span></div>
         <div class="hud-item"><span class="dot dot-ema200"></span><span>200 EMA</span></div>
         <div class="hud-item"><span class="dot dot-ath"></span><span>ATH Line</span></div>
+        <label class="chk-lbl" title="Overlay BB(20,2σ) cyan dashed & KC(20,1.5 ATR20) orange dotted">
+          <input type="checkbox" id="chk-ov-sqz" onchange="toggleContractionOverlays()"/>
+          <span>BB/KC Squeeze</span>
+        </label>
+        <label class="chk-lbl" title="Overlay causal 35-bar TrendLab OLS envelope">
+          <input type="checkbox" id="chk-ov-ols" onchange="toggleContractionOverlays()"/>
+          <span>OLS Envelope</span>
+        </label>
       </div>
     </div>
     <div id="tv-chart-container"></div>
@@ -536,7 +624,15 @@ let ema9Series = null;
 let ema20Series = null;
 let ema50Series = null;
 let ema200Series = null;
+let bbUpperSeries = null;
+let bbLowerSeries = null;
+let kcUpperSeries = null;
+let kcLowerSeries = null;
+let olsUpperSeries = null;
+let olsLowerSeries = null;
 let athLine = null;
+let pivotLowLine = null;
+let lastChartUndercut = null;
 let hasInitialChartLoaded = false;
 let prevBarCount = 0;
 let chartLoadSeq = 0;
@@ -595,9 +691,46 @@ function initChart() {
   ema50Series = chart.addLineSeries({ color: '#34d399', lineWidth: 2, title: '50 EMA' });
   ema200Series = chart.addLineSeries({ color: '#c084fc', lineWidth: 2, title: '200 EMA' });
 
+  bbUpperSeries = chart.addLineSeries({
+    color: '#22d3ee', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  bbLowerSeries = chart.addLineSeries({
+    color: '#22d3ee', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  kcUpperSeries = chart.addLineSeries({
+    color: '#fb923c', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  kcLowerSeries = chart.addLineSeries({
+    color: '#fb923c', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  olsUpperSeries = chart.addLineSeries({
+    color: '#a855f7', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  olsLowerSeries = chart.addLineSeries({
+    color: '#a855f7', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+
   window.addEventListener('resize', () => {
     chart.resize(container.clientWidth, container.clientHeight);
   });
+}
+
+function toggleContractionOverlays() {
+  if (!chart) return;
+  const showSqz = Boolean(document.getElementById('chk-ov-sqz')?.checked);
+  const showOls = Boolean(document.getElementById('chk-ov-ols')?.checked);
+  if (bbUpperSeries) bbUpperSeries.applyOptions({ visible: showSqz });
+  if (bbLowerSeries) bbLowerSeries.applyOptions({ visible: showSqz });
+  if (kcUpperSeries) kcUpperSeries.applyOptions({ visible: showSqz });
+  if (kcLowerSeries) kcLowerSeries.applyOptions({ visible: showSqz });
+  if (olsUpperSeries) olsUpperSeries.applyOptions({ visible: showOls });
+  if (olsLowerSeries) olsLowerSeries.applyOptions({ visible: showOls });
 }
 
 async function loadChartData(sym) {
@@ -620,6 +753,15 @@ async function loadChartData(sym) {
     ema20Series.setData(data.ema20);
     ema50Series.setData(data.ema50);
     ema200Series.setData(data.ema200);
+
+    const ov = data.overlays || {};
+    if (bbUpperSeries) bbUpperSeries.setData(ov.bb_upper || []);
+    if (bbLowerSeries) bbLowerSeries.setData(ov.bb_lower || []);
+    if (kcUpperSeries) kcUpperSeries.setData(ov.kc_upper || []);
+    if (kcLowerSeries) kcLowerSeries.setData(ov.kc_lower || []);
+    if (olsUpperSeries) olsUpperSeries.setData(ov.ols_upper || []);
+    if (olsLowerSeries) olsLowerSeries.setData(ov.ols_lower || []);
+    toggleContractionOverlays();
 
     // Benchmark price line
     if (athLine) {
@@ -648,6 +790,9 @@ async function loadChartData(sym) {
       });
     }
 
+    lastChartUndercut = data.undercut || null;
+    updatePivotLowLine();
+
     // Always auto-fit Y-axis to the newly loaded ticker and keep volume compact at bottom
     chart.priceScale('right').applyOptions({
       autoScale: true,
@@ -660,6 +805,23 @@ async function loadChartData(sym) {
 
     document.getElementById('chart-sym').textContent = `${data.exchange}:${sym}`;
     document.getElementById('chart-price').textContent = `$${data.last_close.toFixed(2)} (${data.pct_change > 0 ? '+' : ''}${data.pct_change.toFixed(2)}%)`;
+
+    const coilBadgeEl = document.getElementById('hud-coil-badge');
+    if (coilBadgeEl) {
+      const co = data.contraction || {};
+      if (co.contraction_tier === 'Pinned') {
+        coilBadgeEl.textContent = 'Pinned';
+        coilBadgeEl.style.color = '#64748b';
+      } else if (co.contraction_score != null) {
+        const sqzStr = co.squeeze_bars > 0 ? ` · Sqz ${co.squeeze_bars}b` : '';
+        const accStr = co.accum_score != null ? ` · Acc ${Math.round(co.accum_score)}` : '';
+        coilBadgeEl.textContent = `Coil ${Math.round(co.contraction_score)} (${co.contraction_tier})${sqzStr}${accStr}`;
+        coilBadgeEl.style.color = co.contraction_score >= 80 ? '#fbbf24' : (co.contraction_score >= 65 ? '#22d3ee' : '#cbd5e1');
+      } else {
+        coilBadgeEl.textContent = '--';
+        coilBadgeEl.style.color = '#94a3b8';
+      }
+    }
 
     const n = data.candles.length;
     prevBarCount = n;
@@ -729,6 +891,27 @@ function applyPreset(val) {
   runScan();
 }
 
+function updatePivotLowLine() {
+  if (!candleSeries) return;
+  if (pivotLowLine) {
+    candleSeries.removePriceLine(pivotLowLine);
+    pivotLowLine = null;
+  }
+  const ucOn = Boolean(document.getElementById('chk-undercut-low')?.checked);
+  if (ucOn && lastChartUndercut && lastChartUndercut.uc_has_pivot_low && lastChartUndercut.uc_pivot_low_price > 0) {
+    const pPrice = Number(lastChartUndercut.uc_pivot_low_price);
+    const pDate = lastChartUndercut.uc_pivot_low_date || '';
+    pivotLowLine = candleSeries.createPriceLine({
+      price: pPrice,
+      color: '#f43f5e',
+      lineWidth: 1.5,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: `Pivot Low $${pPrice.toFixed(2)}${pDate ? ' (' + pDate + ')' : ''}`
+    });
+  }
+}
+
 async function runScan() {
   const bench = document.getElementById('sel-benchmark')?.value || '52w';
   const benchLabel = bench === '52w' ? '52W High' : (bench === '2y' ? '2Y High' : 'ATH');
@@ -746,6 +929,11 @@ async function runScan() {
     ema20_pos: document.getElementById('sel-ema20').value,
     ema50_pos: document.getElementById('sel-ema50').value,
     sector: document.getElementById('sel-sector').value,
+    min_contraction_score: document.getElementById('inp-min-coil').value,
+    contraction_tier: document.getElementById('sel-coil-tier').value,
+    in_squeeze_only: document.getElementById('chk-in-squeeze').checked ? 'true' : 'false',
+    undercut_low_only: document.getElementById('chk-undercut-low').checked ? 'true' : 'false',
+    undercut_threshold_atr: document.getElementById('inp-undercut-thr').value || '0.0',
     sort_by: currentSort,
     ascending: currentAsc ? 'true' : 'false'
   });
@@ -758,6 +946,8 @@ async function runScan() {
   // If first run and we have results, select top symbol
   if (currentResults.length > 0 && (!selectedSymbol || !currentResults.some(r => r.symbol === selectedSymbol))) {
     selectRow(currentResults[0].symbol);
+  } else {
+    updatePivotLowLine();
   }
 }
 
@@ -787,6 +977,32 @@ function renderTable() {
     const athNearClass = distVal <= 3.0 ? 'ath-near' : '';
     const highVal = (r.benchmark_high !== undefined ? r.benchmark_high : r.ath) || 0.0;
 
+    let coilCell = '<span class="coil-loose">--</span>';
+    if (r.contraction_tier === 'Pinned') {
+      coilCell = '<span class="coil-badge coil-pinned" title="Buyout cash-pin vetoed">Pinned</span>';
+    } else if (r.contraction_score != null) {
+      const sc = Math.round(Number(r.contraction_score));
+      const sqz = (r.squeeze_bars && r.squeeze_bars > 0) ? ` · ${r.squeeze_bars}b` : '';
+      const cls = sc >= 80 ? 'coil-badge coil-aplus' : (sc >= 65 ? 'coil-badge coil-coiling' : (sc >= 50 ? 'coil-badge coil-tight' : 'coil-loose'));
+      const tip = `${r.contraction_tier || ''} | BBW ${r.bbw_pct_125 != null ? r.bbw_pct_125 + '%' : '--'} | VPR ${r.vpr_252 != null ? r.vpr_252 + '%' : '--'}`;
+      coilCell = `<span class="${cls}" title="${tip}">${sc}${sqz}</span>`;
+    }
+    const accVal = r.accum_score != null ? Math.round(Number(r.accum_score)) : null;
+    const accCell = accVal != null ? `<span style="color:${accVal >= 65 ? 'var(--accent-green)' : 'var(--text-muted)'}; font-weight:${accVal >= 65 ? 700 : 400};">${accVal}</span>` : '<span class="coil-loose">--</span>';
+
+    let ucCell = '<span class="coil-loose">--</span>';
+    if (r.uc_has_pivot_low && r.uc_cur_depth_atr != null) {
+      const depth = Number(r.uc_cur_depth_atr);
+      const sign = depth > 0 ? '+' : '';
+      const pPrice = r.uc_pivot_low_price != null ? `$${Number(r.uc_pivot_low_price).toFixed(2)}` : '--';
+      const tip = `Pivot Low ${pPrice} (${r.uc_pivot_low_date || '--'}, ${r.uc_pivot_low_tag || '--'})`;
+      if (r.uc_is_undercut) {
+        ucCell = `<span class="coil-badge uc-hit" title="${tip}">${sign}${depth.toFixed(2)} ATR</span>`;
+      } else {
+        ucCell = `<span class="uc-muted" title="${tip}">${sign}${depth.toFixed(2)}</span>`;
+      }
+    }
+
     tr.innerHTML = `
       <td>
         <div class="sym-col">
@@ -798,6 +1014,9 @@ function renderTable() {
       <td class="${pctClass}">${r.pct_change > 0 ? '+' : ''}${r.pct_change.toFixed(2)}%</td>
       <td class="${athNearClass}" title="${r.benchmark_label || 'High'}: $${highVal.toFixed(2)}">${distVal.toFixed(2)}%</td>
       <td>${r.atr_pct.toFixed(2)}%</td>
+      <td>${coilCell}</td>
+      <td>${accCell}</td>
+      <td>${ucCell}</td>
       <td>$${r.dollar_vol_m.toFixed(1)}M</td>
       <td>${stackPill}</td>
       <td style="color:var(--text-muted); font-family:'Inter', sans-serif;">${r.sector}</td>
@@ -956,6 +1175,12 @@ def api_scan():
     ema200_pos = request.args.get("ema200_pos", default="any")
     ema_stacking = request.args.get("ema_stacking", default="any")
     sector = request.args.get("sector", default="all")
+    min_contraction_score = request.args.get("min_contraction_score", type=float)
+    contraction_tier = request.args.get("contraction_tier", default="any")
+    in_squeeze_only = request.args.get("in_squeeze_only", default="false").lower() == "true"
+    undercut_low_only = request.args.get("undercut_low_only", default="false").lower() == "true"
+    uc_thr_raw = request.args.get("undercut_threshold_atr", type=float)
+    undercut_threshold_atr = 0.0 if uc_thr_raw is None else uc_thr_raw
     sort_by = request.args.get("sort_by", default="dist_pct")
     ascending = request.args.get("ascending", default="true").lower() == "true"
 
@@ -975,6 +1200,11 @@ def api_scan():
         ema200_pos=ema200_pos,
         ema_stacking=ema_stacking,
         sector=sector,
+        min_contraction_score=min_contraction_score,
+        contraction_tier=contraction_tier,
+        in_squeeze_only=in_squeeze_only,
+        undercut_low_only=undercut_low_only,
+        undercut_threshold_atr=undercut_threshold_atr,
         sort_by=sort_by,
         ascending=ascending,
         limit=500,
@@ -1044,6 +1274,9 @@ def api_chart(symbol: str):
 
     exch_map = cse.get_exchange_map()
     exch = exch_map.get(clean_sym, "NASDAQ")
+    contraction = contraction_engine.compute_latest_contraction(df)
+    overlays = contraction_engine.compute_chart_overlays(df, window=250)
+    undercut = undercut_detectors.compute_latest_pivot_low_undercut_state(df)
 
     return jsonify({
         "symbol": clean_sym,
@@ -1059,6 +1292,9 @@ def api_chart(symbol: str):
         "ema20": ema20_pts,
         "ema50": ema50_pts,
         "ema200": ema200_pts,
+        "contraction": contraction,
+        "overlays": overlays,
+        "undercut": undercut,
     })
 
 

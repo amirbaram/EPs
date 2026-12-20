@@ -178,6 +178,44 @@ class TestCustomScannerEngine(unittest.TestCase):
         self.assertIn("MID_TIER", syms)
         self.assertIn("LAGGER", syms)
 
+    def test_contraction_filters_and_sorting(self):
+        """Verifies min_contraction_score, contraction_tier, in_squeeze_only, and sort_by='contraction_score'."""
+        df = pd.DataFrame([
+            {
+                "symbol": "APLUS", "full_symbol": "NASDAQ:APLUS", "exchange": "NASDAQ",
+                "close": 120.0, "ath": 122.0, "dist_ath_pct": 1.6, "atr14": 3.0, "atr_pct": 2.5,
+                "dollar_vol_m": 150.0, "ema9": 119.0, "ema20": 117.0, "ema50": 110.0, "ema200": 95.0,
+                "sector": "Technology", "theme": "AI",
+                "contraction_score": 88.4, "contraction_tier": "Coil A+", "squeeze_bars": 9,
+                "accum_score": 74.0, "is_buyout_pin": False,
+            },
+            {
+                "symbol": "COIL", "full_symbol": "NYSE:COIL", "exchange": "NYSE",
+                "close": 65.0, "ath": 68.0, "dist_ath_pct": 4.4, "atr14": 1.8, "atr_pct": 2.8,
+                "dollar_vol_m": 110.0, "ema9": 64.0, "ema20": 63.0, "ema50": 60.0, "ema200": 52.0,
+                "sector": "Industrials", "theme": "Defense",
+                "contraction_score": 71.2, "contraction_tier": "Coiling", "squeeze_bars": 0,
+                "accum_score": 60.0, "is_buyout_pin": False,
+            },
+            {
+                "symbol": "PINNED", "full_symbol": "NYSE:PINNED", "exchange": "NYSE",
+                "close": 50.0, "ath": 51.0, "dist_ath_pct": 1.9, "atr14": 0.2, "atr_pct": 0.4,
+                "dollar_vol_m": 120.0, "ema9": 50.0, "ema20": 50.0, "ema50": 49.9, "ema200": 49.0,
+                "sector": "Healthcare", "theme": "Biotech",
+                "contraction_score": 0.0, "contraction_tier": "Pinned", "squeeze_bars": 20,
+                "accum_score": 50.0, "is_buyout_pin": True,
+            },
+        ])
+
+        res_aplus = cse.filter_snapshot(df, contraction_tier="coil_a_plus")
+        self.assertEqual([r["symbol"] for r in res_aplus], ["APLUS"])
+
+        res_coiling = cse.filter_snapshot(df, min_contraction_score=65.0, contraction_tier="exclude_pinned", sort_by="contraction_score", ascending=False)
+        self.assertEqual([r["symbol"] for r in res_coiling], ["APLUS", "COIL"])
+
+        res_sqz = cse.filter_snapshot(df, in_squeeze_only=True, contraction_tier="exclude_pinned")
+        self.assertEqual([r["symbol"] for r in res_sqz], ["APLUS"])
+
     def test_serve_custom_scanner_endpoints(self):
         """Verifies Flask endpoints /api/scan, /api/chart, and HTML root."""
         client = serve_custom_scanner.app.test_client()
@@ -206,6 +244,30 @@ class TestCustomScannerEngine(unittest.TestCase):
         self.assertIn("ema20", chart_data)
         self.assertIn("ema50", chart_data)
         self.assertIn("ema200", chart_data)
+        self.assertIn("contraction", chart_data)
+        self.assertIn("contraction_score", chart_data["contraction"])
+        self.assertIn("contraction_tier", chart_data["contraction"])
+        self.assertIn("overlays", chart_data)
+        for k in ("bb_upper", "bb_lower", "kc_upper", "kc_lower", "ols_upper", "ols_lower"):
+            self.assertIn(k, chart_data["overlays"])
+
+        # 4. /api/scan with contraction filters & sort
+        resp_coil = client.get("/api/scan?min_contraction_score=60&sort_by=contraction_score&ascending=false")
+        self.assertEqual(resp_coil.status_code, 200)
+        coil_data = resp_coil.get_json()
+        self.assertIn("results", coil_data)
+        scores = [r["contraction_score"] for r in coil_data["results"] if r.get("contraction_score") is not None]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        self.assertTrue(all(sc >= 60.0 for sc in scores))
+
+        # 5. HTML contraction UI elements and off-by-default overlay toggles (NG-3)
+        html = resp.data.decode("utf-8")
+        for el_id in ("inp-min-coil", "sel-coil-tier", "chk-in-squeeze", "chk-ov-sqz", "chk-ov-ols", "hud-coil-badge"):
+            self.assertIn(el_id, html)
+        self.assertIn('id="chk-ov-sqz"', html)
+        self.assertIn('id="chk-ov-ols"', html)
+        self.assertNotIn('id="chk-ov-sqz" onchange="toggleContractionOverlays()" checked', html)
+        self.assertNotIn('id="chk-ov-ols" onchange="toggleContractionOverlays()" checked', html)
 
     def test_chart_ux_yaxis_autofit_xaxis_preserve_volume_and_keyboard_nav(self):
         """Regression test: verifies Y-axis autoScale reset on ticker switch, X-axis visible range
@@ -231,6 +293,85 @@ class TestCustomScannerEngine(unittest.TestCase):
         self.assertIn("ArrowDown", html)
         self.assertIn("ArrowUp", html)
         self.assertIn("scrollIntoView", html)
+
+    def test_undercut_low_filter_integration(self):
+        """Verifies Pivot Low Undercut metrics, threshold filtering (+/- /0), and 8793 API/UI."""
+        # 1. compute_symbol_metrics populates uc_* fields
+        last_dt = str(self.uptrend_df.index[-1])[:10]
+        metrics = cse.compute_symbol_metrics(self.uptrend_df, "TEST_UC", latest_mkt_date=last_dt)
+        self.assertIsNotNone(metrics)
+        self.assertIn("uc_has_pivot_low", metrics)
+        self.assertIn("uc_cur_depth_atr", metrics)
+        self.assertIn("uc_prev_max_depth_atr", metrics)
+
+        # 2. filter_snapshot with undercut_low_only and positive / 0 / negative thresholds
+        df = pd.DataFrame([
+            {
+                "symbol": "UC_DEEP", "full_symbol": "NASDAQ:UC_DEEP", "exchange": "NASDAQ",
+                "close": 100.0, "ath": 110.0, "dist_ath_pct": 9.1, "atr14": 2.0, "atr_pct": 2.0,
+                "dollar_vol_m": 150.0, "ema9": 101.0, "ema20": 102.0, "ema50": 100.0, "ema200": 95.0,
+                "sector": "Technology", "theme": "AI",
+                "uc_has_pivot_low": True, "uc_pivot_low_price": 101.0, "uc_pivot_low_date": "2026-10-01",
+                "uc_pivot_low_tag": "HL", "uc_cur_depth_atr": 0.35, "uc_prev_max_depth_atr": -0.35,
+            },
+            {
+                "symbol": "UC_TOUCH", "full_symbol": "NYSE:UC_TOUCH", "exchange": "NYSE",
+                "close": 50.0, "ath": 55.0, "dist_ath_pct": 9.1, "atr14": 1.0, "atr_pct": 2.0,
+                "dollar_vol_m": 120.0, "ema9": 50.5, "ema20": 51.0, "ema50": 50.0, "ema200": 48.0,
+                "sector": "Industrials", "theme": "Defense",
+                "uc_has_pivot_low": True, "uc_pivot_low_price": 50.0, "uc_pivot_low_date": "2026-10-02",
+                "uc_pivot_low_tag": "HL", "uc_cur_depth_atr": 0.0, "uc_prev_max_depth_atr": None,
+            },
+            {
+                "symbol": "UC_NEAR", "full_symbol": "NASDAQ:UC_NEAR", "exchange": "NASDAQ",
+                "close": 80.0, "ath": 85.0, "dist_ath_pct": 5.9, "atr14": 2.0, "atr_pct": 2.5,
+                "dollar_vol_m": 110.0, "ema9": 80.5, "ema20": 81.0, "ema50": 79.0, "ema200": 75.0,
+                "sector": "Technology", "theme": "Cloud",
+                "uc_has_pivot_low": True, "uc_pivot_low_price": 79.6, "uc_pivot_low_date": "2026-10-03",
+                "uc_pivot_low_tag": "HL", "uc_cur_depth_atr": -0.20, "uc_prev_max_depth_atr": -0.40,
+            },
+            {
+                "symbol": "UC_REPEAT", "full_symbol": "NASDAQ:UC_REPEAT", "exchange": "NASDAQ",
+                "close": 70.0, "ath": 80.0, "dist_ath_pct": 12.5, "atr14": 2.0, "atr_pct": 2.8,
+                "dollar_vol_m": 130.0, "ema9": 71.0, "ema20": 72.0, "ema50": 73.0, "ema200": 70.0,
+                "sector": "Healthcare", "theme": "Biotech",
+                "uc_has_pivot_low": True, "uc_pivot_low_price": 71.0, "uc_pivot_low_date": "2026-10-01",
+                "uc_pivot_low_tag": "LL", "uc_cur_depth_atr": 0.50, "uc_prev_max_depth_atr": 0.30,
+            },
+        ])
+
+        # Positive threshold (+0.25): only UC_DEEP (UC_REPEAT already undercut at +0.30)
+        res_pos = cse.filter_snapshot(df, undercut_low_only=True, undercut_threshold_atr=0.25)
+        self.assertEqual([r["symbol"] for r in res_pos], ["UC_DEEP"])
+
+        # Zero threshold (0.0): UC_DEEP and UC_TOUCH
+        res_zero = cse.filter_snapshot(df, undercut_low_only=True, undercut_threshold_atr=0.0)
+        self.assertEqual(sorted(r["symbol"] for r in res_zero), ["UC_DEEP", "UC_TOUCH"])
+
+        # Negative threshold (-0.25): UC_DEEP, UC_TOUCH, and UC_NEAR
+        res_neg = cse.filter_snapshot(df, undercut_low_only=True, undercut_threshold_atr=-0.25)
+        self.assertEqual(sorted(r["symbol"] for r in res_neg), ["UC_DEEP", "UC_NEAR", "UC_TOUCH"])
+
+        # 3. Flask /api/scan, /api/chart, and HTML controls (unchecked by default)
+        client = serve_custom_scanner.app.test_client()
+        html = client.get("/").get_data(as_text=True)
+        self.assertIn('id="chk-undercut-low"', html)
+        self.assertIn('id="inp-undercut-thr"', html)
+        self.assertNotIn('id="chk-undercut-low" onchange="runScan()" checked', html)
+
+        resp_scan = client.get("/api/scan?undercut_low_only=true&undercut_threshold_atr=-0.5")
+        self.assertEqual(resp_scan.status_code, 200)
+        scan_json = resp_scan.get_json()
+        self.assertIn("results", scan_json)
+        for r in scan_json["results"]:
+            self.assertTrue(r.get("uc_is_undercut"))
+
+        resp_chart = client.get("/api/chart/AAPL")
+        self.assertEqual(resp_chart.status_code, 200)
+        chart_json = resp_chart.get_json()
+        self.assertIn("undercut", chart_json)
+        self.assertIn("uc_has_pivot_low", chart_json["undercut"])
+        self.assertIn("uc_cur_depth_atr", chart_json["undercut"])
 
 
 if __name__ == "__main__":

@@ -10,10 +10,14 @@ Design choices:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
+import gc
+import json
 import os
 import time
 import uuid
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -599,25 +603,153 @@ def repair_tiingo_5m(sym: str) -> bool:
     return changed
 
 
+def _repair_missing_settled_close(
+    df: pd.DataFrame,
+    meta: dict | None,
+    end: dt.date | None = None,
+) -> pd.DataFrame:
+    """Recover a settled trailing bar when Yahoo returns O/H/L/V with Close=NaN (and Adj Close=NaN),
+    using meta['regularMarketPrice'] when its regularMarketTime matches the bar's session date and is
+    within any settled `end` clamp, then apply exact Adj Close / Close adjustment."""
+    if df is None or not len(df):
+        return df
+    out = df.copy()
+    last_idx = out.index[-1]
+    if (
+        "Close" in out.columns
+        and pd.isna(out.loc[last_idx, "Close"])
+        and all(c in out.columns and pd.notna(out.loc[last_idx, c]) for c in ("Open", "High", "Low"))
+        and isinstance(meta, dict)
+    ):
+        rmp = meta.get("regularMarketPrice")
+        rmt = meta.get("regularMarketTime")
+        try:
+            rmp_val = float(rmp) if rmp is not None else float("nan")
+        except (TypeError, ValueError):
+            rmp_val = float("nan")
+        if np.isfinite(rmp_val) and rmp_val > 0 and rmt:
+            tz_name = meta.get("exchangeTimezoneName") or "America/New_York"
+            try:
+                tz = ZoneInfo(str(tz_name))
+            except Exception:
+                tz = ZoneInfo("America/New_York")
+            try:
+                rmt_dt = dt.datetime.fromtimestamp(float(rmt), tz=tz)
+                bar_date = pd.Timestamp(last_idx).date()
+                if rmt_dt.date() == bar_date and (end is None or bar_date < end):
+                    out.loc[last_idx, "Close"] = rmp_val
+                    if "Adj Close" in out.columns and pd.isna(out.loc[last_idx, "Adj Close"]):
+                        out.loc[last_idx, "Adj Close"] = rmp_val
+                    out.loc[last_idx, "High"] = max(float(out.loc[last_idx, "High"]), rmp_val)
+                    out.loc[last_idx, "Low"] = min(float(out.loc[last_idx, "Low"]), rmp_val)
+            except Exception:
+                pass
+
+    if "Adj Close" in out.columns and "Close" in out.columns:
+        ratio = (
+            (out["Adj Close"].astype(float) / out["Close"].astype(float))
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(1.0)
+        )
+        for col in ("Open", "High", "Low", "Close"):
+            if col in out.columns:
+                out[col] = out[col].astype(float) * ratio
+    return out
+
+
+def _needs_close_repair(raw_sub: pd.DataFrame) -> bool:
+    """True when a raw yfinance slice ends with a settled-looking session (Volume > 0) whose Close is NaN."""
+    if raw_sub is None or raw_sub.empty:
+        return False
+    df = _flatten_cols(raw_sub.copy()).dropna(how="all")
+    if df.empty or "close" not in df.columns:
+        return False
+    last = df.iloc[-1]
+    if pd.isna(last["close"]) and "volume" in df.columns and pd.notna(last["volume"]):
+        try:
+            return float(last["volume"]) > 0
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _download_batch(symbols: list[str], start: dt.date, end: dt.date | None = None) -> dict:
-    """One multi-ticker yfinance call -> {symbol: df}."""
+    """Fast batch yfinance download with per-ticker fallback only for missing-settled-Close rows."""
     ensure_maxfiles()
     configure_yfinance_safe()
     out = {}
+    if not symbols:
+        return out
+
+    start_str = str(start)
+    end_str = str(end) if end else None
+    repair_syms: list[str] = []
+
     data = yf.download(
-        tickers=" ".join(symbols), start=str(start), end=str(end) if end else None,
-        group_by="ticker", auto_adjust=True, threads=min(20, len(symbols)), progress=False,
+        tickers=" ".join(symbols),
+        start=start_str,
+        end=end_str,
+        group_by="ticker",
+        auto_adjust=True,
+        threads=min(20, max(1, len(symbols))),
+        progress=False,
     )
-    if data is None or data.empty:
-        return out
-    if len(symbols) == 1:
-        out[symbols[0]] = _normalize(data)
-        return out
-    for sym in symbols:
-        if sym in data.columns.get_level_values(0):
-            sub = data[sym].dropna(how="all")
-            if len(sub):
-                out[sym] = _normalize(sub)
+
+    if data is not None and not data.empty:
+        if len(symbols) == 1:
+            sym = symbols[0]
+            if _needs_close_repair(data):
+                repair_syms.append(sym)
+            else:
+                norm = _normalize(data)
+                if len(norm):
+                    out[sym] = norm
+        else:
+            lvl0 = set(data.columns.get_level_values(0))
+            for sym in symbols:
+                if sym not in lvl0:
+                    continue
+                sub = data[sym].dropna(how="all")
+                if sub.empty:
+                    continue
+                if _needs_close_repair(sub):
+                    repair_syms.append(sym)
+                else:
+                    norm = _normalize(sub)
+                    if len(norm):
+                        out[sym] = norm
+    elif len(symbols) == 1:
+        repair_syms.append(symbols[0])
+
+    if repair_syms:
+        def _fetch_one(sym: str):
+            try:
+                t = yf.Ticker(sym)
+                df = t.history(
+                    start=start_str,
+                    end=end_str,
+                    auto_adjust=False,
+                    actions=False,
+                )
+                if df is None or df.empty:
+                    return sym, None
+                df = _repair_missing_settled_close(df, getattr(t, "history_metadata", None), end=end)
+                norm = _normalize(df)
+                return sym, (norm if len(norm) else None)
+            except Exception:
+                return sym, None
+
+        if len(repair_syms) == 1:
+            sym, norm = _fetch_one(repair_syms[0])
+            if norm is not None:
+                out[sym] = norm
+        else:
+            workers = min(16, len(repair_syms))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                for sym, norm in ex.map(_fetch_one, repair_syms):
+                    if norm is not None:
+                        out[sym] = norm
+
     return out
 
 
@@ -844,6 +976,8 @@ def update_daily(full: bool = False) -> None:
                 merged = merged[merged["close"].notna()]   # never keep a no-close bar (also repairs old)
                 _write(merged, bar_path(sym))
             print(f"  [{cohort_name}] {min(i + config.BATCH_SIZE, len(cohort_syms))}/{len(cohort_syms)}")
+            if (i // config.BATCH_SIZE) % 10 == 9:
+                gc.collect()
             time.sleep(0.3)
 
     if rebased:
@@ -883,7 +1017,8 @@ def update_daily(full: bool = False) -> None:
             for sym in batch:
                 df = got.get(sym)
                 if df is None or len(df) < 5:
-                    skip.add(sym)
+                    if len(got) > 0:
+                        skip.add(sym)
                 else:
                     _write(df, bar_path(sym))
         _save_skiplist(skip)

@@ -22,6 +22,7 @@ import pandas as pd
 
 import build_rs_history
 import config
+import contraction_engine
 import datastore
 
 LATEST_SNAPSHOT_PATH = Path("data/simulations/rs_universe_scores.parquet")
@@ -101,6 +102,10 @@ def update_database(since: Optional[str] = None, force: bool = False, check_only
         snap_df = latest_df.copy()
         snap_df["last_date"] = pd.to_datetime(snap_df["date"]).dt.strftime("%Y-%m-%d")
         snap_df["bars_count"] = 252  # representative historical window
+        try:
+            snap_df = contraction_engine.enrich_dataframe_with_contraction(snap_df, force_refresh=True)
+        except Exception as e:
+            print(f"  Warning: contraction enrichment skipped ({e})")
 
         # Ensure directory exists and save
         LATEST_SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)

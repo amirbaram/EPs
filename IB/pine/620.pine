@@ -1,0 +1,60 @@
+//@version=6
+indicator("Gil Morales 620 Setup Alerts", overlay = true)
+
+// --- User Inputs ---
+tradeDir   = input.string("Long", title = "Alert Direction", options = ["Long", "Short"])
+emaFastLen = input.int(6, title = "Fast EMA Length", minval = 1)
+emaSlowLen = input.int(20, title = "Slow EMA Length", minval = 1)
+macdSigLen = input.int(9, title = "MACD Signal Smoothing", minval = 1)
+vwapSrc    = input.source(hlc3, title = "VWAP Source")
+
+// --- Calculations (Gil Morales 620 Setup) ---
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+[macdLine, signalLine, histLine] = ta.macd(close, emaFastLen, emaSlowLen, macdSigLen)
+vwapVal = ta.vwap(vwapSrc)
+
+// --- Crossover & Crossunder Conditions ---
+macdBullFlip = ta.crossover(macdLine, signalLine)
+macdBearFlip = ta.crossunder(macdLine, signalLine)
+
+emaBullCross = ta.crossover(emaFast, emaSlow)
+emaBearCross = ta.crossunder(emaFast, emaSlow)
+
+vwapBullCross = ta.crossover(close, vwapVal)
+vwapBearCross = ta.crossunder(close, vwapVal)
+
+// --- Alert Formatting ---
+priceStr = str.tostring(close, format.mintick)
+prefix   = "620 Setup [" + syminfo.ticker + " @ " + priceStr + "] (" + tradeDir + " Mode): "
+
+// --- Trigger Alerts Based on Selected Direction ---
+if tradeDir == "Long"
+    if macdBullFlip
+        alert(prefix + "MACD flipped BULLISH — Suggestion: ENTER Long", alert.freq_once_per_bar_close)
+    if macdBearFlip
+        alert(prefix + "MACD flipped BEARISH — Suggestion: EXIT Long", alert.freq_once_per_bar_close)
+    if emaBullCross
+        alert(prefix + "6 EMA crossed ABOVE 20 EMA — Bullish trend confirmation", alert.freq_once_per_bar_close)
+    if emaBearCross
+        alert(prefix + "6 EMA crossed BELOW 20 EMA — Bearish cross (Exit warning)", alert.freq_once_per_bar_close)
+    if vwapBullCross
+        alert(prefix + "Price crossed ABOVE VWAP — Bullish VWAP reclaim", alert.freq_once_per_bar_close)
+    if vwapBearCross
+        alert(prefix + "Price crossed BELOW VWAP — Bearish loss of VWAP", alert.freq_once_per_bar_close)
+else
+    if macdBearFlip
+        alert(prefix + "MACD flipped BEARISH — Suggestion: ENTER Short", alert.freq_once_per_bar_close)
+    if macdBullFlip
+        alert(prefix + "MACD flipped BULLISH — Suggestion: EXIT Short", alert.freq_once_per_bar_close)
+    if emaBearCross
+        alert(prefix + "6 EMA crossed BELOW 20 EMA — Bearish trend confirmation", alert.freq_once_per_bar_close)
+    if emaBullCross
+        alert(prefix + "6 EMA crossed ABOVE 20 EMA — Bullish cross (Exit warning)", alert.freq_once_per_bar_close)
+    if vwapBearCross
+        alert(prefix + "Price crossed BELOW VWAP — Bearish VWAP breakdown", alert.freq_once_per_bar_close)
+    if vwapBullCross
+        alert(prefix + "Price crossed ABOVE VWAP — Bullish VWAP reclaim", alert.freq_once_per_bar_close)
+
+// --- Keep Chart Completely Blank ---
+plot(na, title = "Hidden Output", display = display.none)

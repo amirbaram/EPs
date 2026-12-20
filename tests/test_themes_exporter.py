@@ -90,6 +90,10 @@ class TestThemesTaxonomyAndExporter(unittest.TestCase):
         self.assertIn("setVisibleLogicalRange", html)
         self.assertIn("ArrowDown", html)
         self.assertIn("ArrowUp", html)
+        for el_id in ("ls-coil-tier", "ls-min-coil", "ls-min-accum", "ch-ov-sqz", "ch-ov-ols", "sortPeers('contraction_score')", "sortPeers('accum_score')", 'value="coil_accum"'):
+            self.assertIn(el_id, html)
+        self.assertNotIn('id="ch-ov-sqz" onchange="toggleChartOverlays()" checked', html)
+        self.assertNotIn('id="ch-ov-ols" onchange="toggleChartOverlays()" checked', html)
 
         # /api/leading_stocks with default filters (>100M, >3% ADR, RS 80+) and Trend Postures
         r_ls = self.client.get("/api/leading_stocks?min_rs=80&min_dvol_m=100&min_adr_pct=3.0&trend=all")
@@ -102,12 +106,29 @@ class TestThemesTaxonomyAndExporter(unittest.TestCase):
             self.assertGreaterEqual(row["adr_pct"], 3.0)
         self.assertNotIn("###", ls_d["copy_text"])
 
+        # Contraction & accumulation filters + sorting on /api/leading_stocks
+        r_ls_coil = self.client.get("/api/leading_stocks?min_rs=70&min_dvol_m=50&min_adr_pct=2.0&min_coil=50&sort_by=contraction_score")
+        self.assertEqual(r_ls_coil.status_code, 200)
+        coil_rows = r_ls_coil.get_json()["rows"]
+        self.assertGreater(len(coil_rows), 0)
+        c_scores = [r["contraction_score"] for r in coil_rows[:25] if r.get("contraction_score") is not None]
+        self.assertEqual(c_scores, sorted(c_scores, reverse=True))
+        self.assertTrue(all(sc >= 50.0 for sc in c_scores))
+
+        r_ls_acc = self.client.get("/api/leading_stocks?min_rs=70&min_dvol_m=50&min_adr_pct=2.0&min_accum=60&sort_by=accum_score")
+        self.assertEqual(r_ls_acc.status_code, 200)
+        acc_rows = r_ls_acc.get_json()["rows"]
+        self.assertGreater(len(acc_rows), 0)
+        a_scores = [r["accum_score"] for r in acc_rows[:25] if r.get("accum_score") is not None]
+        self.assertEqual(a_scores, sorted(a_scores, reverse=True))
+        self.assertTrue(all(sc >= 60.0 for sc in a_scores))
+
         r_ls_stg2 = self.client.get("/api/leading_stocks?min_rs=70&min_dvol_m=100&min_adr_pct=3.0&trend=stage2")
         self.assertEqual(r_ls_stg2.status_code, 200)
         for row in r_ls_stg2.get_json()["rows"][:10]:
             self.assertTrue(row["stage2"])
 
-        # /api/chart/<symbol> returns 8786-style MAs + RS vs SPY line + fallback when proxy ETF missing
+        # /api/chart/<symbol> returns 8786-style MAs + RS vs SPY line + contraction & overlays
         r_ch = self.client.get("/api/chart/NVDA")
         self.assertEqual(r_ch.status_code, 200)
         ch_d = r_ch.get_json()
@@ -116,6 +137,12 @@ class TestThemesTaxonomyAndExporter(unittest.TestCase):
         self.assertGreater(len(ch_d["rs_line"]), 50)
         self.assertIn("ema10", ch_d)
         self.assertIn("sma50", ch_d)
+        self.assertIn("contraction", ch_d)
+        self.assertIn("contraction_score", ch_d["contraction"])
+        self.assertIn("accum_score", ch_d["contraction"])
+        self.assertIn("overlays", ch_d)
+        for k in ("bb_upper", "bb_lower", "kc_upper", "kc_lower", "ols_upper", "ols_lower"):
+            self.assertIn(k, ch_d["overlays"])
 
         r_fb = self.client.get("/api/chart/DTCR?fallback=VRT")
         self.assertEqual(r_fb.status_code, 200)
@@ -175,11 +202,36 @@ class TestThemesTaxonomyAndExporter(unittest.TestCase):
             self.assertLessEqual(row["rs_score"], 99)
 
         # Proxy ETF automatically included at top of list & export when available (e.g. Semiconductors -> NASDAQ:SMH)
-        r_semi = self.client.get("/api/export?themes=Semiconductors&scope=active&include_etf=1")
+        r_semi = self.client.get("/api/export?themes=Semiconductors&scope=active&include_etf=1&sort_by=contraction_score")
         semi_d = r_semi.get_json()
         self.assertEqual(semi_d["rows"][0]["symbol"], "SMH")
         self.assertTrue(semi_d["rows"][0]["is_etf"])
+        self.assertIn("contraction_score", semi_d["rows"][1])
+        self.assertIn("accum_score", semi_d["rows"][1])
         self.assertIn("NASDAQ:SMH", semi_d["export_text"])
+
+        # Peer sorting by accum_score desc, contraction_score asc, and combined coil_accum desc
+        r_acc_sort = self.client.get("/api/export?themes=Cybersecurity&scope=active&include_etf=0&sort_by=accum_score&sort_dir=desc")
+        self.assertEqual(r_acc_sort.status_code, 200)
+        acc_vals = [r["accum_score"] for r in r_acc_sort.get_json()["rows"] if r.get("accum_score") is not None]
+        self.assertGreater(len(acc_vals), 0)
+        self.assertEqual(acc_vals, sorted(acc_vals, reverse=True))
+
+        r_coil_asc = self.client.get("/api/export?themes=Cybersecurity&scope=active&include_etf=0&sort_by=contraction_score&sort_dir=asc")
+        self.assertEqual(r_coil_asc.status_code, 200)
+        coil_asc_vals = [r["contraction_score"] for r in r_coil_asc.get_json()["rows"] if r.get("contraction_score") is not None]
+        self.assertGreater(len(coil_asc_vals), 0)
+        self.assertEqual(coil_asc_vals, sorted(coil_asc_vals))
+
+        r_combo = self.client.get("/api/export?themes=Cybersecurity&scope=active&include_etf=0&sort_by=coil_accum&sort_dir=desc")
+        self.assertEqual(r_combo.status_code, 200)
+        combo_vals = [
+            0.5 * r["contraction_score"] + 0.5 * r["accum_score"]
+            for r in r_combo.get_json()["rows"]
+            if (not r.get("is_buyout_pin") and r.get("contraction_tier") != "Pinned" and r.get("contraction_score") is not None and r.get("accum_score") is not None)
+        ]
+        self.assertGreater(len(combo_vals), 0)
+        self.assertEqual(combo_vals, sorted(combo_vals, reverse=True))
         # copy_text is always comma-separated without ### group headers
         self.assertNotIn("###", semi_d["copy_text"])
         self.assertNotIn("\n", semi_d["copy_text"])
@@ -223,6 +275,51 @@ class TestThemesTaxonomyAndExporter(unittest.TestCase):
         self.assertEqual(r_dl.status_code, 200)
         self.assertIn("attachment; filename=", r_dl.headers.get("Content-Disposition", ""))
         self.assertIn("### Quantum Computing", r_dl.get_data(as_text=True))
+
+    def test_undercut_low_filter_on_port_8794(self):
+        """Verifies Pivot Low Undercut filter across Leading Stocks, Peers Export, Chart, and UI (Port 8794)."""
+        # 1. HTML controls present and unchecked by default; negative thresholds allowed
+        html = self.client.get("/").get_data(as_text=True)
+        for el_id in ("ls-undercut-low", "ls-undercut-thr", "chk-peer-undercut-low", "inp-peer-undercut-thr", "sortLeadingStocks('uc_cur_depth_atr')", "sortPeers('uc_cur_depth_atr')"):
+            self.assertIn(el_id, html)
+        self.assertNotIn('id="ls-undercut-low" type="checkbox" checked', html)
+        self.assertNotIn('id="chk-peer-undercut-low" type="checkbox" checked', html)
+
+        # 2. _passes_undercut_filter unit cases (+ / 0 / - and already-undercut rejection)
+        row_hit = {"uc_has_pivot_low": True, "uc_cur_depth_atr": 0.20, "uc_prev_max_depth_atr": -0.30}
+        row_repeat = {"uc_has_pivot_low": True, "uc_cur_depth_atr": 0.40, "uc_prev_max_depth_atr": 0.15}
+        row_near = {"uc_has_pivot_low": True, "uc_cur_depth_atr": -0.15, "uc_prev_max_depth_atr": -0.40}
+        self.assertTrue(serve_themes._passes_undercut_filter(row_hit, True, 0.10))
+        self.assertFalse(serve_themes._passes_undercut_filter(row_repeat, True, 0.10))
+        self.assertTrue(serve_themes._passes_undercut_filter(row_near, True, -0.20))
+        self.assertFalse(serve_themes._passes_undercut_filter(row_near, True, 0.0))
+
+        # 3. /api/leading_stocks with undercut_low_only=true&undercut_threshold_atr=-0.5
+        r_ls = self.client.get("/api/leading_stocks?min_rs=0&min_dvol_m=0&min_adr_pct=0&undercut_low_only=true&undercut_threshold_atr=-0.5")
+        self.assertEqual(r_ls.status_code, 200)
+        ls_rows = r_ls.get_json()["rows"]
+        for r in ls_rows:
+            self.assertTrue(r["uc_is_undercut"])
+            self.assertTrue(r["uc_has_pivot_low"])
+            self.assertGreaterEqual(r["uc_cur_depth_atr"], -0.5)
+            prev_d = r.get("uc_prev_max_depth_atr")
+            self.assertTrue(prev_d is None or prev_d < -0.5)
+
+        # 4. /api/export with undercut_low_only=true&undercut_threshold_atr=-0.5
+        r_exp = self.client.get("/api/export?themes=Semiconductors&scope=active&include_etf=0&undercut_low_only=true&undercut_threshold_atr=-0.5")
+        self.assertEqual(r_exp.status_code, 200)
+        for r in r_exp.get_json()["rows"]:
+            self.assertTrue(r["uc_is_undercut"])
+            self.assertTrue(r["uc_has_pivot_low"])
+            self.assertGreaterEqual(r["uc_cur_depth_atr"], -0.5)
+
+        # 5. /api/chart/NVDA includes undercut metadata
+        r_ch = self.client.get("/api/chart/NVDA")
+        self.assertEqual(r_ch.status_code, 200)
+        ch_d = r_ch.get_json()
+        self.assertIn("undercut", ch_d)
+        self.assertIn("uc_has_pivot_low", ch_d["undercut"])
+        self.assertIn("uc_cur_depth_atr", ch_d["undercut"])
 
 
 if __name__ == "__main__":

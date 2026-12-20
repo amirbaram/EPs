@@ -19,6 +19,9 @@ fi
 
 mkdir -p logs data
 echo "🚀 Starting Daily Updater Daemon (16:45 US/Eastern schedule, full universe + 4 pivot models)..."
+# Scrub any temporary IDE/shell proxy + CA bundle vars so yfinance EOD downloads use system certs directly
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy \
+      CURL_CA_BUNDLE SSL_CERT_FILE REQUESTS_CA_BUNDLE AWS_CA_BUNDLE NODE_EXTRA_CA_CERTS
 nohup "$PY" daily_update.py --daemon --full-bars "$@" >> logs/daily_update.log 2>&1 &
 
 sleep 1

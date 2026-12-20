@@ -25,8 +25,10 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+import contraction_engine
 import datastore
 import labels
+import undercut_detectors
 
 ROOT = Path(__file__).resolve().parent
 SNAPSHOT_FILE = ROOT / "data" / "simulations" / "custom_scanner_snapshot.parquet"
@@ -146,6 +148,8 @@ def compute_symbol_metrics(df: pd.DataFrame, clean_sym: str, latest_mkt_date: st
     sector = labels.sector(clean_sym) or "Unassigned"
     themes_list = labels.themes(clean_sym) or []
     theme = ", ".join(themes_list[:2]) if themes_list else "--"
+    coil = contraction_engine.compute_latest_contraction(df)
+    uc = undercut_detectors.compute_latest_pivot_low_undercut_state(df)
 
     return {
         "symbol": clean_sym,
@@ -181,6 +185,17 @@ def compute_symbol_metrics(df: pd.DataFrame, clean_sym: str, latest_mkt_date: st
         "stack_bear_full": stack_bear_full,
         "sector": sector,
         "theme": theme,
+        "contraction_score": coil.get("contraction_score"),
+        "contraction_tier": coil.get("contraction_tier", "Loose"),
+        "squeeze_bars": coil.get("squeeze_bars", 0),
+        "squeeze_ratio": coil.get("squeeze_ratio"),
+        "bbw_pct_125": coil.get("bbw_pct_125"),
+        "vpr_252": coil.get("vpr_252"),
+        "vol_pct_60": coil.get("vol_pct_60"),
+        "ols_env_ratio": coil.get("ols_env_ratio"),
+        "accum_score": coil.get("accum_score"),
+        "is_buyout_pin": bool(coil.get("is_buyout_pin", False)),
+        **uc,
     }
 
 
@@ -200,6 +215,21 @@ def build_universe_snapshot(
             # If cache date matches latest market date and has rows, return cache
             if not df_cached.empty and "date" in df_cached.columns:
                 if str(df_cached["date"].iloc[0])[:10] == latest_mkt_date:
+                    dirty = False
+                    if "contraction_score" not in df_cached.columns:
+                        df_cached = contraction_engine.enrich_dataframe_with_contraction(df_cached)
+                        dirty = True
+                    if "uc_cur_depth_atr" not in df_cached.columns:
+                        df_cached = undercut_detectors.enrich_dataframe_with_pivot_low_undercut(
+                            df_cached, max_workers=max_workers
+                        )
+                        dirty = True
+                    if dirty:
+                        try:
+                            SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                            df_cached.to_parquet(SNAPSHOT_FILE, index=False)
+                        except Exception:
+                            pass
                     return df_cached
         except Exception:
             pass
@@ -247,6 +277,11 @@ def filter_snapshot(
     ema200_pos: str = "any",     # "above", "below", or "any"
     ema_stacking: str = "any",   # "any", "bull_20_50", "bull_full", "bear_20_50", "bear_full"
     sector: Optional[str] = None,
+    min_contraction_score: Optional[float] = None,
+    contraction_tier: str = "any", # "any", "coil_a_plus", "coiling_plus", "tightening_plus", "exclude_pinned"
+    in_squeeze_only: bool = False,
+    undercut_low_only: bool = False,
+    undercut_threshold_atr: float = 0.0,
     sort_by: str = "dist_pct",
     ascending: bool = True,
     limit: int = 500,
@@ -328,7 +363,41 @@ def filter_snapshot(
     if sector and sector != "all":
         mask &= (df["sector"].str.lower() == sector.lower())
 
+    # 8. Long-Horizon Contraction & Squeeze Filters (no-op if columns absent on synthetic frames)
+    if min_contraction_score is not None and "contraction_score" in df.columns:
+        mask &= df["contraction_score"].fillna(-1.0) >= float(min_contraction_score)
+
+    if contraction_tier and contraction_tier != "any" and "contraction_score" in df.columns:
+        not_pinned = (
+            ~df["is_buyout_pin"].fillna(False).astype(bool)
+            if "is_buyout_pin" in df.columns
+            else pd.Series(True, index=df.index)
+        )
+        if contraction_tier == "coil_a_plus":
+            mask &= not_pinned & (df["contraction_score"].fillna(-1.0) >= 80.0)
+        elif contraction_tier == "coiling_plus":
+            mask &= not_pinned & (df["contraction_score"].fillna(-1.0) >= 65.0)
+        elif contraction_tier == "tightening_plus":
+            mask &= not_pinned & (df["contraction_score"].fillna(-1.0) >= 50.0)
+        elif contraction_tier == "exclude_pinned":
+            if "contraction_tier" in df.columns:
+                mask &= not_pinned & (df["contraction_tier"] != "Pinned")
+            else:
+                mask &= not_pinned
+
+    if in_squeeze_only and "squeeze_bars" in df.columns:
+        mask &= df["squeeze_bars"].fillna(0) > 0
+
+    # 9. Daily SwingPivots First-Undercut Low Filter
+    if undercut_low_only:
+        mask &= undercut_detectors.filter_first_undercut_mask(df, threshold_atr=undercut_threshold_atr)
+
     filtered = df[mask].copy()
+
+    if "uc_cur_depth_atr" in filtered.columns and not filtered.empty:
+        filtered["uc_is_undercut"] = undercut_detectors.filter_first_undercut_mask(
+            filtered, threshold_atr=undercut_threshold_atr
+        ).to_numpy(dtype=bool)
 
     # Dynamic benchmark columns for clean UI rendering
     if dist_col in filtered.columns:
@@ -346,7 +415,7 @@ def filter_snapshot(
     actual_sort = dist_col if sort_by in ("dist_pct", "dist_ath_pct") else sort_by
     # Sort
     if actual_sort in filtered.columns:
-        filtered = filtered.sort_values(by=actual_sort, ascending=ascending)
+        filtered = filtered.sort_values(by=actual_sort, ascending=ascending, na_position="last")
 
     if limit > 0:
         filtered = filtered.head(limit)

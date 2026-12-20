@@ -8,7 +8,6 @@ Updates `data/simulations/ep_combined_study_scored.parquet` up to the present da
 4. Infers V2 rolling conviction models (ml_50, ml_100, ml_150, ml_200, dynamic_stop_loss_pct).
 5. Runs zero-lookahead Trade 1 Delayed Breakout and Multi-Leg Continuation simulations.
 6. Deduplicates on ['symbol', 'date'] and atomically saves to `ep_combined_study_scored.parquet`.
-7. Reloads the active Historical Review Server (port 8782) via `/api/reload_dataset`.
 
 Usage:
     .venv/bin/python scripts/update_ep_dataset.py
@@ -120,10 +119,12 @@ def scan_for_new_eps(since_date: str) -> list[tuple[str, str, str]]:
                 continue
 
             fwd = d.iloc[j:]
-            held_d1_low = float(fwd["low"].min()) >= (float(row["low"]) * 0.999)
+            held_d1_low = (
+                float(fwd["low"].min()) >= (float(row["low"]) * 0.999)
+                or float(d["close"].iloc[-1]) >= float(row["low"])
+            )
 
-            is_mech_vol = trading_calendar.is_mechanical_volume_date(dt_str)
-            valid_catalyst = gap >= 5.0 if is_mech_vol else (gap >= 5.0 or vol_shares >= 9_000_000 or chg >= 8.0)
+            valid_catalyst = (gap >= 5.0 or vol_shares >= 9_000_000 or chg >= 8.0)
             if valid_catalyst and (rvol >= 2.4 or round(rvol, 1) >= 2.5) and dvol_m >= 15.0 and held_d1_low:
                 fresh_eps.append((sym, dt_str, "dre"))
                 seen_keys.add(key)
@@ -481,7 +482,7 @@ def build_ep_row(sym: str, dt_str: str, subtype: str, thm_engine) -> dict | None
     }
 
 
-def update_pipeline(since: str | None = None, skip_download: bool = False, full_download: bool = False, dry_run: bool = False):
+def update_pipeline(since: str | None = None, skip_download: bool = False, full_download: bool = False, dry_run: bool = False, lookback_days: int = 14):
     if not DATA_PATH.exists():
         raise FileNotFoundError(f"Baseline dataset not found at {DATA_PATH}")
 
@@ -489,7 +490,7 @@ def update_pipeline(since: str | None = None, skip_download: bool = False, full_
     latest_date_in_df = str(df_orig["date"].max())
     print(f"📊 Baseline Dataset: {len(df_orig)} events across {df_orig['symbol'].nunique()} symbols. Cutoff: {latest_date_in_df}")
 
-    default_lookback = (dt.date.today() - dt.timedelta(days=45)).strftime("%Y-%m-%d")
+    default_lookback = (dt.date.today() - dt.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     target_since = since if since else min(latest_date_in_df, default_lookback)
 
     # 1. Download bars
@@ -556,20 +557,6 @@ def update_pipeline(since: str | None = None, skip_download: bool = False, full_
     new_cutoff = str(combined["date"].max())
     print(f"🚀 Success! Dataset updated from {len(df_orig)} to {len(combined)} events. New cutoff: {new_cutoff}")
 
-    # 5. Reload server
-    print("\n" + "=" * 80)
-    print("🔄 STEP 5: RELOADING ACTIVE SERVER ON PORT 8782")
-    print("=" * 80)
-    try:
-        resp = requests.post("http://127.0.0.1:8782/api/reload_dataset", timeout=5)
-        if resp.status_code == 200:
-            info = resp.json()
-            print(f"✨ Server reloaded successfully! Active events: {info.get('rows')}, Max Date: {info.get('max_date')}")
-        else:
-            print(f"Server returned status {resp.status_code}.")
-    except Exception as e:
-        print(f"Note: Could not reach review server on port 8782 ({e}). It will load updated dataset on next start.")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Update EP Historical Dataset to Present Day")
@@ -577,11 +564,13 @@ if __name__ == "__main__":
     parser.add_argument("--skip-bars-download", action="store_true", help="Skip downloading price bars from yfinance")
     parser.add_argument("--full-bars", action="store_true", help="Download full bar refresh across entire universe")
     parser.add_argument("--dry-run", action="store_true", help="Run scan and feature calculation without modifying parquet")
+    parser.add_argument("--lookback-days", type=int, default=14, help="Default rescan lookback days when --since is omitted (default: 14)")
     args = parser.parse_args()
 
     update_pipeline(
         since=args.since,
         skip_download=args.skip_bars_download,
         full_download=args.full_bars,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        lookback_days=args.lookback_days,
     )

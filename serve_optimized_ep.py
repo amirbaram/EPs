@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,6 +44,7 @@ import scanner_core
 from zoneinfo import ZoneInfo
 from ep_ml_engine import engine as ml_engine
 import thematic_engine
+import trading_calendar
 
 DATA_PATH = ROOT / "data" / "simulations" / "optimized_ep_strategy_trades.parquet"
 EP_SCORED_PATH = ROOT / "data" / "simulations" / "ep_combined_study_scored.parquet"
@@ -54,71 +56,128 @@ INTRADAY_CACHE_PATH = ROOT / "data" / "cache" / "intraday_watchlist_status.json"
 MONITOR_SETTINGS_FILE = ROOT / "data" / "cache" / "monitor_settings.json"
 _EXTREME_PEAK_MODEL = None
 _DELAYED_STOP_MODEL = None
+_WATCHLIST_LOCK = threading.Lock()
 
 
-def compute_watchlist_ev(it: Dict[str, Any]) -> float:
-    """Computes actionable institutional Forward Expected Value (EV in R-multiples).
-    
-    Prioritizes fresh high-quality setups (Days 1 to 5) with immense remaining expansion runway,
-    high Relative Strength (RS >= 90), Stage 2 leadership, and low ML climax exhaustion.
-    
-    Active Longs:
-      EV = (Freshness Boost [Days 1-5] + Early Traction Confirmation + RS Leadership Bonus
-           + Stage 2 Posture + V2 Conviction + Exhaustion Runway Headroom) * Sizing Multiplier.
-      Mature trades (> 5 days) experience a decay in forward remaining expectancy as initial edge
-      has already been captured.
-    
-    Coiling Setups:
-      EV = Asymmetric Target R (based on tight stop loss risk %) * Win Probability * Size
-           + Quality Bonus + Immediacy Bonus (proximity to trigger <= 2%).
+def compute_watchlist_scores(it: Dict[str, Any]) -> Tuple[float, float]:
+    """Computes calibrated empirical Entry Expectancy (entry_ev_r in R-multiples) and Runner Hold Score (0-100).
+
+    Anchored to the 1,133-trade backtest (WR 48.1%, avgW 1.56R, avgL -0.75R, EV +0.37R overall / +0.72R Tier 1):
+      - entry_ev_r: Actionable forward expectancy for entering NOW. Penalizes underwater longs,
+        extended/chasing entries, tiny noise stops, intraday shakeouts, mechanical volume dates,
+        and zero-conviction setups; rewards high RS, Stage 2, tight pre-EP consolidation, V2 conviction,
+        and leading themes/sectors.
+      - hold_score: 0-100 runner health score for existing Active Long positions (MA trend cushion,
+        unrealized profit cushion, ML exhaustion headroom, RS/Stage 2 leadership).
     """
     status = it.get("status")
     sug_mult = safe_float(it.get("suggested_size_mult", 1.0), 1.0)
     rs = safe_float(it.get("rs_score", 50.0), 50.0)
     stage2 = bool(it.get("stage2", False))
     v2_50 = safe_float(it.get("v2_conviction_50", 0.0), 0.0)
-    
+    close_pos = safe_float(it.get("close_pos", 0.5), 0.5)
+    tight = safe_float(it.get("pre_consol_tightness_20d", 20.0), 20.0)
+    theme_score = safe_float(it.get("theme_score", 50.0), 50.0)
+    gap_pct = safe_float(it.get("gap_pct", 0.0), 0.0)
+    intraday_shakeout = bool(it.get("intraday_shakeout", False))
+    is_mech_vol = bool(it.get("is_mechanical_volume_date", False))
+    spy_50 = bool(it.get("spy_above_50_entry", True))
+
+    # 1. Calibrated win probability P(win), centered around backtest 48.1% overall / 64.0% Tier 1
+    p_win = 0.34
+    p_win += (rs / 100.0) * 0.14
+    p_win += 0.07 if stage2 else 0.0
+    p_win += min(0.16, v2_50 * 0.45)
+    if tight <= 15.0:
+        p_win += 0.04
+    elif tight >= 30.0:
+        p_win -= 0.03
+    if theme_score >= 70.0:
+        p_win += 0.03
+    elif theme_score <= 35.0:
+        p_win -= 0.02
+    if close_pos >= 0.65:
+        p_win += 0.03
+    elif close_pos < 0.40:
+        p_win -= 0.05
+
+    # Explicit risk/noise haircuts
+    if intraday_shakeout:
+        p_win -= 0.08
+    if is_mech_vol and gap_pct < 8.0:
+        p_win -= 0.08
+    if v2_50 <= 0.001:
+        p_win -= 0.06
+    if not spy_50:
+        p_win -= 0.04
+
+    p_win = max(0.15, min(0.76, p_win))
+
+    # 2. Empirical win/loss payoff ratio (anchored to avgW=1.56R, avgL=0.75R)
+    avg_win_r = 1.35 + min(0.90, v2_50 * 2.2) + (0.20 if stage2 else 0.0) + (0.15 if theme_score >= 70.0 else 0.0)
+    avg_loss_r = 0.75
+    base_ev = (p_win * avg_win_r) - ((1.0 - p_win) * avg_loss_r)
+
     if status == "Active Long":
         days = int(it.get("days_in_trade", 1))
         unr_r = safe_float(it.get("unrealized_r", 0.0), 0.0)
         exh_prob = safe_float(it.get("current_high_exhaustion_prob", 0.1), 0.1)
-        climax_th = safe_float(it.get("climax_threshold", 0.55), 0.55)
+        climax_th = max(0.10, safe_float(it.get("climax_threshold", 0.55), 0.55))
+        ma_buf = safe_float(it.get("recommended_ma_buffer_pct", 0.0), 0.0)
         headroom = max(0.0, climax_th - exh_prob)
-        
-        # Freshness weighting: Days 1 to 5 are the primary impulse expansion sweet spot
-        if days <= 5:
-            freshness_boost = 3.5 - (days * 0.2)
-            traction_bonus = min(2.5, max(0.0, unr_r * 0.9))  # early proof that breakout is holding green
-        else:
-            freshness_boost = max(0.5, 2.5 - ((days - 5) * 0.15))
-            traction_bonus = min(1.0, max(0.0, unr_r * 0.15))  # diminish weight of already-banked gains
-            
-        rs_mult = (rs / 100.0) * 2.0
-        stage2_bonus = 1.0 if stage2 else 0.0
-        v2_bonus = v2_50 * 2.5
-        runway_ev = (headroom / climax_th) * 3.0
-        
-        forward_ev = (freshness_boost + traction_bonus + rs_mult + stage2_bonus + v2_bonus + runway_ev) * sug_mult
-        return round(forward_ev, 2)
+
+        ev = base_ev
+        # Penalize underwater trades instead of rewarding them with free freshness points
+        if unr_r < 0.0:
+            ev -= abs(unr_r) * 0.45
+        elif days <= 5 and unr_r <= 1.2 and ma_buf <= 12.0:
+            # Fresh breakout confirming green without being extended
+            ev += 0.12
+
+        # Chasing / extension & maturity decay for new entries
+        if ma_buf > 12.0:
+            ev -= min(0.60, (ma_buf - 12.0) * 0.03)
+        if days > 5:
+            ev -= min(0.50, (days - 5) * 0.03)
+        if exh_prob >= 0.40:
+            ev -= (exh_prob - 0.35) * 1.50
+
+        entry_ev_r = round(ev * sug_mult, 2)
+
+        # Runner Hold / Harvest Score (0-100): how healthy this existing position is to hold
+        headroom_score = (headroom / climax_th) * 30.0
+        trend_score = max(0.0, min(25.0, 12.5 + ma_buf * 0.8))
+        gain_score = max(0.0, min(20.0, 8.0 + unr_r * 6.0))
+        leader_score = ((rs / 100.0) * 12.0) + (6.0 if stage2 else 0.0) + min(7.0, v2_50 * 20.0)
+        hold_score = round(max(0.0, min(100.0, headroom_score + trend_score + gain_score + leader_score)), 1)
+        return entry_ev_r, hold_score
     else:
         dist = safe_float(it.get("dist_to_trigger", 0.0), 0.0)
-        stop_risk_pct = max(0.4, safe_float(it.get("dynamic_stop_loss_pct", 5.0), 5.0))
-        tight = safe_float(it.get("pre_consol_tightness_20d", 20.0), 20.0)
-        
-        target_r = min(10.0, max(2.5, 8.0 / stop_risk_pct))
-        p_win = 0.40 + (0.08 if stage2 else 0.0) + ((rs / 100.0) * 0.10) + (v2_50 * 0.20)
-        if tight <= 15.0:
-            p_win += 0.05
-        if dist <= 2.0:
-            p_win += 0.08
-        elif dist <= 5.0:
-            p_win += 0.03
-        else:
-            p_win = max(0.15, p_win - (dist - 5.0) * 0.03)
-            
-        ev = (p_win * target_r * sug_mult) - ((1.0 - p_win) * 0.40)
-        ev += ((rs / 100.0) * 2.0) + (1.0 if stage2 else 0.0) + (2.5 if dist <= 2.0 else 0.5)
-        return round(ev, 2)
+        stop_risk_pct = max(0.5, safe_float(it.get("dynamic_stop_loss_pct", 5.0), 5.0))
+
+        # Penalize ultra-tight whipsaw stops (< 2.5%) rather than blowing up 8/stop_pct
+        p_coil = p_win
+        if stop_risk_pct < 2.5:
+            p_coil = max(0.15, p_coil - 0.12)
+        elif stop_risk_pct <= 8.0:
+            p_coil = min(0.78, p_coil + 0.03)
+        elif stop_risk_pct >= 14.0:
+            p_coil = max(0.15, p_coil - 0.04)
+
+        ev = (p_coil * avg_win_r) - ((1.0 - p_coil) * avg_loss_r)
+        if dist <= 2.5:
+            ev += 0.10
+        elif dist > 6.0:
+            ev -= min(0.45, (dist - 6.0) * 0.04)
+
+        entry_ev_r = round(ev * sug_mult, 2)
+        return entry_ev_r, 0.0
+
+
+def compute_watchlist_ev(it: Dict[str, Any]) -> float:
+    """Returns calibrated actionable Entry Expectancy (entry_ev_r in R-multiples)."""
+    entry_ev_r, _ = compute_watchlist_scores(it)
+    return entry_ev_r
 
 
 def apply_intraday_cache_to_watchlist(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -167,7 +226,10 @@ def apply_intraday_cache_to_watchlist(items: List[Dict[str, Any]]) -> List[Dict[
                     it["recommended_ma_price"] = p["recommended_ma_price"]
                 if "recommended_ma_buffer_pct" in p:
                     it["recommended_ma_buffer_pct"] = p["recommended_ma_buffer_pct"]
-                it["expected_value_r"] = compute_watchlist_ev(it)
+                ev_r, h_score = compute_watchlist_scores(it)
+                it["expected_value_r"] = ev_r
+                it["entry_ev_r"] = ev_r
+                it["hold_score"] = h_score
     except Exception:
         pass
     return items
@@ -537,6 +599,14 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
     if _WATCHLIST is not None and not force_reload:
         return apply_intraday_cache_to_watchlist([dict(x) for x in _WATCHLIST])
 
+    with _WATCHLIST_LOCK:
+        if _WATCHLIST is not None and not force_reload:
+            return apply_intraday_cache_to_watchlist([dict(x) for x in _WATCHLIST])
+        return _build_active_watchlist()
+
+
+def _build_active_watchlist() -> List[Dict[str, Any]]:
+    global _WATCHLIST
     if not EP_SCORED_PATH.exists():
         return []
 
@@ -556,7 +626,37 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
     max_dt = df_ep["date"].max()
     cutoff_dt = max_dt - pd.Timedelta(days=35)
     recent = df_ep[df_ep["date"] >= cutoff_dt].copy()
-    recent = recent.sort_values(by="date", ascending=False)
+
+    # Keep all classic/ep9m/bigmove EPs unconditionally; for DRE (weak Day 1 close / delayed reaction),
+    # require an actual upside catalyst (exclude crash days and flat ETF volume spikes).
+    def _is_valid_watchlist_candidate(r) -> bool:
+        sub = str(r.get("subtype", r.get("ep_subtype", "")) or "").lower()
+        if sub in ("classic", "ep9m", "bigmove"):
+            return True
+        gap = safe_float(r.get("gap_pct", 0.0))
+        c = safe_float(r.get("close", 0.0))
+        o = safe_float(r.get("open", 0.0))
+        chg = safe_float(r.get("chg_pct", 0.0)) if "chg_pct" in r and pd.notna(r.get("chg_pct")) else 0.0
+        if chg == 0.0 and gap != 0.0 and o > 0:
+            prev_c = o / (1.0 + gap / 100.0)
+            if prev_c > 0:
+                chg = ((c / prev_c) - 1.0) * 100.0
+        return (gap >= 5.0 or chg >= 4.0) and chg >= -2.0
+
+    recent = recent[recent.apply(_is_valid_watchlist_candidate, axis=1)].copy()
+    # Deduplicate to 1 active EP per symbol (prefer classic/ep9m/bigmove over dre, then most recent date)
+    sub_col = "subtype" if "subtype" in recent.columns else ("ep_subtype" if "ep_subtype" in recent.columns else None)
+    if sub_col is not None:
+        recent["_prio"] = recent[sub_col].apply(
+            lambda s: 0 if str(s or "").lower() in ("classic", "ep9m", "bigmove") else 1
+        )
+    else:
+        recent["_prio"] = 0
+    recent = (
+        recent.sort_values(by=["_prio", "date"], ascending=[True, False])
+        .drop_duplicates(subset=["symbol"], keep="first")
+        .sort_values(by="date", ascending=False)
+    )
 
     eng = thematic_engine.get_thematic_engine()
     mkt_lookup = get_market_lookup()
@@ -571,9 +671,17 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
         gap_pct = safe_float(row.get("gap_pct", 0.0))
         rvol = safe_float(row.get("rvol", 0.0))
 
-        # Filter criteria: RS >= 70 OR Stage 2 OR Gap >= 8% with RVOL >= 2.5x
-        if not ((rs >= 70.0) or stage2 or (gap_pct >= 8.0 and rvol >= 2.5)):
-            continue
+        # Quality gate flag (exposed as an optional filter rather than a hard exclusion so
+        # neglected stocks and delayed-reaction EPs remain visible on the default watchlist)
+        passes_quality_gate = bool((rs >= 70.0) or stage2 or (gap_pct >= 8.0 and rvol >= 2.5))
+        raw_mech = row.get("is_mechanical_volume_date")
+        if raw_mech is not None and pd.notna(raw_mech):
+            is_mech_vol = bool(raw_mech)
+        else:
+            try:
+                is_mech_vol = bool(trading_calendar.is_mechanical_volume_date(ep_dt))
+            except Exception:
+                is_mech_vol = False
 
         bars = datastore.load_bars(sym)
         if bars is None or bars.empty:
@@ -642,17 +750,45 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
                     stopped_out = True
                     break
 
-        if stopped_out and not broke_out:
+        intraday_shakeout = bool(stopped_out)
+        # Only drop setups that are still broken below Day 1 Low on a closing basis.
+        # Setups that shook out intraday but held/reclaimed Day 1 Low stay visible as delayed reactions.
+        if stopped_out and curr_close < d1_low:
             continue
 
+        is_reclaim_active = bool(stopped_out and curr_close >= trigger_px)
+        is_reclaim_coiling = bool(stopped_out and curr_close >= d1_low and curr_close < trigger_px)
+        is_clean_active = bool(broke_out and not stopped_out)
+        is_clean_coiling = bool(not broke_out and not stopped_out and len(fwd) <= 21)
+
+        if not (is_clean_active or is_reclaim_active or is_clean_coiling or is_reclaim_coiling):
+            continue
+
+        if is_reclaim_active:
+            if breakout_idx is None:
+                for b_i in range(len(fwd)):
+                    if float(fwd.iloc[b_i]["high"]) >= trigger_px:
+                        breakout_idx = b_i
+                        breakout_date = fwd.index[b_i].strftime("%Y-%m-%d")
+                        break
+                if breakout_idx is None and len(fwd) > 0:
+                    breakout_idx = len(fwd) - 1
+                    breakout_date = fwd.index[-1].strftime("%Y-%m-%d")
+            stop_px = round(max(d1_low, trigger_px * 0.85), 2)
+        elif is_reclaim_coiling:
+            stop_px = round(d1_low, 2)
+
+        is_active_long_now = is_clean_active or is_reclaim_active
         risk_pts = max(0.01, trigger_px - stop_px)
 
-        # V2 Rolling Conviction & Win Probability
+        # V2 Rolling Conviction & Monotonic Win Probability
         eval_fwd = breakout_idx if (broke_out and breakout_idx is not None) else min(len(fwd), 2)
         v2_feats = ml_engine.compute_rolling_features(sym, ep_idx, ep_idx + eval_fwd)
         v2_preds = ml_engine.predict_rolling(v2_feats) if v2_feats else {}
         v2_50 = float(v2_preds.get("prob_50", 0.0))
-        v2_win = round(float(1.0 - (v2_50 * 0.4)), 3) if v2_50 > 0 else 0.50
+        prob_mfe = float(v2_preds.get("prob_mfe_first", 0.0) or 0.0)
+        v2_from_50 = min(0.75, 0.30 + v2_50 * 1.15)
+        v2_win = round(float(0.5 * prob_mfe + 0.5 * v2_from_50) if prob_mfe > 0 else float(v2_from_50), 3)
 
         # Thematic Engine Evaluation
         thm_eval = eng.evaluate_symbol(sym)
@@ -677,12 +813,15 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
         # Classify Institutional Archetype & Matched Trailing MA
         arch_name, rec_ma_key, rec_ma_name, plan_desc = classify_institutional_archetype(row, thm_eval, rs, stage2)
 
-        # Compute moving averages on latest bar
+        # Compute moving averages, 20d avg liquidity ($M), and 20d ADR% on latest bars
         ema10_val = float(bars["close"].ewm(span=10, adjust=False).mean().iloc[-1])
         ema20_val = float(bars["close"].ewm(span=20, adjust=False).mean().iloc[-1])
         sma50_val = float(bars["close"].rolling(50, min_periods=20).mean().iloc[-1])
         rec_ma_px = sma50_val if rec_ma_key == "sma50" else (ema10_val if rec_ma_key == "ema10" else ema20_val)
         rec_ma_buf = round(((curr_close - rec_ma_px) / rec_ma_px) * 100.0, 1) if rec_ma_px > 0 else 0.0
+        tail20 = bars.iloc[-20:]
+        dvol_m_20d = round(safe_float((tail20["close"] * tail20["volume"]).mean(), 0.0) / 1e6, 1) if not tail20.empty else 0.0
+        adr_pct_20d = round(safe_float(((tail20["high"] / tail20["low"].replace(0, np.nan)) - 1.0).mean() * 100.0, 0.0), 2) if not tail20.empty else 0.0
 
         # Predict ML Climax Exhaustion on Current Candle High
         exh_prob = predict_exhaustion_for_bars(bars, trigger_px, stop_px, rs_val=rs, v2_conv=v2_50)
@@ -713,24 +852,34 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
         # Fundamental Catalyst & SEC Filings are loaded on-demand by /api/chart for selected setup
         cat_dossier = None
 
-        # Portfolio Tier Classification (Institutional Core vs Tier 1 Ultra)
-        core_v2 = (v2_win >= 0.35) or (v2_50 >= 0.20)
+        # Portfolio Tier Classification (Pure Stock & Setup Quality — decoupled from SPY < 50 SMA kill switch)
+        core_v2 = (v2_50 >= 0.12)
         core_rs = (rs >= 75.0)
-        core_posture = stage2 or (pre_dist_52w <= 30.0)
+        core_posture = stage2 or (pre_dist_52w <= 25.0)
         core_left = (pre_runup <= 15.0)
-        core_ep = (close_pos_val >= 0.40)
-        core_mkt = bool(spy_50)
-        is_core = bool(core_v2 and core_rs and core_posture and core_left and core_ep and core_mkt)
+        core_ep = (close_pos_val >= 0.50)
+        core_structure = (not intraday_shakeout) or is_active_long_now
+        is_core = bool(core_v2 and core_rs and core_posture and core_left and core_ep and core_structure)
 
-        t1_v2 = (v2_50 >= 0.08)
+        # Tier 1 Ultra-Elite: strictly nested inside Institutional Core
+        t1_v2 = (v2_50 >= 0.20)
         t1_rs = (rs >= 88.0)
-        t1_posture = stage2 and (pre_dist_52w <= 20.0)
+        t1_posture = stage2 and (pre_dist_52w <= 15.0)
         t1_left = (pre_runup <= 10.0)
-        t1_ep = (close_pos_val >= 0.50) and (day1_upper_wick <= 35.0)
-        t1_mkt = bool(spy_50)
-        is_t1 = bool(t1_v2 and t1_rs and t1_posture and t1_left and t1_ep and t1_mkt)
+        t1_ep = (close_pos_val >= 0.65) and (day1_upper_wick <= 25.0)
+        t1_clean = (not intraday_shakeout) and ((not is_mech_vol) or (gap_pct >= 8.0))
+        is_t1 = bool(is_core and t1_v2 and t1_rs and t1_posture and t1_left and t1_ep and t1_clean)
 
         tier_name = "Tier 1: Ultra-Elite" if is_t1 else ("Tier 2: Institutional Core" if is_core else "Broad Watchlist")
+        market_regime = "Bullish (SPY > 50 SMA)" if spy_50 else "Caution (SPY < 50 SMA)"
+
+        # Market Regime Sizing Governor: cap size when SPY < 50 SMA instead of hiding leaders from Tiers
+        if not spy_50:
+            regime_cap = 1.00 if is_t1 else 0.75
+            if sug_mult > regime_cap:
+                sug_mult = regime_cap
+                sug_label = f"{sug_mult:.2f}x Regime-Capped"
+                sug_desc += f" Capped to {sug_mult:.2f}x while SPY < 50 SMA."
 
         ml_stop_px, ml_stop_pct = predict_ml_adaptive_stop(
             bars=bars,
@@ -748,11 +897,11 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
             pre_consol_tightness=pre_consol_tightness,
             day1_upper_wick=day1_upper_wick,
             close_pos_val=close_pos_val,
-            is_active_long=(broke_out and not stopped_out),
+            is_active_long=is_active_long_now,
             breakout_idx=breakout_idx,
         )
 
-        if broke_out and not stopped_out:
+        if is_active_long_now:
             unr_r = round((curr_close - trigger_px) / risk_pts, 2)
             unr_pct = round(((curr_close / trigger_px) - 1.0) * 100.0, 1)
             if exh_prob >= climax_th:
@@ -794,7 +943,7 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
                 "catalyst": cat_dossier,
                 "days_in_trade": len(fwd) - breakout_idx if breakout_idx is not None else 1,
                 "days_coiling": 0,
-                "trade_type": "Trade 1: Base EP Delayed Breakout (Days 2-5)",
+                "trade_type": "Trade 1: Delayed Reaction / Shakeout Reclaim" if intraday_shakeout else "Trade 1: Base EP Delayed Breakout (Days 2-5)",
                 "archetype": arch_name,
                 "recommended_ma_name": rec_ma_name,
                 "recommended_ma_key": rec_ma_key,
@@ -824,12 +973,21 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
                 "is_tier1": is_t1,
                 "is_institutional_core": is_core,
                 "tier": tier_name,
+                "passes_quality_gate": passes_quality_gate,
+                "intraday_shakeout": intraday_shakeout,
+                "is_mechanical_volume_date": is_mech_vol,
+                "market_regime": market_regime,
+                "dvol_m": dvol_m_20d,
+                "adr_pct": adr_pct_20d,
             }
-            it_dict["expected_value_r"] = compute_watchlist_ev(it_dict)
+            ev_r, h_score = compute_watchlist_scores(it_dict)
+            it_dict["expected_value_r"] = ev_r
+            it_dict["entry_ev_r"] = ev_r
+            it_dict["hold_score"] = h_score
             items.append(it_dict)
-        elif not broke_out and not stopped_out and len(fwd) <= 20:
+        else:
             dist_to_trigger = round(((trigger_px / curr_close) - 1.0) * 100.0, 1)
-            climax_action = "⏳ Pending Breakout Trigger (Monitors at Breakout High)"
+            climax_action = "⏳ Pending Reclaim Trigger (Shook Out Intraday, Holding Day 1 Low)" if intraday_shakeout else "⏳ Pending Breakout Trigger (Monitors at Breakout High)"
             it_dict = {
                 "symbol": sym,
                 "ep_date": ep_dt,
@@ -862,7 +1020,7 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
                 "catalyst": cat_dossier,
                 "days_in_trade": 0,
                 "days_coiling": len(fwd),
-                "trade_type": "Trade 1: Base EP Delayed Breakout (Days 2-5)",
+                "trade_type": "Trade 1: Delayed Reaction / Coiling Reclaim" if intraday_shakeout else "Trade 1: Base EP Delayed Breakout (Days 2-5)",
                 "archetype": arch_name,
                 "recommended_ma_name": rec_ma_name,
                 "recommended_ma_key": rec_ma_key,
@@ -892,8 +1050,17 @@ def get_active_watchlist(force_reload: bool = False) -> List[Dict[str, Any]]:
                 "is_tier1": is_t1,
                 "is_institutional_core": is_core,
                 "tier": tier_name,
+                "passes_quality_gate": passes_quality_gate,
+                "intraday_shakeout": intraday_shakeout,
+                "is_mechanical_volume_date": is_mech_vol,
+                "market_regime": market_regime,
+                "dvol_m": dvol_m_20d,
+                "adr_pct": adr_pct_20d,
             }
-            it_dict["expected_value_r"] = compute_watchlist_ev(it_dict)
+            ev_r, h_score = compute_watchlist_scores(it_dict)
+            it_dict["expected_value_r"] = ev_r
+            it_dict["entry_ev_r"] = ev_r
+            it_dict["hold_score"] = h_score
             items.append(it_dict)
 
     _WATCHLIST = items
@@ -1364,6 +1531,11 @@ def api_watchlist():
     status_filter = request.args.get("status", "all").strip().lower()
     tier_filter = request.args.get("tier", "all").strip().lower()
     min_rs = float(request.args.get("min_rs", 0.0))
+    min_close_pos = float(request.args.get("min_close_pos", 0.0))
+    quality_gate = request.args.get("quality_gate", "").strip().lower() in ("1", "true", "yes", "strict")
+    exclude_shakeouts = request.args.get("exclude_shakeouts", "").strip().lower() in ("1", "true", "yes")
+    exclude_mech_vol = request.args.get("exclude_mech_vol", "").strip().lower() in ("1", "true", "yes")
+    require_spy_50 = request.args.get("spy_50", "").strip().lower() in ("1", "true", "yes")
     sort_by = request.args.get("sort_by", "unrealized_r")
     sort_dir = request.args.get("sort_dir", "desc")
 
@@ -1380,11 +1552,23 @@ def api_watchlist():
             continue
         if min_rs > 0 and it["rs_score"] < min_rs:
             continue
+        if min_close_pos > 0 and safe_float(it.get("close_pos", 0.0)) < min_close_pos:
+            continue
+        if quality_gate and not it.get("passes_quality_gate", False):
+            continue
+        if exclude_shakeouts and it.get("intraday_shakeout", False):
+            continue
+        if exclude_mech_vol and it.get("is_mechanical_volume_date", False):
+            continue
+        if require_spy_50 and not it.get("spy_above_50_entry", False):
+            continue
         filtered.append(it)
 
     asc = (sort_dir.lower() == "asc")
-    if sort_by in ["expected_value_r", "ev", "ev_r"]:
+    if sort_by in ["expected_value_r", "entry_ev_r", "ev", "ev_r"]:
         filtered.sort(key=lambda x: safe_float(x.get("expected_value_r", 0.0)), reverse=not asc)
+    elif sort_by in ["hold_score", "runner_score"]:
+        filtered.sort(key=lambda x: safe_float(x.get("hold_score", 0.0)), reverse=not asc)
     elif sort_by in ["unrealized_r", "unrealized_pct", "dist_to_trigger", "rs_score", "gap_pct", "rvol", "trigger_price", "current_price", "v2_conviction_50", "v2_breakout"]:
         filtered.sort(key=lambda x: safe_float(x.get(sort_by, 0.0)), reverse=not asc)
     elif sort_by in ["ep_date", "trigger_date", "symbol", "status", "archetype", "tier"]:
@@ -2085,7 +2269,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </select>
       </div>
 
-      <button class="btn-toggle" id="btn_wl_sort_ev" onclick="sortWatchlistByEV()" title="Sort active watchlist by Highest Expected Value (Asymmetry, Conviction &amp; Setup Quality)" style="font-weight:700; border-color:rgba(192, 132, 252, 0.4); color:#e9d5ff; background:rgba(192, 132, 252, 0.12); padding:3px 10px; font-size:11px;">💎 Highest EV</button>
+      <div class="ctl-group">
+        <span class="ctl-label">QUALITY FILTER:</span>
+        <select class="ctl-select" id="sel_wl_quality" onchange="loadWatchlistData()">
+          <option value="all" selected>All EPs (Incl. Neglected &amp; Delayed Reclaims)</option>
+          <option value="strict_gate">RS &ge; 70 / Stage 2 / Gap &ge; 8%</option>
+          <option value="no_shakeouts">Strict Intraday Stop (No Shakeouts)</option>
+          <option value="clean_cal">Clean Calendar (No OpEx / Mo-End)</option>
+          <option value="strong_d1">Strong D1 Close (CPos &ge; 0.65)</option>
+          <option value="spy_50">Bullish Regime Only (SPY &gt; 50 SMA)</option>
+          <option value="strict_all">All Quality Gates Combined</option>
+        </select>
+      </div>
+
+      <button class="btn-toggle" id="btn_wl_sort_ev" onclick="sortWatchlistByEV()" title="Sort active watchlist by Highest Calibrated Entry Expectancy (EV in R)" style="font-weight:700; border-color:rgba(192, 132, 252, 0.4); color:#e9d5ff; background:rgba(192, 132, 252, 0.12); padding:3px 10px; font-size:11px;">💎 Entry EV</button>
+      <button class="btn-toggle" id="btn_wl_sort_hold" onclick="sortWatchlistByHold()" title="Sort existing Active Longs by Runner Hold Score (MA Cushion + Exhaustion Headroom)" style="font-weight:700; border-color:rgba(52, 211, 153, 0.4); color:#a7f3d0; background:rgba(52, 211, 153, 0.10); padding:3px 10px; font-size:11px;">🏃 Hold Score</button>
 
       <div style="display:flex; align-items:center; gap:8px; margin-left:auto; position:relative;">
         <button class="btn-toggle" id="btn_monitor_settings" onclick="toggleMonitorSettings()" title="Configure intraday monitor polling interval & rate limit safety">⚙️ Detector Settings</button>
@@ -2627,6 +2825,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           btnEV.style.color = '#fff';
         }
         updateTableHeader();
+        document.getElementById('tbl_count_lbl').textContent = 'LOADING WATCHLIST...';
+        document.getElementById('trade_rows').innerHTML = '<tr><td colspan="10" style="text-align:center; padding:24px; color:var(--text-muted);">⏳ Loading active watchlist...</td></tr>';
         loadWatchlistData();
       }
     }
@@ -2728,6 +2928,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       sortWatchlistTable('expected_value_r', 'desc');
     }
 
+    function sortWatchlistByHold() {
+      sortWatchlistTable('hold_score', 'desc');
+    }
+
     function sortWatchlistTable(col, forceDir = null) {
       if (forceDir) {
         currentSortBy = col;
@@ -2754,10 +2958,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
       }
 
+      const btnHold = document.getElementById('btn_wl_sort_hold');
+      if (btnHold) {
+        if (currentSortBy === 'hold_score' && currentSortDir === 'desc') {
+          btnHold.classList.add('active');
+          btnHold.style.background = 'rgba(52, 211, 153, 0.35)';
+          btnHold.style.borderColor = '#34d399';
+          btnHold.style.color = '#fff';
+        } else {
+          btnHold.classList.remove('active');
+          btnHold.style.background = 'rgba(52, 211, 153, 0.10)';
+          btnHold.style.borderColor = 'rgba(52, 211, 153, 0.4)';
+          btnHold.style.color = '#a7f3d0';
+        }
+      }
+
       const sortLbl = document.getElementById('tbl_sort_lbl');
       if (sortLbl) {
         const dirArrow = currentSortDir === 'desc' ? '▼' : '▲';
-        const colLabel = (col === 'expected_value_r') ? 'HIGHEST EXPECTED VALUE (EV)' : col.toUpperCase();
+        const colLabel = (col === 'expected_value_r') ? 'HIGHEST ENTRY EV' : (col === 'hold_score' ? 'RUNNER HOLD SCORE' : col.toUpperCase());
         sortLbl.textContent = `SORT: ${colLabel} ${dirArrow}`;
       }
 
@@ -2867,8 +3086,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const statusFilter = document.getElementById('sel_wl_status').value;
       const minRS = document.getElementById('sel_wl_min_rs').value;
       const stage2Filter = document.getElementById('sel_wl_stage2').value;
+      const qualFilter = document.getElementById('sel_wl_quality') ? document.getElementById('sel_wl_quality').value : 'all';
 
-      const q = `status=${statusFilter}&min_rs=${minRS}&tier=${activeWlTier}&sort_by=${currentSortBy}&sort_dir=${currentSortDir}`;
+      let extraQ = '';
+      if (qualFilter === 'strict_gate') extraQ = '&quality_gate=1';
+      else if (qualFilter === 'no_shakeouts') extraQ = '&exclude_shakeouts=1';
+      else if (qualFilter === 'clean_cal') extraQ = '&exclude_mech_vol=1';
+      else if (qualFilter === 'strong_d1') extraQ = '&min_close_pos=0.65';
+      else if (qualFilter === 'spy_50') extraQ = '&spy_50=1';
+      else if (qualFilter === 'strict_all') extraQ = '&quality_gate=1&exclude_shakeouts=1&exclude_mech_vol=1&min_close_pos=0.65';
+
+      const q = `status=${statusFilter}&min_rs=${minRS}&tier=${activeWlTier}&sort_by=${currentSortBy}&sort_dir=${currentSortDir}${extraQ}`;
 
       try {
         const res = await fetch(`/api/watchlist?${q}`);
@@ -2877,6 +3105,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (data.total_all !== undefined) {
           const lAll = document.getElementById('lbl_wl_count_all');
           if (lAll) lAll.textContent = data.total_all;
+          const btnWl = document.getElementById('btn_wl_count');
+          if (btnWl) btnWl.textContent = data.total_all;
         }
         if (data.total_core !== undefined) {
           const lCore = document.getElementById('lbl_wl_count_core');
@@ -2979,8 +3209,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const v2Pct = Math.round((tr.v2_breakout || tr.ml_50 || 0) * 100);
         const rsColor = rsVal >= 90 ? '#38bdf8' : (rsVal >= 80 ? '#22c55e' : '#94a3b8');
 
+        const secLbl = (tr.sector && tr.sector !== 'Unknown') ? tr.sector : '—';
+        const thmLbl = (tr.theme && tr.theme !== 'Unknown' && tr.theme !== 'General') ? tr.theme : '';
+        const secThmHtml = `<div style="font-size:9px; line-height:1.25; margin-top:2px; max-width:145px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="Sector: ${secLbl}${thmLbl ? ' | Theme: ' + thmLbl : ''}"><span style="color:#94a3b8;">${secLbl}</span>${thmLbl ? ` <span style="color:#38bdf8;">· ${thmLbl}</span>` : ''}</div>`;
+
         row.innerHTML = `
-          <td class="tl"><strong style="color:#fff;">${tr.symbol}</strong></td>
+          <td class="tl"><div><strong style="color:#fff;">${tr.symbol}</strong></div>${secThmHtml}</td>
           <td class="tl"><span class="badge-arch">${tr.archetype}</span></td>
           <td><span style="color:${rsColor}; font-weight:600;">${rsVal}</span></td>
           <td><span style="color:#c084fc; font-weight:600;">${v2Pct}%</span></td>
@@ -3036,21 +3270,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
 
         const evVal = it.expected_value_r !== undefined ? it.expected_value_r : 0.0;
-        const evColor = evVal >= 5.0 ? '#c084fc' : (evVal >= 2.0 ? '#38bdf8' : (evVal >= 0 ? '#22c55e' : '#ef4444'));
+        const evColor = evVal >= 0.70 ? '#c084fc' : (evVal >= 0.40 ? '#38bdf8' : (evVal >= 0 ? '#22c55e' : '#ef4444'));
         const evStr = (evVal >= 0 ? '+' : '') + evVal.toFixed(2) + ' R';
+        const holdSub = (isActive && it.hold_score !== undefined) ? `<div style="font-size:9px; color:#94a3b8;">Hold: ${Number(it.hold_score).toFixed(0)}</div>` : '';
 
         const v2Val = (it.v2_conviction_50 !== undefined && it.v2_conviction_50 !== null) ? it.v2_conviction_50 : (it.v2_breakout || 0);
         const v2Pct = Math.round(v2Val * 100);
         const v2Color = v2Val >= 0.20 ? '#34d399' : (v2Val >= 0.10 ? '#818cf8' : '#c084fc');
 
+        const secLbl = (it.sector && it.sector !== 'Unknown') ? it.sector : '—';
+        const thmLbl = (it.theme && it.theme !== 'Unknown' && it.theme !== 'General') ? it.theme : '';
+        const secThmHtml = `<div style="font-size:9px; line-height:1.25; margin-top:2px; max-width:155px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="Sector: ${secLbl}${thmLbl ? ' | Theme: ' + thmLbl : ''}"><span style="color:#94a3b8;">${secLbl}</span>${thmLbl ? ` <span style="color:#38bdf8;">· ${thmLbl}</span>` : ''}</div>`;
+
         row.innerHTML = `
-          <td class="tl"><strong style="color:#fff;">${it.symbol}</strong>${tierBadge}</td>
+          <td class="tl"><div><strong style="color:#fff;">${it.symbol}</strong>${tierBadge}</div>${secThmHtml}</td>
           <td class="tl">${archBadge}</td>
           <td class="tl">${statusBadge}</td>
           <td>$${it.trigger_price.toFixed(2)}</td>
           <td style="color:#fff; font-weight:600;">$${it.current_price.toFixed(2)}</td>
           <td>${gainCol}</td>
-          <td><span style="color:${evColor}; font-weight:700;">${evStr}</span></td>
+          <td><span style="color:${evColor}; font-weight:700;">${evStr}</span>${holdSub}</td>
           <td><span style="color:${rsColor}; font-weight:600;">${it.rs_score}</span></td>
           <td><span style="color:${v2Color}; font-weight:700;" title="P(+50% Conviction): ${(v2Val * 100).toFixed(1)}%">${v2Pct}%</span></td>
           <td style="color:var(--accent); font-size:10px; font-weight:600;">${it.ep_date}</td>
@@ -3226,7 +3465,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           archBadge.textContent = tr.archetype ? tr.archetype.replace(/^[^\\s]+[\\s]*/, '') : 'Core';
           archBadge.style.display = 'inline-block';
         }
-        const fullMeta = `EP: ${tr.ep_date} · RS: ${tr.rs_score} · ${tr.sector || tr.theme || 'Tech'}`;
+        const secTxt = (tr.sector && tr.sector !== 'Unknown') ? tr.sector : '—';
+        const thmTxt = (tr.theme && tr.theme !== 'Unknown') ? tr.theme : '—';
+        const fullMeta = `EP: ${tr.ep_date} · RS: ${tr.rs_score} · Sector: ${secTxt} · Theme: ${thmTxt}`;
         cMeta.textContent = fullMeta;
         cMeta.title = `${tr.symbol} · ${tr.status} · ${tr.archetype} · ${fullMeta}`;
       } else {
@@ -3240,7 +3481,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           archBadge.textContent = tr.archetype ? tr.archetype.replace(/^[^\\s]+[\\s]*/, '') : 'Core';
           archBadge.style.display = 'inline-block';
         }
-        const fullMeta = `${tr.sector} · Entry: ${tr.entry_date} · Sizing: ${tr.v2_size_mult}x`;
+        const secTxt = (tr.sector && tr.sector !== 'Unknown') ? tr.sector : '—';
+        const thmTxt = (tr.theme && tr.theme !== 'Unknown') ? tr.theme : '—';
+        const fullMeta = `Sector: ${secTxt} · Theme: ${thmTxt} · Entry: ${tr.entry_date} · Sizing: ${tr.v2_size_mult}x`;
         cMeta.textContent = fullMeta;
         cMeta.title = `${tr.symbol} · ${tr.archetype} · ${fullMeta}`;
       }
@@ -3713,5 +3956,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 if __name__ == "__main__":
     print(f"🚀 Launching Institutional Optimized EP Explorer on port {PORT}...")
     print(f"URL: http://127.0.0.1:{PORT}")
+    threading.Thread(target=get_active_watchlist, daemon=True).start()
     app.run(host="127.0.0.1", port=PORT, debug=False)
 

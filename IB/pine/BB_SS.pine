@@ -1,0 +1,559 @@
+//@version=6
+indicator("Back Burner, Trend, RSI Grid 0",
+     shorttitle="BB-MTF",
+     overlay=true,
+     max_labels_count=500,
+     max_lines_count=500,
+     scale=scale.right,
+     max_bars_back=500)
+
+// ═══ Inputs ══════════════════════════════════════════════════════
+grpRSI = "RSI Settings"
+rsiLen    = 14
+osLevel   = 30.0
+obLevel   = 70.0
+osExtreme = 25.0
+obExtreme = 75.0
+
+grpStart = "Start Point"
+
+tickBuffer   = 1.0
+
+grpTF = "BB Timeframes"
+tf1_on = true
+tf1    = "5"
+tf2_on = true
+tf2    = "15"
+tf3_on = true
+tf3    = "60"
+tf4_on = true
+tf4    = "240"
+tf5_on = true
+tf5    = "720"
+tf6_on = true
+tf6    = "D"
+
+grpColor = "BB Colors"
+col1 = color.new(#ff3366, 0)
+
+grpDisp = "Display"
+showOSLine     = input.bool(false, "Plot OS level lines", group=grpDisp)
+showOBLine     = input.bool(false, "Plot OB level lines", group=grpDisp)
+showStatusTbl  = input.bool(false, "Show status table", group=grpDisp)
+
+showOSLabels = input.bool(true, "Show OS labels", group=grpDisp)
+showOBLabels = input.bool(false, "Show OB labels", group=grpDisp)
+
+labelOffset    = 3
+labelTextSizeFriendly = input.string("Large", "Label text size", ["Tiny","Small","Normal","Large","Huge"], group=grpDisp)
+showFireMarker = input.bool(true,  "Show BB fire labels", group=grpDisp)
+fireLabelSizeFriendly = input.string("Large", "BB fire label size", ["Tiny","Small","Normal","Large","Huge"], group=grpDisp)
+showATH        = false
+
+snapToTick     = true
+
+grpEMA = "EMAs"
+showEMA1  = input.bool(true, "Plot EMA 1", inline="ema1", group=grpEMA)
+ema1Len   = input.int(12, "",               inline="ema1", group=grpEMA, minval=1, maxval=500)
+ema1Col   = input.color(color.new(color.aqua, 0),   "", inline="ema1", group=grpEMA)
+showEMA2  = input.bool(true, "Plot EMA 2", inline="ema2", group=grpEMA)
+ema2Len   = input.int(50, "",               inline="ema2", group=grpEMA, minval=1, maxval=500)
+ema2Col   = input.color(color.new(color.yellow, 0), "", inline="ema2", group=grpEMA)
+showEMA3  = input.bool(false, "Plot EMA 3", inline="ema3", group=grpEMA)
+ema3Len   = input.int(12, "",               inline="ema3", group=grpEMA, minval=1, maxval=500)
+ema3Col   = input.color(color.new(color.lime, 0),   "", inline="ema3", group=grpEMA)
+showEMA4  = input.bool(false, "Plot EMA 4", inline="ema4", group=grpEMA)
+ema4Len   = input.int(26, "",               inline="ema4", group=grpEMA, minval=1, maxval=500)
+ema4Col   = input.color(color.new(color.orange, 0), "", inline="ema4", group=grpEMA)
+showEMAFill  = input.bool(true, "Fill between EMA 1 & 2", group=grpEMA,
+     tooltip="Fill 1-2 Long when EMA1 > EMA2, Fill 1-2 Short when EMA2 > EMA1. Ghosted/gray when filters fail.")
+fill12LongCol  = input.color(color.green, "Fill 1-2  Long",  inline="f12c", group=grpEMA)
+fill12ShortCol = input.color(color.red,   "Short",           inline="f12c", group=grpEMA)
+showEMAFill2 = input.bool(false, "Fill between EMA 3 & 4", group=grpEMA,
+     tooltip="Fill 3-4 Long when EMA3 > EMA4, Fill 3-4 Short when EMA4 > EMA3. Ghosted/gray when filters fail.")
+fill34LongCol  = input.color(color.yellow, "Fill 3-4  Long", inline="f34c", group=grpEMA)
+fill34ShortCol = input.color(color.blue,   "Short",          inline="f34c", group=grpEMA)
+fillTransp   = input.int(80, "Fill transparency (pass)", minval=0, maxval=100, group=grpEMA)
+fillTranspFail = 95
+
+
+grpFilter = "Signal Filters (gate EMA fill opacity)"
+useEMAFilter = input.bool(false, "EMA trend filter", inline="f1", group=grpFilter,
+     tooltip="For long signals: price must be above filter EMA. For short: below.")
+emaFilterLen = input.int(200, "length", inline="f1", group=grpFilter, minval=10, maxval=1000)
+showEMAFilterLine = input.bool(true, "plot line", inline="f1", group=grpFilter)
+
+useEMASlope  = input.bool(false, "EMA filter slope", inline="f1b", group=grpFilter,
+     tooltip="Require the filter EMA to be sloped in the trade direction by at least the minimum % threshold.")
+slopeBars    = input.int(5, "bars", inline="f1b", group=grpFilter, minval=1, maxval=100)
+slopeMinPct  = input.float(0.02, "min %", inline="f1b", group=grpFilter, step=0.01, minval=0.0,
+     tooltip="Minimum slope, as % change in filter EMA over lookback bars. 0.02 = 2 basis points.")
+
+useSlowSlope = input.bool(false, "Slow EMA slope (EMA2/EMA4)", inline="f1c", group=grpFilter,
+     tooltip="Per-fill slope filter. Fill 1-2 uses EMA2's slope; fill 3-4 uses EMA4's slope. Long-state pass when slope > threshold; short-state pass when slope < threshold. With threshold=0 this means: slow EMA must be rising in long state, falling in short state.")
+slowSlopeBars = input.int(5, "bars", inline="f1c", group=grpFilter, minval=1, maxval=100)
+slowSlopeThr  = input.float(0.0, "threshold %", inline="f1c", group=grpFilter, step=0.01,
+     tooltip="Slope threshold as % change over lookback bars. Same value used in long state (slope > thr) and short state (slope < thr).")
+
+useADXFilter = false
+adxLen       = 14
+adxThresh    = 20
+
+useRSIFilter = false
+rsiFilterLen = 14
+rsiLower     = 45
+rsiUpper     = 55
+
+useATRFilter = false
+atrFiltLen   = 14
+atrBaseLen   = 100
+atrFiltPct   = 75
+
+grpATR = "ATR Trailing Stop"
+useATRTrail = false
+atrTrailLen  = 14
+atrTrailMult = 2.5
+atrTrailSrc  = "Cross of EMA 1 & 2"
+atrLongCol   = color.new(color.green, 0)
+atrShortCol  = color.new(color.green, 0)
+
+// ═══ RSI Grid + Superstack ═══════════════════════════════════════
+var int lastFiredBarOS = -99999
+var int lastFiredBarOB = -99999
+var int lastFiredDepthOS = 0
+var int lastFiredDepthOB = 0
+grpGrid = "RSI Grid & Superstack"
+showGrid = input.bool(true, "Show RSI grid table", group=grpGrid)
+gridPosFriendly = input.string("Top Right", "Grid position",
+     ["Top Left","Top Center","Top Right","Middle Left","Middle Right","Bottom Left","Bottom Center","Bottom Right"],
+     group=grpGrid)
+gridTextSizeFriendly = input.string("Small", "Grid text size",
+     ["Tiny","Small","Normal","Large","Huge"], group=grpGrid)
+
+gtf1_on = true
+gtf1    = "5"
+gtf2_on = true
+gtf2    = "15"
+gtf3_on = true
+gtf3    = "30"
+gtf4_on = true
+gtf4    = "60"
+gtf5_on = true
+gtf5    = "240"
+gtf6_on = true
+gtf6    = "D"
+gtf7_on = true
+gtf7    = "W"
+
+showSuperstack = input.bool(true, "Show superstack labels", group=grpGrid)
+superstackMin  = 3
+ssCooldownBars = 20
+
+ssLabelSizeFriendly = input.string("Normal", "Superstack label size",
+     ["Tiny","Small","Normal","Large","Huge"], group=grpGrid)
+colModerate   = color.rgb(40, 98, 255)
+colExtreme    = color.rgb(235, 46, 175)
+colGridText   = color.white
+colOverText   = color.rgb(255, 183, 77)
+colSuperOS    = color.rgb(76, 175, 80)
+colSuperOB    = color.rgb(235, 46, 175)
+
+// ═══ Helpers ═════════════════════════════════════════════════════
+f_textSize(_s) =>
+    switch _s
+        "Tiny"   => size.tiny
+        "Small"  => size.small
+        "Normal" => size.normal
+        "Large"  => size.large
+        "Huge"   => size.huge
+        =>          size.small
+
+f_position(_s) =>
+    switch _s
+        "Top Left"      => position.top_left
+        "Top Center"    => position.top_center
+        "Top Right"     => position.top_right
+        "Middle Left"   => position.middle_left
+        "Middle Right"  => position.middle_right
+        "Bottom Left"   => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        "Bottom Right"  => position.bottom_right
+        =>                 position.top_right
+
+labelTextSize   = f_textSize(labelTextSizeFriendly)
+fireLabelSize   = f_textSize(fireLabelSizeFriendly)
+gridTextSize    = f_textSize(gridTextSizeFriendly)
+ssLabelSize     = f_textSize(ssLabelSizeFriendly)
+gridPos         = f_position(gridPosFriendly)
+
+f_tfString(_tf) =>
+    secs = timeframe.in_seconds(_tf)
+    result = _tf
+    if secs >= 604800
+        weeks = secs / 604800
+        result := weeks == 1 ? "W" : str.tostring(weeks) + "W"
+    else if secs >= 86400
+        days = secs / 86400
+        result := days == 1 ? "D" : str.tostring(days) + "D"
+    else if secs >= 3600
+        hrs = secs / 3600
+        result := str.tostring(hrs) + "H"
+    else if secs >= 60
+        mins = secs / 60
+        result := str.tostring(mins) + "m"
+    result
+
+f_snap(_p) =>
+    snapToTick and not na(_p) ? math.round(_p / syminfo.mintick) * syminfo.mintick : _p
+
+f_fetchTF(_tf, _len) =>
+    [cPrev, avgU_p, avgD_p, cLive] = request.security(
+         syminfo.tickerid, _tf,
+         [close[1],
+          ta.rma(math.max(ta.change(close), 0), _len)[1],
+          ta.rma(math.max(-ta.change(close), 0), _len)[1],
+          close],
+         lookahead = barmerge.lookahead_on)
+    [cPrev, avgU_p, avgD_p, cLive]
+
+f_computeLevels(_cPrev, _avgU_p, _avgD_p, _len, _osT, _obT) =>
+    float pOS = na
+    float pOB = na
+    if not na(_cPrev) and not na(_avgU_p) and not na(_avgD_p)
+        xOS = (100.0 - _osT) / _osT
+        xOB = _obT / (100.0 - _obT)
+        pOS := _cPrev - (_len - 1) * (_avgU_p * xOS - _avgD_p)
+        pOB := _cPrev + (_len - 1) * (_avgD_p * xOB - _avgU_p)
+    [f_snap(pOS), f_snap(pOB)]
+
+f_computeLiveRSI(_cPrev, _avgU_p, _avgD_p, _cLive, _len) =>
+    float rsi = na
+    if not na(_cPrev) and not na(_avgU_p) and not na(_avgD_p) and not na(_cLive)
+        change = _cLive - _cPrev
+        U = change > 0 ? change : 0.0
+        D = change < 0 ? -change : 0.0
+        avgU = (_avgU_p * (_len - 1) + U) / _len
+        avgD = (_avgD_p * (_len - 1) + D) / _len
+        if avgD == 0
+            rsi := 100.0
+        else
+            rs = avgU / avgD
+            rsi := 100.0 - 100.0 / (1.0 + rs)
+    rsi
+
+f_levels(_tf, _len, _osT, _obT) =>
+    [c, u, d, _cl] = f_fetchTF(_tf, _len)
+    [pOS, pOB] = f_computeLevels(c, u, d, _len, _osT, _obT)
+    [pOS, pOB]
+
+// ═══ Activation & ATH ════════════════════════════════════════════
+var bool  activated   = false
+var float runningATH  = na
+var float anchorHigh  = na
+
+bool justActivated = false
+if not activated and bar_index == 0
+    activated     := true
+    justActivated := true
+    runningATH    := high
+    anchorHigh    := high
+
+if activated and not justActivated
+    runningATH := math.max(runningATH, high)
+
+// ═══ Per-TF BB State ═════════════════════════════════════════════
+var float refATH_1 = na, var bool armed_1 = true
+var float refATH_2 = na, var bool armed_2 = true
+var float refATH_3 = na, var bool armed_3 = true
+var float refATH_4 = na, var bool armed_4 = true
+var float refATH_5 = na, var bool armed_5 = true
+var float refATH_6 = na, var bool armed_6 = true
+
+// ═══ BB Fetch levels ═════════════════════════════════════════════
+[pOS_1, pOB_1] = f_levels(tf1, rsiLen, osLevel, obLevel)
+[pOS_2, pOB_2] = f_levels(tf2, rsiLen, osLevel, obLevel)
+[pOS_3, pOB_3] = f_levels(tf3, rsiLen, osLevel, obLevel)
+[pOS_4, pOB_4] = f_levels(tf4, rsiLen, osLevel, obLevel)
+[pOS_5, pOB_5] = f_levels(tf5, rsiLen, osLevel, obLevel)
+[pOS_6, pOB_6] = f_levels(tf6, rsiLen, osLevel, obLevel)
+
+// ═══ BB State machine ════════════════════════════════════════════
+f_update(_enabled, _pOS, _armed, _refATH) =>
+    bool  armed  = _armed
+    float refATH = _refATH
+    bool  fired  = false
+    if _enabled and activated and not na(_pOS) and not na(runningATH)
+        if na(refATH)
+            refATH := anchorHigh
+        if high > refATH + tickBuffer * syminfo.mintick
+            armed := true
+        if armed and low <= _pOS
+            fired  := true
+            refATH := runningATH
+            armed  := false
+    [armed, refATH, fired]
+
+[a1, r1, fired_1] = f_update(tf1_on, pOS_1, armed_1, refATH_1)
+armed_1 := a1
+refATH_1 := r1
+[a2, r2, fired_2] = f_update(tf2_on, pOS_2, armed_2, refATH_2)
+armed_2 := a2
+refATH_2 := r2
+[a3, r3, fired_3] = f_update(tf3_on, pOS_3, armed_3, refATH_3)
+armed_3 := a3
+refATH_3 := r3
+[a4, r4, fired_4] = f_update(tf4_on, pOS_4, armed_4, refATH_4)
+armed_4 := a4
+refATH_4 := r4
+[a5, r5, fired_5] = f_update(tf5_on, pOS_5, armed_5, refATH_5)
+armed_5 := a5
+refATH_5 := r5
+[a6, r6, fired_6] = f_update(tf6_on, pOS_6, armed_6, refATH_6)
+armed_6 := a6
+refATH_6 := r6
+
+// ═══ Grid TF data fetching ═══════════════════════════════════════
+[gc1, gu1, gd1, gL1] = f_fetchTF(gtf1, rsiLen)
+[gc2, gu2, gd2, gL2] = f_fetchTF(gtf2, rsiLen)
+[gc3, gu3, gd3, gL3] = f_fetchTF(gtf3, rsiLen)
+[gc4, gu4, gd4, gL4] = f_fetchTF(gtf4, rsiLen)
+[gc5, gu5, gd5, gL5] = f_fetchTF(gtf5, rsiLen)
+[gc6, gu6, gd6, gL6] = f_fetchTF(gtf6, rsiLen)
+[gc7, gu7, gd7, gL7] = f_fetchTF(gtf7, rsiLen)
+
+gRSI1 = f_computeLiveRSI(gc1, gu1, gd1, gL1, rsiLen)
+gRSI2 = f_computeLiveRSI(gc2, gu2, gd2, gL2, rsiLen)
+gRSI3 = f_computeLiveRSI(gc3, gu3, gd3, gL3, rsiLen)
+gRSI4 = f_computeLiveRSI(gc4, gu4, gd4, gL4, rsiLen)
+gRSI5 = f_computeLiveRSI(gc5, gu5, gd5, gL5, rsiLen)
+gRSI6 = f_computeLiveRSI(gc6, gu6, gd6, gL6, rsiLen)
+gRSI7 = f_computeLiveRSI(gc7, gu7, gd7, gL7, rsiLen)
+
+[gOS1, gOB1] = f_computeLevels(gc1, gu1, gd1, rsiLen, osLevel, obLevel)
+[gOS2, gOB2] = f_computeLevels(gc2, gu2, gd2, rsiLen, osLevel, obLevel)
+[gOS3, gOB3] = f_computeLevels(gc3, gu3, gd3, rsiLen, osLevel, obLevel)
+[gOS4, gOB4] = f_computeLevels(gc4, gu4, gd4, rsiLen, osLevel, obLevel)
+[gOS5, gOB5] = f_computeLevels(gc5, gu5, gd5, rsiLen, osLevel, obLevel)
+[gOS6, gOB6] = f_computeLevels(gc6, gu6, gd6, rsiLen, osLevel, obLevel)
+[gOS7, gOB7] = f_computeLevels(gc7, gu7, gd7, rsiLen, osLevel, obLevel)
+[gOSx1, gOBx1] = f_computeLevels(gc1, gu1, gd1, rsiLen, osExtreme, obExtreme)
+[gOSx2, gOBx2] = f_computeLevels(gc2, gu2, gd2, rsiLen, osExtreme, obExtreme)
+[gOSx3, gOBx3] = f_computeLevels(gc3, gu3, gd3, rsiLen, osExtreme, obExtreme)
+[gOSx4, gOBx4] = f_computeLevels(gc4, gu4, gd4, rsiLen, osExtreme, obExtreme)
+[gOSx5, gOBx5] = f_computeLevels(gc5, gu5, gd5, rsiLen, osExtreme, obExtreme)
+[gOSx6, gOBx6] = f_computeLevels(gc6, gu6, gd6, rsiLen, osExtreme, obExtreme)
+[gOSx7, gOBx7] = f_computeLevels(gc7, gu7, gd7, rsiLen, osExtreme, obExtreme)
+
+// ═══ Superstack depth detection ══════════════════════════════════
+f_stackDepth(_on, _pOS, _isLong) =>
+    _on and not na(_pOS) and (_isLong ? low <= _pOS : high >= _pOS) ? 1 : 0
+
+os_t1 = f_stackDepth(gtf1_on, gOSx1, true)
+os_t2 = f_stackDepth(gtf2_on, gOSx2, true)
+os_t3 = f_stackDepth(gtf3_on, gOSx3, true)
+os_t4 = f_stackDepth(gtf4_on, gOSx4, true)
+os_t5 = f_stackDepth(gtf5_on, gOSx5, true)
+os_t6 = f_stackDepth(gtf6_on, gOSx6, true)
+os_t7 = f_stackDepth(gtf7_on, gOSx7, true)
+
+f_contiguousCount(_t1, _t2, _t3, _t4, _t5, _t6, _t7) =>
+    int depth = 0
+    if _t1 == 1
+        depth := 1
+        if _t2 == 1
+            depth := 2
+            if _t3 == 1
+                depth := 3
+                if _t4 == 1
+                    depth := 4
+                    if _t5 == 1
+                        depth := 5
+                        if _t6 == 1
+                            depth := 6
+                            if _t7 == 1
+                                depth := 7
+    depth
+
+osDepth = f_contiguousCount(os_t1, os_t2, os_t3, os_t4, os_t5, os_t6, os_t7)
+
+ob_t1 = f_stackDepth(gtf1_on, gOBx1, false)
+ob_t2 = f_stackDepth(gtf2_on, gOBx2, false)
+ob_t3 = f_stackDepth(gtf3_on, gOBx3, false)
+ob_t4 = f_stackDepth(gtf4_on, gOBx4, false)
+ob_t5 = f_stackDepth(gtf5_on, gOBx5, false)
+ob_t6 = f_stackDepth(gtf6_on, gOBx6, false)
+ob_t7 = f_stackDepth(gtf7_on, gOBx7, false)
+
+obDepth = f_contiguousCount(ob_t1, ob_t2, ob_t3, ob_t4, ob_t5, ob_t6, ob_t7)
+
+// ═══ Superstack labels ═══════════════════════════════════════════
+var label ssLabelOS = na
+var label ssLabelOB = na
+var int   currentLabelDepthOS = 0
+var int   currentLabelDepthOB = 0
+
+newBar = ta.change(time) != 0
+
+if newBar
+    currentLabelDepthOS := 0
+    currentLabelDepthOB := 0
+    ssLabelOS := na
+    ssLabelOB := na
+
+osInCooldown = (bar_index - lastFiredBarOS) < ssCooldownBars
+osDepthAllowed = not osInCooldown or osDepth > lastFiredDepthOS
+
+if showSuperstack and osDepth >= superstackMin and osDepth > currentLabelDepthOS and osDepthAllowed
+    deepestTF = osDepth == 1 ? gtf1 : osDepth == 2 ? gtf2 : osDepth == 3 ? gtf3 : osDepth == 4 ? gtf4 : osDepth == 5 ? gtf5 : osDepth == 6 ? gtf6 : gtf7
+    labelText = f_tfString(deepestTF) + " OS"
+    if na(ssLabelOS)
+        ssLabelOS := label.new(bar_index, low, labelText, xloc=xloc.bar_index, yloc=yloc.belowbar, color=colSuperOS, textcolor=color.white, style=label.style_label_up, size=ssLabelSize)
+    else
+        label.set_text(ssLabelOS, labelText)
+        label.set_xy(ssLabelOS, bar_index, low)
+    currentLabelDepthOS := osDepth
+    lastFiredBarOS := bar_index
+    lastFiredDepthOS := osDepth
+
+obInCooldown = (bar_index - lastFiredBarOB) < ssCooldownBars
+obDepthAllowed = not obInCooldown or obDepth > lastFiredDepthOB
+
+if showSuperstack and obDepth >= superstackMin and obDepth > currentLabelDepthOB and obDepthAllowed
+    deepestTF = obDepth == 1 ? gtf1 : obDepth == 2 ? gtf2 : obDepth == 3 ? gtf3 : obDepth == 4 ? gtf4 : obDepth == 5 ? gtf5 : obDepth == 6 ? gtf6 : gtf7
+    labelText = f_tfString(deepestTF) + " OB"
+    if na(ssLabelOB)
+        ssLabelOB := label.new(bar_index, high, labelText, xloc=xloc.bar_index, yloc=yloc.abovebar, color=colSuperOB, textcolor=color.white, style=label.style_label_down, size=ssLabelSize)
+    else
+        label.set_text(ssLabelOB, labelText)
+        label.set_xy(ssLabelOB, bar_index, high)
+    currentLabelDepthOB := obDepth
+    lastFiredBarOB := bar_index
+    lastFiredDepthOB := obDepth
+
+// ═══ Plot BB OS/OB lines ═════════════════════════════════════════
+plot(showOSLine and tf1_on and activated ? pOS_1 : na, "5m OS", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOSLine and tf2_on and activated ? pOS_2 : na, "15m OS", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOSLine and tf3_on and activated ? pOS_3 : na, "1H OS", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOSLine and tf4_on and activated ? pOS_4 : na, "4H OS", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOSLine and tf5_on and activated ? pOS_5 : na, "12H OS", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOSLine and tf6_on and activated ? pOS_6 : na, "1D OS", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOBLine and tf1_on and activated ? pOB_1 : na, "5m OB", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOBLine and tf2_on and activated ? pOB_2 : na, "15m OB", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOBLine and tf3_on and activated ? pOB_3 : na, "1H OB", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOBLine and tf4_on and activated ? pOB_4 : na, "4H OB", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOBLine and tf5_on and activated ? pOB_5 : na, "12H OB", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+plot(showOBLine and tf6_on and activated ? pOB_6 : na, "1D OB", color=col1, style=plot.style_linebr, linewidth=1, display=display.pane)
+
+// ═══ EMAs ════════════════════════════════════════════════════════
+ema1 = ta.ema(close, ema1Len)
+ema2 = ta.ema(close, ema2Len)
+ema3 = ta.ema(close, ema3Len)
+ema4 = ta.ema(close, ema4Len)
+emaFilter = ta.ema(close, emaFilterLen)
+
+emaSlopePct = not na(emaFilter[slopeBars]) and emaFilter[slopeBars] != 0.0 ?
+     (emaFilter - emaFilter[slopeBars]) / emaFilter[slopeBars] * 100.0 :
+     0.0
+
+// Slow EMA slopes (EMA2 used for fill 1 gate, EMA4 used for fill 2 gate)
+ema2SlopePct = not na(ema2[slowSlopeBars]) and ema2[slowSlopeBars] != 0.0 ? (ema2 - ema2[slowSlopeBars]) / ema2[slowSlopeBars] * 100.0 : 0.0
+ema4SlopePct = not na(ema4[slowSlopeBars]) and ema4[slowSlopeBars] != 0.0 ? (ema4 - ema4[slowSlopeBars]) / ema4[slowSlopeBars] * 100.0 : 0.0
+
+// Filters
+rsiFilt = ta.rsi(close, rsiFilterLen)
+[diPlus, diMinus, adx] = ta.dmi(adxLen, adxLen)
+atrShort = ta.atr(atrFiltLen)
+atrBase  = ta.sma(ta.atr(atrFiltLen), atrBaseLen)
+
+f_filtersPass(_isLong) =>
+    bool ok = true
+    if useEMAFilter
+        ok := ok and (_isLong ? close > emaFilter : close < emaFilter)
+    if useEMASlope
+        ok := ok and (_isLong ? emaSlopePct > slopeMinPct : emaSlopePct < -slopeMinPct)
+    if useADXFilter
+        ok := ok and (adx > adxThresh)
+    if useRSIFilter
+        ok := ok and (_isLong ? rsiFilt > rsiUpper : rsiFilt < rsiLower)
+    if useATRFilter
+        ok := ok and (not na(atrBase) and atrShort >= atrBase * atrFiltPct / 100.0)
+    ok
+
+pass_long  = f_filtersPass(true)
+pass_short = f_filtersPass(false)
+
+isLong_12 = ema1 > ema2
+isLong_34 = ema3 > ema4
+
+// Per-pair slow-EMA-slope gate.
+// Long state: pass when slow slope > threshold. Short state: pass when slow slope < threshold.
+slow_12_ok = not useSlowSlope or (isLong_12 ? ema2SlopePct > slowSlopeThr : ema2SlopePct < slowSlopeThr)
+slow_34_ok = not useSlowSlope or (isLong_34 ? ema4SlopePct > slowSlopeThr : ema4SlopePct < slowSlopeThr)
+
+qual_12 = (isLong_12 ? pass_long : pass_short) and slow_12_ok
+qual_34 = (isLong_34 ? pass_long : pass_short) and slow_34_ok
+
+plot(useEMAFilter and showEMAFilterLine ? emaFilter : na, "EMA Filter", color=color.new(color.white, 40), linewidth=1, style=plot.style_line, display=display.pane)
+
+p1 = plot(showEMA1 ? ema1 : na, "EMA 1", color=ema1Col, linewidth=2, display=display.pane)
+p2 = plot(showEMA2 ? ema2 : na, "EMA 2", color=ema2Col, linewidth=2, display=display.pane)
+p3 = plot(showEMA3 ? ema3 : na, "EMA 3", color=ema3Col, linewidth=2, display=display.pane)
+p4 = plot(showEMA4 ? ema4 : na, "EMA 4", color=ema4Col, linewidth=2, display=display.pane)
+
+// Fill 1-2 (EMA 1 & 2): gated by qual_12 (shared filters + slow_12_ok using EMA2 slope)
+fillCol1 = not showEMAFill  ? na : (qual_12 ? (isLong_12 ? color.new(fill12LongCol, fillTransp) : color.new(fill12ShortCol, fillTransp)) : color.new(color.gray, fillTranspFail))
+// Fill 3-4 (EMA 3 & 4): gated by qual_34 (shared filters + slow_34_ok using EMA4 slope)
+fillCol2 = not showEMAFill2 ? na : (qual_34 ? (isLong_34 ? color.new(fill34LongCol, fillTransp) : color.new(fill34ShortCol, fillTransp)) : color.new(color.gray, fillTranspFail))
+
+fill(p1, p2, color=fillCol1, title="EMA 1-2 Fill")
+fill(p3, p4, color=fillCol2, title="EMA 3-4 Fill")
+
+// ═══ ATR Trailing Stop ═══════════════════════════════════════════
+atrTrail = ta.atr(atrTrailLen)
+useCross12 = atrTrailSrc == "Cross of EMA 1 & 2"
+crossLong  =  ta.crossover(ema1, ema2)
+crossShort =  ta.crossunder(ema1, ema2)
+
+var float trailStop = na
+var int   trailDir  = 0
+
+// ═══ Persistent labels next to OS/OB lines ═══════════════════════
+f_updateLabel(_show, _price, _text, _col) =>
+    var label lbl = na
+    if _show and not na(_price)
+        if na(lbl)
+            lbl := label.new(bar_index + labelOffset, _price, _text,
+                 xloc=xloc.bar_index, yloc=yloc.price,
+                 color=_col, textcolor=color.white,
+                 style=label.style_label_left, size=labelTextSize)
+        else
+            label.set_xy(lbl, bar_index + labelOffset, _price)
+            label.set_text(lbl, _text)
+            label.set_color(lbl, _col)
+    else if not na(lbl)
+        label.delete(lbl)
+        lbl := na
+    lbl
+
+if barstate.islast
+    f_updateLabel(showOSLabels and tf1_on and activated, pOS_1, f_tfString(tf1) + " OS " + str.tostring(pOS_1, format.mintick), col1)
+    f_updateLabel(showOSLabels and tf2_on and activated, pOS_2, f_tfString(tf2) + " OS " + str.tostring(pOS_2, format.mintick), col1)
+    f_updateLabel(showOSLabels and tf3_on and activated, pOS_3, f_tfString(tf3) + " OS " + str.tostring(pOS_3, format.mintick), col1)
+    f_updateLabel(showOSLabels and tf4_on and activated, pOS_4, f_tfString(tf4) + " OS " + str.tostring(pOS_4, format.mintick), col1)
+    f_updateLabel(showOSLabels and tf5_on and activated, pOS_5, f_tfString(tf5) + " OS " + str.tostring(pOS_5, format.mintick), col1)
+    f_updateLabel(showOSLabels and tf6_on and activated, pOS_6, f_tfString(tf6) + " OS " + str.tostring(pOS_6, format.mintick), col1)
+    f_updateLabel(showOBLabels and tf1_on and activated, pOB_1, f_tfString(tf1) + " OB " + str.tostring(pOB_1, format.mintick), col1)
+    f_updateLabel(showOBLabels and tf2_on and activated, pOB_2, f_tfString(tf2) + " OB " + str.tostring(pOB_2, format.mintick), col1)
+    f_updateLabel(showOBLabels and tf3_on and activated, pOB_3, f_tfString(tf3) + " OB " + str.tostring(pOB_3, format.mintick), col1)
+    f_updateLabel(showOBLabels and tf4_on and activated, pOB_4, f_tfString(tf4) + " OB " + str.tostring(pOB_4, format.mintick), col1)
+    f_updateLabel(showOBLabels and tf5_on and activated, pOB_5, f_tfString(tf5) + " OB " + str.tostring(pOB_5, format.mintick), col1)
+    f_updateLabel(showOBLabels and tf6_on and activated, pOB_6, f_tfString(tf6) + " OB " + str.tostring(pOB_6, format.mintick), col1)
+
+// ═══ BB fire labels ══════════════════════════════════════════════
+if showFireMarker and fired_1
+    label.new(bar_index, low, "BB " + f_tfString(tf1), xloc=xloc.bar_index, yloc=yloc.belowbar, color=col1, textcolor=color.white, style=label.style_label_up, size=fireLabelSize)
+if showFireMarker and fired_2
+    label.new(bar_index, low, "BB " + f_tfString(tf2), xloc=xloc.bar_index, yloc=yloc.belowbar, color=col1, textcolor=color.white, style=label.style_label_up, size=fireLabelSize)
+if showFireMarker and fired_3
+    label.new(bar_index, low, "BB " + f_tfString(tf3), xloc=xloc.bar_index, yloc=yloc.belowbar, color=col1, textcolor=color.white, style=label.style_label_up, size=fireLabelSize)
+if showFireMarker and fired_4

@@ -1,0 +1,522 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+//  DCLadderStructV6 — DCLadderStruct forked to Pine v6, with the EQUAL-EXTREME
+//  rule (Amir, 2026-08-07). Everything else is byte-identical to DCLadderStruct/3.
+//
+//  ── WHAT CHANGED, AND WHY ───────────────────────────────────────────────────
+//  A trend used to die on an equal extreme. Two separate places did it, and both
+//  are fixed here:
+//
+//  1. THE DEATH CHECK (a price event, every bar, so it governs the DEVELOPING
+//     bar too). It read `high > prot` — any tick above the protected high, by a
+//     single cent, killed a downtrend. Every other part of this suite treats
+//     "within eqTol" as EQUAL, and this one place did not. It now needs
+//     `high > prot + eqTol` to kill a downtrend, and `low < prot - eqTol` to
+//     kill an uptrend. An equal high is no longer a break.
+//
+//  2. THE GENERAL RULE (2026-08-07, superseding the cell-by-cell version): WHILE
+//     A TREND IS ALIVE, THE REGIME IS THE TREND. A living downtrend is not
+//     renamed by a HL, an EQH, an EQL, a contracting shape or any other grid
+//     cell — only a break of structure ends it (the death check / prot guard),
+//     and genesis of the opposite trend replaces it. Enforced AFTER the grid in
+//     all three regime writers (confirmed pass, early lock, devRegime), so the
+//     grid still computes honestly and a trend that died THIS bar keeps the
+//     grid's verdict. Consequence: regime >= 3 with kind != 0 is unreachable.
+//
+//  2b. THE GRID's own two EQ cells (kept, now redundant for the regime but
+//     load-bearing for devRegime call sites), for a trend already CONFIRMED. In BOTH places it is computed:
+//     the confirmed four-pivot grid (f_grid) and the EARLY-LOCK path, which
+//     builds its own inline grid off the developing extreme and never calls
+//     f_grid. Missing the second one was a bug in the first cut of this library
+//     (Amir's chart, 2026-08-07: a confirmed downtrend reading "RANGE (EQH+LL)
+//     · trending down" with the minor-pivot filter off). Equal highs with lower lows read
+//     as regime 7 "RANGE (EQH+LL)", and higher highs with equal lows as regime 8
+//     "RANGE (HH+EQL)" — so a downtrend whose rallies stalled at one level while
+//     its lows kept falling was renamed a range. Amir: while the downtrend is
+//     confirmed, EQH+LL IS the downtrend continuing; while the uptrend is
+//     confirmed, HH+EQL is the uptrend continuing. Those two cells now return
+//     the trend instead of the range — but ONLY when that trend is already
+//     alive (kind). With no trend behind them they still read as ranges, so
+//     nothing new is ever DECLARED a trend by this rule; it only refuses to
+//     retire one.
+//
+//  3. THE LATCHED BAND + WHAT THE DEATH CHECK WATCHES (2026-08-07, from Amir's
+//     MNQ 15m log). eqTol = 0.1 x ATR moves every bar, and the death check read
+//     only the CURRENT bar's high/low while the early lock read the RUNNING
+//     developing extreme. Together those two facts let a price that never moved
+//     be inside the equal band on one bar and a structural break on the next:
+//     06:00 high 29537.50 vs prot 29532.75 is +4.75, inside eqTol 5.00 — one bar
+//     later eqTol was 4.70 and the early lock called it EXPANDING RANGE, while
+//     the death check, still looking at the new bar's lower high, kept the trend
+//     "intact". Hence a label reading "EXPANDING RANGE - trending down".
+//     Now: the band is LATCHED when the extreme prints and both halves read the
+//     same price (the developing extreme), so they cannot disagree.
+//
+//  4. prot NEVER MOVES AGAINST THE TREND. A confirmed high past the band used to
+//     raise a downtrend's protected level and let it continue; now it ends it.
+//
+//  5. EQ INHERITANCE (2026-08-07): for the GENESIS checks, an EQL whose previous
+//     pivot low was a HL counts as a HL (uptrend genesis not blocked by a low
+//     that failed to break a rising floor), and an EQH whose previous pivot high
+//     was a LH counts as a LH (downtrend genesis, mirror). Applied in all three
+//     graders — f_grid (via the two deeper pivots hC/lC), the early lock, and
+//     the developing read. Only those two directions; an equal pivot inherits
+//     the structure it failed to break, never a new opinion.
+//
+//  Codes 5 (EQH + HIGHER lows, ascending) and 6 (LOWER highs + EQL, descending)
+//  are deliberately untouched: those are different shapes, not a trend pausing.
+//
+//  CONSEQUENCE FOR STUDIES. This library and DCLadderStruct/3 now disagree on
+//  exactly those bars, and DCLadderStructSweepV6 disagrees with both — it judges
+//  the same stop-hunt shape with a pending window instead of a fixed tolerance.
+//  Any comparison across the three has to say which one it used.
+//
+//  Consumes DCPivotLadder's output (pivot ring arrays + event bitmasks) passed as
+//  PARAMS by the consumer — this library imports NOTHING and re-detects nothing.
+//  Per tier: the 4-pivot two-slope regime grid, alive-trend continuity (genesis /
+//  protected level / death-on-breach / legs), impulse-vs-pullback PHASE from the
+//  developing-pivot direction, and the one v1 computed feature: pullback
+//  retracement % of the previous impulse (confirmed + live/developing versions).
+//  Plus a provisional devRegime read (grid with the developing pivot substituted).
+//
+//  EARLY REGIME LOCK is IN v1 (Amir 2026-07-18): the regime change fires at the
+//  bar the developing extreme breaches the last confirmed same-side pivot ± eqTol
+//  (absorbing => the future pivot's class is already decided), checked EVERY BAR
+//  like v5 — it cannot be event-gated because eqTol = eqMult × ATR moves
+//  bar-to-bar, so a breach can newly become true with no new extreme.
+//  Deliberately OUT of v1: alive-trend regime override (HH+EQL→UP), LTF
+//  features, character.
+//
+//  Event discipline: grid/continuity recompute only on confMask bits; per-bar
+//  work is the O(1) death check + the O(1) early-lock compare; the derived reads
+//  (phase / live retr% / devRegime) recompute only on event or lock bars.
+//
+//  Method-A feed for DCLadderSR: per tier this library tracks the terminal
+//  extreme of the current directional structure (highest HIGH pivot since the
+//  last DOWN genesis, lowest LOW pivot since the last UP genesis). On a NEW
+//  trend genesis (transMask bit) it writes the PRIOR structure's terminal pivot
+//  into the consumer-provided originP/originB arrays — "the final HH from which
+//  the downtrend began" — which SR turns into a significance boost.
+// ─────────────────────────────────────────────────────────────────────────────
+library("DCLadderStructV6", overlay = true)
+
+// Regime codes: 0 UNDEFINED · 1 UPTREND · 2 DOWNTREND · 3 CONTRACTING · 4 EXPANDING
+//               5 ASC RANGE (EQH+HL) · 6 DESC RANGE (LH+EQL) · 7 RANGE (EQH+LL)
+//               8 RANGE (HH+EQL) · 9 FLAT BOX
+export regimeName(int code) =>
+    code == 1 ? "UPTREND" : code == 2 ? "DOWNTREND" : code == 3 ? "CONTRACTING RANGE" : code == 4 ? "EXPANDING RANGE" : code == 5 ? "ASC RANGE (EQH+HL)" : code == 6 ? "DESC RANGE (LH+EQL)" : code == 7 ? "RANGE (EQH+LL)" : code == 8 ? "RANGE (HH+EQL)" : code == 9 ? "FLAT BOX" : "UNDEFINED"
+
+export type StructBook
+    int nT
+    array<int> regime         // current regime code per tier
+    array<int> prevRegime     // for change detection
+    array<int> kind           // alive trend: 0 none · +1 up · -1 down
+    array<int> phase          // 0 none · 1 impulse developing · 2 pulling back
+    array<int> legs           // confirmed impulse legs of the alive trend
+    array<float> prot         // protected level (trend's most recent HL / LH)
+    array<float> impOrig      // current impulse leg origin (the retracement pivot it launched from)
+    array<float> impExt       // current impulse extreme (the trend-side pivot)
+    array<float> retrConf     // last CONFIRMED pullback retracement fraction of prior impulse
+    array<float> retrLive     // live/developing pullback retracement fraction (na outside pullbacks)
+    array<int> devReg         // provisional regime with the developing pivot substituted (may repaint)
+    array<float> termHiP      // highest HIGH pivot since the last DOWN genesis (method-A origin pool)
+    array<int> termHiB
+    array<float> termLoP      // lowest LOW pivot since the last UP genesis
+    array<int> termLoB
+    array<bool> legLocked     // early-lock latch: this tier's regime was decided off the still-
+                              // developing pivot; cleared on that tier's next confirmation
+    array<float> lastExt      // the developing extreme as last seen — changes only when price
+                              // makes a new one, which is when the equal band is re-measured
+    array<float> eqBand       // THE LATCHED EQUAL BAND. eqTol moves with ATR every bar, so the
+                              // same untouched price could be "equal" on one bar and a "break"
+                              // on the next with no new price action at all (Amir's MNQ 15m
+                              // 2026-08-06 06:00 bar: high 29537.50, prot 29532.75, +4.75 —
+                              // inside eqTol 5.00 when it printed, outside eqTol 4.70 one bar
+                              // later, and the early lock flipped the regime on that alone).
+                              // The band is measured ONCE, when the extreme prints, and every
+                              // developing-side test uses that value until the extreme moves.
+
+export newStructBook(int nTiers) =>
+    int n = math.max(1, math.min(6, nTiers))
+    StructBook.new(n, array.new_int(n, 0), array.new_int(n, 0), array.new_int(n, 0), array.new_int(n, 0), array.new_int(n, 0), array.new_float(n, na), array.new_float(n, na), array.new_float(n, na), array.new_float(n, na), array.new_float(n, na), array.new_int(n, 0), array.new_float(n, na), array.new_int(n, na), array.new_float(n, na), array.new_int(n, na), array.new_bool(n, false), array.new_float(n, na), array.new_float(n, na))
+
+// Ring access into the kernel's tier-strided arrays (same layout: tier*cap + k%cap).
+// (No ternary over tuples in Pine — build the fields, return one tuple.)
+f_pv(array<float> pvP, array<bool> pvHi, array<int> pvB, array<int> cnt, int cap, int tier, int back) =>
+    int c = array.get(cnt, tier)
+    int i = back >= 0 and back < math.min(c, cap) ? tier * cap + (c - 1 - back) % cap : -1
+    float p = i >= 0 ? array.get(pvP, i) : na
+    bool hi = i >= 0 ? array.get(pvHi, i) : false
+    int b = i >= 0 ? array.get(pvB, i) : na
+    [p, hi, b]
+
+// The two-slope grid over 4 pivot prices. keepPrev handles the impulse-side asymmetry:
+// a trend is (re)declared only when its impulse-side pivot is the NEWEST one.
+// `kind` is the CONFIRMED trend (+1 up, -1 down, 0 none) and is what lets the
+// two equal-extreme cells continue a trend instead of renaming it a range. It
+// can only ever KEEP a trend: with kind 0 the cells fall through to 7 and 8
+// exactly as before, so no trend is ever declared by this rule.
+// hC / lC: the same-side pivots ONE STEP DEEPER (the high before hB, the low
+// before lB) — na when history is short. They carry the EQ-INHERITANCE rule
+// (Amir, 2026-08-07): an EQL whose previous pivot low was a HL is read as a HL
+// (so it can complete an uptrend genesis), and an EQH whose previous pivot high
+// was a LH is read as a LH (so it can complete a downtrend genesis). Exactly
+// those two directions, nothing symmetric — an equal pivot is a failure to
+// break the level, and a failure to break inherits the structure it failed to
+// break, not a new opinion.
+f_grid(float hA, float hB, float lA, float lB, bool newestIsHi, float eqTol, int prevRegime, int kind, float hC, float lC) =>
+    int hiD = hA > hB + eqTol ? 1 : hA < hB - eqTol ? -1 : 0
+    int loD = lA > lB + eqTol ? 1 : lA < lB - eqTol ? -1 : 0
+    if hiD == 0 and not na(hC) and hB < hC - eqTol
+        hiD := -1
+    if loD == 0 and not na(lC) and lB > lC + eqTol
+        loD := 1
+    int eqCont = hiD == 0 and loD == -1 and kind == -1 ? 2 : hiD == 1 and loD == 0 and kind == 1 ? 1 : 0
+    eqCont != 0 ? eqCont : hiD == 1 and loD == 1 ? (newestIsHi ? 1 : prevRegime) : hiD == -1 and loD == -1 ? (newestIsHi ? prevRegime : 2) : hiD == -1 and loD == 1 ? 3 : hiD == 1 and loD == -1 ? 4 : hiD == 0 and loD == 1 ? 5 : hiD == -1 and loD == 0 ? 6 : hiD == 0 and loD == -1 ? 7 : hiD == 1 and loD == 0 ? 8 : 9
+
+// ── The per-bar tick. CALL EVERY BAR, unconditionally, AFTER pivotTick. ──
+// Pivot data arrives as the PivotBook's own arrays (by reference, zero copy):
+// pvP/pvHi/pvB/cnt/cap from the kernel book, dcDir/extP its developing state.
+// originP/originB are CONSUMER-ALLOCATED (size >= nTiers) — written on genesis.
+// Returns [chgMask, transMask, deathMask]: regime changed / new trend genesis
+// (method-A event; originP/originB[t] valid) / alive trend died this bar.
+export structTick(StructBook sb, array<float> pvP, array<bool> pvHi, array<int> pvB, array<int> cnt, int cap, array<int> dcDir, array<float> extP, int confMask, int devMask, float eqTol, bool intrabar, array<float> originP, array<int> originB) =>
+    int chgMask = 0
+    int transMask = 0
+    int deathMask = 0
+    float upSrc = intrabar ? high : close
+    float dnSrc = intrabar ? low : close
+    for t = 0 to sb.nT - 1
+        int tBit = int(math.round(math.pow(2, t)))
+        // 1) death check — a PRICE event, every bar, O(1)
+        // ── THE LATCHED EQUAL BAND ──────────────────────────────────────────
+        // Re-measured only when the developing extreme MOVES. While it stands
+        // still, so does the band — so a price that was inside it when it
+        // printed cannot be re-judged a break by a falling ATR.
+        float exNow = array.get(extP, t)
+        // THE PIVOT'S OWN BAND, CAPTURED BEFORE THE RE-STAMP (2026-08-07, from
+        // Amir's MNQ log, the 06:30 bar). The kernel resets the developing
+        // extreme ON the confirmation bar, so the latch below saw "the extreme
+        // moved" and re-stamped the band with the NEW bar's eqTol — one line
+        // before the confirmed-pivot pass judged the OLD pivot. The 29537.50
+        // high printed under a 5.00 band, was confirmed under a clobbered 4.70
+        // one, failed by five cents, and the prot guard killed the downtrend
+        // that the equal-extreme rule existed to keep. eqPiv is the band as it
+        // stood BEFORE this bar's re-stamp: the band of the pivot now confirming.
+        float eqPiv = nz(array.get(sb.eqBand, t), eqTol)
+        if na(array.get(sb.lastExt, t)) or (not na(exNow) and exNow != array.get(sb.lastExt, t))
+            array.set(sb.lastExt, t, exNow)
+            array.set(sb.eqBand, t, eqTol)
+        float eqL = nz(array.get(sb.eqBand, t), eqTol)
+
+        // EQUAL EXTREMES DO NOT BREAK A TREND (2026-08-07). The margin is the
+        // latched band above — the same width the kernel uses to tag an EQH/EQL.
+        //
+        // AND THE TEST IS AGAINST THE DEVELOPING EXTREME, not just this bar's
+        // high/low (2026-08-07). It used to read the CURRENT bar only, so a
+        // poke was judged on the bar it printed and never again — while the
+        // early lock kept re-testing the running extreme on every later bar.
+        // The two halves watched different prices, which is how a chart could
+        // show "EXPANDING RANGE · trending down": the regime had judged a break
+        // that the death check never saw.
+        int   ddT  = array.get(dcDir, t)
+        float hiT  = ddT == 1 and not na(exNow) ? math.max(upSrc, exNow) : upSrc
+        float loT  = ddT == -1 and not na(exNow) ? math.min(dnSrc, exNow) : dnSrc
+        if array.get(sb.kind, t) == 1 and not na(array.get(sb.prot, t)) and loT < array.get(sb.prot, t) - eqL
+            array.set(sb.kind, t, 0)
+            deathMask += tBit
+        if array.get(sb.kind, t) == -1 and not na(array.get(sb.prot, t)) and hiT > array.get(sb.prot, t) + eqL
+            array.set(sb.kind, t, 0)
+            deathMask += tBit
+        // 2) pivot-confirmation event for this tier: regime + continuity, O(1)
+        if math.floor(confMask / math.pow(2, t)) % 2 == 1
+            [p0, hi0, b0] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 0)
+            [p1, hi1, b1] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 1)
+            [p2, hi2, b2] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 2)
+            [p3, hi3, b3] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 3)
+            [p4, hi4, b4] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 4)
+            [p5, hi5, b5] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 5)
+            // terminal-extreme pools for method A (before any genesis resets them)
+            if hi0 and (na(array.get(sb.termHiP, t)) or p0 > array.get(sb.termHiP, t))
+                array.set(sb.termHiP, t, p0)
+                array.set(sb.termHiB, t, b0)
+            if not hi0 and (na(array.get(sb.termLoP, t)) or p0 < array.get(sb.termLoP, t))
+                array.set(sb.termLoP, t, p0)
+                array.set(sb.termLoB, t, b0)
+            if array.get(cnt, t) >= 4
+                float hA = hi0 ? p0 : p1
+                float hB = hi0 ? p2 : p3
+                float lA = hi0 ? p1 : p0
+                float lB = hi0 ? p3 : p2
+                // the pivots one step deeper than hB / lB, for the EQ inheritance:
+                // sides alternate, so the high before p2 is p4 (mirror for lows)
+                float hC = hi0 ? p4 : p5
+                float lC = hi0 ? p5 : p4
+                // eqPiv, not eqTol: the grid judges the pivot that just confirmed, so it
+                // uses the band that was in force when that pivot's extreme printed
+                int rg = f_grid(hA, hB, lA, lB, hi0, eqPiv, array.get(sb.regime, t), array.get(sb.kind, t), hC, lC)
+                array.set(sb.regime, t, rg)
+                // trend continuity
+                int kd = array.get(sb.kind, t)
+                if rg == 1 and kd != 1
+                    array.set(sb.kind, t, 1)
+                    array.set(sb.legs, t, 1)
+                    array.set(sb.prot, t, hi0 ? p1 : p0)
+                    array.set(sb.impOrig, t, hi0 ? p1 : p0)
+                    array.set(sb.impExt, t, hi0 ? p0 : p1)
+                    array.set(sb.retrConf, t, na)
+                    transMask += tBit
+                    array.set(originP, t, array.get(sb.termLoP, t))    // the low the up-move was born from
+                    array.set(originB, t, array.get(sb.termLoB, t))
+                    array.set(sb.termLoP, t, na)                        // fresh pool for the NEXT up genesis
+                    array.set(sb.termLoB, t, na)
+                else if rg == 2 and kd != -1
+                    array.set(sb.kind, t, -1)
+                    array.set(sb.legs, t, 1)
+                    array.set(sb.prot, t, hi0 ? p0 : p1)
+                    array.set(sb.impOrig, t, hi0 ? p0 : p1)
+                    array.set(sb.impExt, t, hi0 ? p1 : p0)
+                    array.set(sb.retrConf, t, na)
+                    transMask += tBit
+                    array.set(originP, t, array.get(sb.termHiP, t))    // "the final HH the downtrend began from"
+                    array.set(originB, t, array.get(sb.termHiB, t))
+                    array.set(sb.termHiP, t, na)
+                    array.set(sb.termHiB, t, na)
+                else if kd == 1
+                    if hi0 and array.get(sb.regime, t) == 1
+                        if array.get(sb.legLocked, t)
+                            // this HH was already credited at early lock (genesis or leg) —
+                            // just finalize the impulse extreme at the CONFIRMED price
+                            array.set(sb.impExt, t, p0)
+                        else
+                            array.set(sb.legs, t, array.get(sb.legs, t) + 1)
+                            array.set(sb.impOrig, t, array.get(sb.prot, t))
+                            array.set(sb.impExt, t, p0)
+                    if not hi0
+                        float den = array.get(sb.impExt, t) - array.get(sb.impOrig, t)
+                        if not na(den) and den > 0
+                            array.set(sb.retrConf, t, (array.get(sb.impExt, t) - p0) / den)
+                        // prot MOVES WITH THE TREND, NEVER AGAINST IT (2026-08-07).
+                        // This used to take the new low unconditionally, so an
+                        // uptrend that confirmed a LOWER low simply lowered its
+                        // own protected level and carried on — the trend absorbed
+                        // the break instead of dying of it. A low inside the
+                        // equal band is still accepted; past it, the trend ends.
+                        if na(array.get(sb.prot, t)) or p0 >= array.get(sb.prot, t) - eqPiv
+                            array.set(sb.prot, t, p0)
+                        else
+                            array.set(sb.kind, t, 0)
+                            deathMask += tBit
+                else if kd == -1
+                    if not hi0 and array.get(sb.regime, t) == 2
+                        if array.get(sb.legLocked, t)
+                            array.set(sb.impExt, t, p0)
+                        else
+                            array.set(sb.legs, t, array.get(sb.legs, t) + 1)
+                            array.set(sb.impOrig, t, array.get(sb.prot, t))
+                            array.set(sb.impExt, t, p0)
+                    if hi0
+                        float den2 = array.get(sb.impOrig, t) - array.get(sb.impExt, t)
+                        if not na(den2) and den2 > 0
+                            array.set(sb.retrConf, t, (p0 - array.get(sb.impExt, t)) / den2)
+                        // mirror of the uptrend guard above: a confirmed HIGHER
+                        // high past the equal band ends the downtrend rather
+                        // than raising its protected level.
+                        if na(array.get(sb.prot, t)) or p0 <= array.get(sb.prot, t) + eqPiv
+                            array.set(sb.prot, t, p0)
+                        else
+                            array.set(sb.kind, t, 0)
+                            deathMask += tBit
+            // ── WHILE A TREND IS ALIVE, THE REGIME IS THE TREND (Amir,
+            // 2026-08-07, the 08:30 HL bar: "a HL during a downtrend doesn't
+            // cause the downtrend to stop"). This is the GENERAL form of the
+            // equal-extreme rule, stated once instead of cell by cell: no
+            // pattern of HLs, EQHs, EQLs or contracting shapes renames a
+            // living trend — only a break of structure ends it, and the death
+            // check / prot guard above are the only judges of that. Runs AFTER
+            // every kind mutation in this pass, so a trend that genuinely died
+            // this bar keeps the grid's verdict (kind is 0 by now), and a
+            // genesis keeps its own (kind was just set to match).
+            int kdF = array.get(sb.kind, t)
+            if kdF == 1
+                array.set(sb.regime, t, 1)
+            if kdF == -1
+                array.set(sb.regime, t, 2)
+            if array.get(sb.regime, t) != array.get(sb.prevRegime, t)
+                chgMask += tBit
+                array.set(sb.prevRegime, t, array.get(sb.regime, t))
+            array.set(sb.legLocked, t, false)   // a confirmation always releases the early-lock latch
+    // 3) developing-side second pass. The EARLY-LOCK CHECK runs EVERY BAR, exactly like v5 —
+    //    it cannot be event-gated: the breach condition (extP > lastPivot ± eqTol) can become
+    //    true on a bar with NO new extreme and NO confirmation, because eqTol = eqMult × ATR
+    //    moves bar-to-bar (a shrinking ATR can drop lastHigh+eqTol below an already-set
+    //    extreme). Gating it deferred the regime label past the confirmation bar — the exact
+    //    v5-divergence Amir caught on the chart (structConfirm shifted pivot timing enough to
+    //    expose it). The DERIVED reads (phase / live retr% / devRegime) stay event-gated, with
+    //    an early-lock fire counting as an event.
+    for t = 0 to sb.nT - 1
+        bool ev = math.floor(devMask / math.pow(2, t)) % 2 == 1 or math.floor(confMask / math.pow(2, t)) % 2 == 1 or math.floor(deathMask / math.pow(2, t)) % 2 == 1
+        int dd = array.get(dcDir, t)
+        // ── EARLY REGIME LOCK (Amir 2026-07-18, promoted from v2 into v1) ──
+        // While tracking, the developing extreme clearing the last confirmed SAME-side pivot
+        // + eqTol makes the future pivot's class ABSORBING (it can only land as HH / LL from
+        // this tick on), and the opposite-side pivots that will judge the regime at that future
+        // confirmation are ALREADY confirmed — so the future regime is decidable NOW, at the
+        // breach bar, not at confirmation. Non-repainting for the same monotonicity reason as
+        // DC confirmation itself. Fires at most once per developing pivot (legLocked latch,
+        // released on the tier's next confirmation); only fires when it CHANGES the regime.
+        // Retreat-side regimes (contracting/asc/desc/flat) are provably NOT early-decidable
+        // (non-absorbing conditions) and never fire here.
+        if dd != 0 and not array.get(sb.legLocked, t) and array.get(cnt, t) >= 3
+            // the latched band again — this is a SEPARATE per-tier loop, so the
+            // eqL of the first one is out of scope here. It is read back from
+            // the book, which is where it was stamped, so both loops use the
+            // same number on the same bar.
+            float eqL = nz(array.get(sb.eqBand, t), eqTol)
+            [e0, eh0, eb0] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 0)
+            [e1, eh1, eb1] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 1)
+            [e2, eh2, eb2] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 2)
+            // tracking up: e1 = last confirmed HIGH, e0/e2 = the two confirmed LOWS (newest first)
+            // tracking down: e1 = last confirmed LOW, e0/e2 = the two confirmed HIGHS
+            // THE EQUAL-EXTREME RULE APPLIES HERE TOO (2026-08-07). This path
+            // builds its own inline grid and maps straight to regime codes — it
+            // never calls f_grid — so the rule added there did not reach it, and
+            // an equal extreme still renamed a live trend a range on the
+            // developing bar. Found on Amir's chart: a confirmed downtrend
+            // showing "RANGE (EQH+LL) · trending down" with the minor-pivot
+            // filter OFF, which ruled out the filtered stream as the cause.
+            //
+            // Same rule as f_grid's: it can only KEEP a trend that is already
+            // alive (kind), never declare one. With kind 0 the mapping below is
+            // the original, cell for cell.
+            int kdE = array.get(sb.kind, t)
+            int rgE = 0
+            if dd == 1 and array.get(extP, t) > e1 + eqL
+                int loD3 = e0 > e2 + eqL ? 1 : e0 < e2 - eqL ? -1 : 0
+                // EQ INHERITANCE (Amir, 2026-08-07): an EQL whose previous low
+                // (e2 vs the low before it, e4) was a HL is a HL here — the
+                // uptrend genesis is not blocked by a low that merely FAILED TO
+                // BREAK a rising floor.
+                if loD3 == 0
+                    [e4a, eh4a, eb4a] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 4)
+                    if not na(e4a) and e2 > e4a + eqL
+                        loD3 := 1
+                rgE := loD3 == 1 ? 1 : loD3 == -1 ? 4 : kdE == 1 ? 1 : 8
+            if dd == -1 and array.get(extP, t) < e1 - eqL
+                int hiD3 = e0 > e2 + eqL ? 1 : e0 < e2 - eqL ? -1 : 0
+                // mirror: an EQH whose previous high was a LH is a LH — the
+                // downtrend genesis is not blocked by a high that failed to
+                // break a falling ceiling
+                if hiD3 == 0
+                    [e4b, eh4b, eb4b] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 4)
+                    if not na(e4b) and e2 < e4b - eqL
+                        hiD3 := -1
+                rgE := hiD3 == -1 ? 2 : hiD3 == 1 ? 4 : kdE == -1 ? 2 : 7
+            // the same alive-trend override as the confirmed pass. A genesis
+            // AGAINST a live trend cannot be silently swallowed here: its breach
+            // (extP beyond the last confirmed extreme + band) makes the death
+            // check in pass 1 kill the trend on this same bar, so kind is
+            // already 0 when a true reversal reaches this line.
+            int kdL = array.get(sb.kind, t)
+            if kdL == 1 and rgE != 0
+                rgE := 1
+            if kdL == -1 and rgE != 0
+                rgE := 2
+            if rgE != 0 and rgE != array.get(sb.regime, t)
+                int tBitE = int(math.round(math.pow(2, t)))
+                ev := true                        // a lock is an event for the derived reads below
+                array.set(sb.regime, t, rgE)
+                array.set(sb.legLocked, t, true)
+                // genesis off the developing pivot: prot/impulse-origin = the newest CONFIRMED
+                // opposite-side pivot; impulse extreme = the developing extreme (finalized at
+                // confirmation by the legLocked reconciliation in the confMask pass)
+                if rgE == 1 and array.get(sb.kind, t) != 1
+                    array.set(sb.kind, t, 1)
+                    array.set(sb.legs, t, 1)
+                    array.set(sb.prot, t, e0)
+                    array.set(sb.impOrig, t, e0)
+                    array.set(sb.impExt, t, array.get(extP, t))
+                    array.set(sb.retrConf, t, na)
+                    transMask += tBitE
+                    array.set(originP, t, array.get(sb.termLoP, t))
+                    array.set(originB, t, array.get(sb.termLoB, t))
+                    array.set(sb.termLoP, t, na)
+                    array.set(sb.termLoB, t, na)
+                else if rgE == 2 and array.get(sb.kind, t) != -1
+                    array.set(sb.kind, t, -1)
+                    array.set(sb.legs, t, 1)
+                    array.set(sb.prot, t, e0)
+                    array.set(sb.impOrig, t, e0)
+                    array.set(sb.impExt, t, array.get(extP, t))
+                    array.set(sb.retrConf, t, na)
+                    transMask += tBitE
+                    array.set(originP, t, array.get(sb.termHiP, t))
+                    array.set(originB, t, array.get(sb.termHiB, t))
+                    array.set(sb.termHiP, t, na)
+                    array.set(sb.termHiB, t, na)
+                else if rgE == 1 and array.get(sb.kind, t) == 1
+                    // alive uptrend, new HH pre-decided: credit the leg early (reconciled, not
+                    // re-counted, at confirmation)
+                    array.set(sb.legs, t, array.get(sb.legs, t) + 1)
+                    array.set(sb.impOrig, t, array.get(sb.prot, t))
+                    array.set(sb.impExt, t, array.get(extP, t))
+                else if rgE == 2 and array.get(sb.kind, t) == -1
+                    array.set(sb.legs, t, array.get(sb.legs, t) + 1)
+                    array.set(sb.impOrig, t, array.get(sb.prot, t))
+                    array.set(sb.impExt, t, array.get(extP, t))
+                if math.floor(chgMask / math.pow(2, t)) % 2 != 1
+                    chgMask += tBitE
+                array.set(sb.prevRegime, t, rgE)
+        if not ev
+            continue
+        int kd2 = array.get(sb.kind, t)
+        array.set(sb.phase, t, kd2 == 0 or dd == 0 ? 0 : (kd2 == 1 and dd == 1) or (kd2 == -1 and dd == -1) ? 1 : 2)
+        float rl = na
+        if kd2 == 1 and dd == -1
+            float den3 = array.get(sb.impExt, t) - array.get(sb.impOrig, t)
+            rl := not na(den3) and den3 > 0 ? (array.get(sb.impExt, t) - array.get(extP, t)) / den3 : na
+        if kd2 == -1 and dd == 1
+            float den4 = array.get(sb.impOrig, t) - array.get(sb.impExt, t)
+            rl := not na(den4) and den4 > 0 ? (array.get(extP, t) - array.get(sb.impExt, t)) / den4 : na
+        array.set(sb.retrLive, t, rl)
+        // devRegime: grid with the developing pivot substituted as newest (provisional)
+        int dr = 0
+        if dd != 0 and array.get(cnt, t) >= 3
+            [q0, qh0, qb0] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 0)
+            [q1, qh1, qb1] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 1)
+            [q2, qh2, qb2] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 2)
+            [q3, qh3, qb3] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 3)
+            [q4, qh4, qb4] = f_pv(pvP, pvHi, pvB, cnt, cap, t, 4)
+            bool devIsHi = dd == 1
+            float hA2 = devIsHi ? array.get(extP, t) : q0
+            float hB2 = devIsHi ? q1 : q2
+            float lA2 = devIsHi ? q0 : array.get(extP, t)
+            float lB2 = devIsHi ? q2 : q1
+            // one step deeper on each side, for the EQ inheritance
+            float hC2 = devIsHi ? q3 : q4
+            float lC2 = devIsHi ? q4 : q3
+            dr := f_grid(hA2, hB2, lA2, lB2, devIsHi, nz(array.get(sb.eqBand, t), eqTol), array.get(sb.regime, t), array.get(sb.kind, t), hC2, lC2)
+            // alive-trend override, developing side: the provisional read may
+            // not call a living trend a range either ("also developing")
+            int kdD = array.get(sb.kind, t)
+            if kdD == 1 and dr != 0
+                dr := 1
+            if kdD == -1 and dr != 0
+                dr := 2
+        array.set(sb.devReg, t, dr)
+    [chgMask, transMask, deathMask]
+
+// Per-tier snapshot: [regime, kind, phase, legs, retrLive, retrConf, prot, devRegime].
+export structGet(StructBook sb, int tier) =>
+    [array.get(sb.regime, tier), array.get(sb.kind, tier), array.get(sb.phase, tier), array.get(sb.legs, tier), array.get(sb.retrLive, tier), array.get(sb.retrConf, tier), array.get(sb.prot, tier), array.get(sb.devReg, tier)]
+
+// Multi-theta nesting readout, inner tier outward: "T0 pullback in UP ⊂ T1 impulse in UP ⊂ T2 UPTREND".
+// Display string built HERE so the consumer script pays no string-assembly tokens.
+export nestText(StructBook sb) =>
+    string s = ""
+    for t = 0 to sb.nT - 1
+        int kd = array.get(sb.kind, t)
+        int ph = array.get(sb.phase, t)
+        string piece = kd == 0 ? regimeName(array.get(sb.regime, t)) : (ph == 2 ? "pullback in " : ph == 1 ? "impulse in " : "") + (kd == 1 ? "UP" : "DOWN")
+        s := s + (t == 0 ? "" : " ⊂ ") + "T" + str.tostring(t) + " " + piece
+    s

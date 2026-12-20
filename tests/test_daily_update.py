@@ -23,6 +23,7 @@ class TestDailyUpdateOrchestrator(unittest.TestCase):
         self.assertIn("rs_sessions_count", ts)
         self.assertIn("ep_events_count", ts)
         self.assertIn("qm_setups_count", ts)
+        self.assertIn("themes_latest", ts)
         self.assertIn("opt_strategy_count", ts)
 
         # Datastore and parquets should have non-empty dates
@@ -120,18 +121,127 @@ class TestDailyUpdateOrchestrator(unittest.TestCase):
         self.assertIn("bars_download", res["steps"])
         self.assertIn("rs_database", res["steps"])
         self.assertIn("ep_study", res["steps"])
-        self.assertIn("qm_setups", res["steps"])
         self.assertIn("optimized_ep_strategy", res["steps"])
+        self.assertIn("thematic_engine", res["steps"])
+        self.assertIn("tier1_watchlist", res["steps"])
+        self.assertIn("martin_luk_watchlists", res["steps"])
+        self.assertNotIn("qm_setups", res["steps"])
+        self.assertNotIn("pivot_models", res["steps"])
         self.assertEqual(len(res["server_reloads"]), len(daily_update.TARGET_SERVERS))
         self.assertIn("8787", res["server_reloads"])
+        target_ports = [p for p, _ in daily_update.TARGET_SERVERS]
+        for unused in (8782, 8783, 8785, 8790):
+            self.assertNotIn(unused, target_ports)
 
-        # Verify calls occurred in correct sequence
+        # Verify calls occurred in correct sequence and removed QM/ML steps were skipped
         mock_bars.assert_called_once_with(full=False)
         mock_rs.assert_called_once_with(force=False)
         mock_ep.assert_called_once_with(skip_download=True, full_download=False, dry_run=False)
-        mock_qm.assert_called_once_with(force=False)
+        mock_qm.assert_not_called()
+        mock_pivot_maint.assert_not_called()
         mock_opt.assert_called_once()
         self.assertEqual(mock_reload.call_count, len(daily_update.TARGET_SERVERS))
+
+    def test_reload_server_uses_proxy_bypass_opener(self):
+        """Regression test: reload_server uses _LOCAL_OPENER (ProxyHandler({})) instead of default urlopen."""
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = b'{"status": "reloaded"}'
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+        with patch.object(daily_update._LOCAL_OPENER, "open", return_value=mock_resp) as m_open:
+            res = daily_update.reload_server(8789, "Watchlist Studio")
+        self.assertEqual(res["status"], "reloaded")
+        m_open.assert_called_once()
+
+    def test_repair_missing_settled_close_and_clamping(self):
+        """Regression test: recovers trailing Close=NaN via regularMarketPrice only when settled."""
+        import numpy as np
+        import pandas as pd
+        import datastore
+
+        tz = ZoneInfo("America/New_York")
+        rmt_dec15 = int(dt.datetime(2026, 12, 15, 16, 0, tzinfo=tz).timestamp())
+        idx = pd.to_datetime(["2026-12-14", "2026-12-15"])
+        df_raw = pd.DataFrame(
+            {
+                "Open": [100.0, 102.0],
+                "High": [105.0, 104.0],
+                "Low": [99.0, 100.5],
+                "Close": [101.0, np.nan],
+                "Adj Close": [50.5, np.nan],
+                "Volume": [1_000_000, 1_500_000],
+            },
+            index=idx,
+        )
+        meta = {
+            "regularMarketPrice": 103.25,
+            "regularMarketTime": rmt_dec15,
+            "exchangeTimezoneName": "America/New_York",
+        }
+
+        # 1. Recovers 2026-12-15 Close and preserves Adj Close/Close adjustment on prior row
+        repaired = datastore._repair_missing_settled_close(df_raw, meta, end=None)
+        norm = datastore._normalize(repaired)
+        self.assertEqual(len(norm), 2)
+        self.assertAlmostEqual(float(norm.loc["2026-12-14", "close"]), 50.5)
+        self.assertAlmostEqual(float(norm.loc["2026-12-15", "close"]), 103.25)
+
+        # 2. Does NOT fill when `end` clamps 2026-12-15 (e.g. during live US session)
+        clamped = datastore._repair_missing_settled_close(df_raw, meta, end=dt.date(2026, 12, 15))
+        norm_clamped = datastore._normalize(clamped)
+        self.assertEqual(len(norm_clamped), 1)
+        self.assertEqual(str(norm_clamped.index[-1].date()), "2026-12-14")
+
+        # 3. Does NOT fill when regularMarketTime date does not match bar_date
+        wrong_meta = dict(meta, regularMarketTime=int(dt.datetime(2026, 12, 14, 16, 0, tzinfo=tz).timestamp()))
+        mismatch = datastore._repair_missing_settled_close(df_raw, wrong_meta, end=None)
+        norm_mismatch = datastore._normalize(mismatch)
+        self.assertEqual(len(norm_mismatch), 1)
+
+    def test_needs_close_repair_detection(self):
+        """Verifies _needs_close_repair detects Close=NaN with Volume>0 and ignores valid bars."""
+        import numpy as np
+        import pandas as pd
+        import datastore
+
+        idx = pd.to_datetime(["2026-12-14", "2026-12-15"])
+        bad = pd.DataFrame(
+            {"Open": [100.0, 102.0], "High": [105.0, 104.0], "Low": [99.0, 100.5], "Close": [101.0, np.nan], "Volume": [1000, 2000]},
+            index=idx,
+        )
+        good = bad.copy()
+        good.loc["2026-12-15", "Close"] = 103.0
+        self.assertTrue(datastore._needs_close_repair(bad))
+        self.assertFalse(datastore._needs_close_repair(good))
+
+    def test_run_pipeline_defaults_active_universe(self):
+        """Verifies run_pipeline defaults full_bars=False for fast low-memory daily updates."""
+        import inspect
+        sig = inspect.signature(daily_update.run_pipeline)
+        self.assertIs(sig.parameters["full_bars"].default, False)
+
+    def test_build_perf_history_incremental_slice_parity(self):
+        """Verifies incremental load_from slicing produces exact same returns >= cut as full history."""
+        import numpy as np
+        import pandas as pd
+        import build_perf_history as bph
+
+        dates = pd.bdate_range("2024-01-02", "2026-04-30")
+        rng = np.random.default_rng(42)
+        prices = 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.015, size=len(dates)))
+        full_series = pd.Series(prices, index=dates)
+
+        cut = pd.Timestamp("2026-03-16")
+        load_from = min(pd.Timestamp(year=cut.year - 1, month=12, day=1), cut - pd.Timedelta(days=140))
+        sliced_series = full_series.loc[full_series.index >= load_from]
+
+        ret_full = bph.symbol_returns(full_series)
+        ret_sliced = bph.symbol_returns(sliced_series)
+        for metric in bph.METRICS:
+            s_full = ret_full[metric].loc[ret_full[metric].index >= cut]
+            s_sliced = ret_sliced[metric].loc[ret_sliced[metric].index >= cut]
+            pd.testing.assert_series_equal(s_full, s_sliced)
 
 
 if __name__ == "__main__":

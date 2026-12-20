@@ -199,6 +199,62 @@ class TestRSViewer(unittest.TestCase):
         self.assertIn("tv_export_preview", html)
         self.assertIn("copyTVExportToClipboard()", html)
         self.assertIn("downloadTVExportFile()", html)
+        self.assertIn("filter_coil", html)
+        self.assertIn("filter_min_coil", html)
+        self.assertIn("filter_min_accum", html)
+        self.assertIn("changeSort('accum_score')", html)
+        self.assertIn("dos_contraction_card", html)
+        self.assertIn("cfg_bb_kc", html)
+        self.assertIn("cfg_ols_env", html)
+        # NG-3: new chart overlay toggles must be OFF by default
+        self.assertNotIn('id="cfg_bb_kc" checked', html)
+        self.assertNotIn('id="cfg_ols_env" checked', html)
+
+    def test_contraction_api_sorting_filtering_and_historical_fallback(self):
+        """Verifies /api/stocks contraction filters/sorting and /api/chart contraction dossier & overlays."""
+        # 1. Sort by contraction_score descending
+        res_sort = self.client.get("/api/stocks?sort_by=contraction_score&sort_dir=desc")
+        self.assertEqual(res_sort.status_code, 200)
+        stocks = res_sort.get_json()["stocks"]
+        self.assertGreater(len(stocks), 0)
+        scores = [s["contraction_score"] for s in stocks[:30] if s.get("contraction_score") is not None]
+        self.assertGreater(len(scores), 0)
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+        # 2. Filter in_squeeze + min_coil
+        res_sqz = self.client.get("/api/stocks?coil_tier=in_squeeze&min_coil=50")
+        self.assertEqual(res_sqz.status_code, 200)
+        for s in res_sqz.get_json()["stocks"][:30]:
+            self.assertGreater(s.get("squeeze_bars", 0), 0)
+            self.assertGreaterEqual(s.get("contraction_score", 0.0), 50.0)
+
+        # 2b. Filter min_accum & sort_by=accum_score
+        res_acc = self.client.get("/api/stocks?min_accum=65&sort_by=accum_score&sort_dir=desc")
+        self.assertEqual(res_acc.status_code, 200)
+        acc_stocks = res_acc.get_json()["stocks"]
+        self.assertGreater(len(acc_stocks), 0)
+        acc_vals = [s["accum_score"] for s in acc_stocks[:30] if s.get("accum_score") is not None]
+        self.assertEqual(acc_vals, sorted(acc_vals, reverse=True))
+        self.assertTrue(all(v >= 65.0 for v in acc_vals))
+
+        # 3. Historical query safely ignores live-only contraction & accum filters (NG-1)
+        res_hist = self.client.get("/api/stocks?date=2024-05-23&min_coil=70&coil_tier=in_squeeze&min_accum=65")
+        self.assertEqual(res_hist.status_code, 200)
+        hist_data = res_hist.get_json()
+        self.assertTrue(hist_data["is_historical"])
+        self.assertGreater(len(hist_data["stocks"]), 500)
+        self.assertIsNone(hist_data["stocks"][0].get("contraction_score"))
+
+        # 4. /api/chart includes contraction summary and overlays
+        res_chart = self.client.get("/api/chart?symbol=NVDA&date=2024-05-23&cut_chart=true")
+        self.assertEqual(res_chart.status_code, 200)
+        c_data = res_chart.get_json()
+        self.assertIn("contraction", c_data)
+        self.assertIn("contraction_score", c_data["contraction"])
+        self.assertIn("accum_score", c_data["contraction"])
+        self.assertIn("overlays", c_data)
+        for k in ("bb_upper", "bb_lower", "kc_upper", "kc_lower", "ols_upper", "ols_lower"):
+            self.assertIn(k, c_data["overlays"])
 
 
 

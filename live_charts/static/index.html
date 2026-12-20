@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live Charts — Multi-TF Watchlist &amp; DAS Execution Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar (single row, fits 1440px cleanly) -->
+    <header class="topbar">
+      <div class="bar-group">
+        <span class="brand" title="Live Charts &amp; DAS Execution Studio Port 8799">LC 8799</span>
+        <input id="symbolInput" type="text" placeholder="Ticker" aria-label="Symbol lookup" style="width:62px;text-transform:uppercase;" />
+        <button id="loadSymbolBtn" type="button">Go</button>
+        <div class="tf-group" id="tfGroup" role="group" aria-label="Timeframes">
+          <button type="button" data-tf="1m">1m</button>
+          <button type="button" data-tf="2m">2m</button>
+          <button type="button" data-tf="5m" class="btn-active">5m</button>
+          <button type="button" data-tf="15m">15m</button>
+          <button type="button" data-tf="1h">1h</button>
+          <button type="button" data-tf="4h">4h</button>
+          <button type="button" data-tf="1D">1D</button>
+          <button type="button" data-tf="1W">1W</button>
+        </div>
+        <label class="pill" title="Use IBKR OVERNIGHT venue for live weekend/overnight US equity quotes">
+          <input id="overnightChk" type="checkbox" checked /> OVN
+        </label>
+        <button id="indicatorsBtn" type="button" class="pill alerts-btn" title="Customize EMAs/SMAs, OWL Volume colors &amp; Anchored VWAPs">📊 Ind</button>
+        <button id="avwapPickBtn" type="button" class="pill alerts-btn" title="Click any candle on chart to anchor a VWAP">📌 AVWAP</button>
+        <label class="pill" title="Show ET session-anchored VWAP (intraday only: 18:00 ET futures / 04:00 ET equities)"><input id="vwapChk" type="checkbox" checked /> VWAP</label>
+        <label class="pill" title="Show key levels: PDH, PDL, PDC, HOD, LOD, 52WH, EP_D1H/L"><input id="lvlChk" type="checkbox" checked /> Lvl</label>
+        <label class="pill" title="Show live Bid (green) &amp; Ask (red) dotted lines on chart"><input id="bidAskChk" type="checkbox" checked /> B/A</label>
+      </div>
+
+      <div class="bar-group">
+        <span class="pill" id="dataSrcPill">D: REPLAY</span>
+        <span class="pill" id="execTargetPill">E: SIM</span>
+        <button id="l1CountPill" type="button" class="pill alerts-btn" title="Click to choose which watchlists stream concurrently (up to 100 unique tickers)">L1 0/60</button>
+        <button id="alertsBtn" type="button" class="pill alerts-btn" title="Watchlist Real-Time Alerts (RVOL, EMA Pullback, PDH/PDL)">🔔 Alerts <span id="alertBadge" class="alert-badge hidden">0</span></button>
+        <span class="pill" id="tosPill" title="Charles Schwab / TOS API requires US phone on developer.schwab.com">TOS: OFF</span>
+        <span class="pill warn" id="modePill">● REPLAY</span>
+        <button id="connModalBtn" type="button" class="btn-accent">Connect</button>
+        <button id="armLiveBtn" type="button" class="btn-warn">Unlock Live</button>
+      </div>
+    </header>
+
+    <!-- 3-Pane Workspace: Watchlist | Chart | DAS Montage -->
+    <main class="workspace">
+      <!-- Left Pane: Live Watchlist -->
+      <aside class="pane watchlist-pane">
+        <div class="pane-hdr">
+          <span>Watchlist</span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button id="streamPoolBtn" type="button" class="hud-btn" title="Choose which watchlists stream live concurrently (up to 100 tickers)">📡 0/60</button>
+            <span id="wlCountLabel">0</span>
+          </div>
+        </div>
+        <div class="wl-controls">
+          <select id="wlSelect" aria-label="Select watchlist" style="flex:1;min-width:0;"></select>
+          <button id="wlPinBtn" type="button" class="btn-subtle pin-btn" title="Toggle live streaming for this watchlist">📡</button>
+          <button id="wlNewBtn" type="button" title="Create custom watchlist">+</button>
+          <button id="wlDelBtn" type="button" title="Delete custom watchlist" class="btn-subtle">🗑</button>
+        </div>
+        <div class="wl-controls">
+          <input id="wlAddInput" type="text" placeholder="+ Add ticker (e.g. AMD)" style="flex:1;min-width:0;text-transform:uppercase;" />
+          <button id="wlAddBtn" type="button">Add</button>
+        </div>
+        <div class="wl-head">
+          <button type="button" data-sort="symbol">SYM</button>
+          <button type="button" data-sort="last" style="text-align:right">LAST</button>
+          <button type="button" data-sort="pct_chg" style="text-align:right">%CHG</button>
+          <button type="button" data-sort="volume" style="text-align:right">VOL</button>
+          <span></span>
+        </div>
+        <div id="wlBody" class="wl-body"></div>
+      </aside>
+
+      <!-- Center Pane: Multi-Timeframe Chart + Interactive Order Overlay -->
+      <section class="pane chart-pane">
+        <div class="chart-hud" id="chartHud">
+          <div class="hud-row">
+            <span id="livePulseDot" class="pulse-dot" title="Live tick pulse"></span>
+            <strong id="hudSym">NVDA</strong>
+            <span id="hudTf" class="pill">5m</span>
+            <span id="hudOhlc">—</span>
+            <span id="hudVenue" class="pill">SIM</span>
+            <button id="autoScaleBtn" type="button" class="hud-btn" title="Reset Y-axis auto-scale">Auto</button>
+          </div>
+          <div class="hud-legend" id="hudLegend"></div>
+        </div>
+        <div id="chartContainer" class="chart-container"></div>
+        <canvas id="orderOverlayCanvas" class="order-overlay"></canvas>
+      </section>
+
+      <!-- Right Pane: DAS Trader-Style Montage & Execution Deck -->
+      <aside class="pane montage-pane">
+        <div class="pane-hdr">
+          <span>DAS Montage</span>
+          <span id="montageSymTag" class="pill">NVDA</span>
+        </div>
+
+        <!-- Live L1 NBBO Box -->
+        <div class="nbbo-box">
+          <div class="nbbo-side bid">
+            <div class="nbbo-lbl">BID × SZ</div>
+            <div class="nbbo-px" id="mBid">—</div>
+            <div class="nbbo-sz" id="mBidSz">—</div>
+          </div>
+          <div class="nbbo-mid">
+            <div class="nbbo-lbl">LAST / CHG</div>
+            <div class="nbbo-last" id="mLast">—</div>
+            <div class="nbbo-chg" id="mChg">—</div>
+            <div class="nbbo-sprd" id="mSprd">Sprd —</div>
+          </div>
+          <div class="nbbo-side ask">
+            <div class="nbbo-lbl">ASK × SZ</div>
+            <div class="nbbo-px" id="mAsk">—</div>
+            <div class="nbbo-sz" id="mAskSz">—</div>
+          </div>
+        </div>
+        <div class="nbbo-stats">
+          <span>H: <b id="mHigh">—</b></span>
+          <span>L: <b id="mLow">—</b></span>
+          <span>V: <b id="mVol">—</b></span>
+        </div>
+        <div class="nbbo-stats rvol-strip" id="rvolStrip">
+          <span title="Time-Matched 5m / U-Curve Projected RVOL (50d avg baseline)">RVOL: <b id="mRvol">—</b></span>
+          <span title="9:30→Now Time-Matched RVOL">9:30→: <b id="mRvolTod">—</b></span>
+          <span title="50d Average Dollar Volume">$V: <b id="mAvgDvol">—</b></span>
+          <span id="mOwlBadge" class="pill" style="font-size:8.5px;padding:0 4px;">—</span>
+        </div>
+
+        <!-- Sizing & Session Controls -->
+        <div class="montage-grid">
+          <label>Mode
+            <select id="sizingModeSelect">
+              <option value="risk" selected>$ Risk</option>
+              <option value="fixed">Fixed Qty</option>
+            </select>
+          </label>
+          <label>$ Risk / Trade
+            <input id="riskDollarsInput" type="number" value="250" min="10" step="25" />
+          </label>
+          <label>Fixed Qty
+            <input id="fixedQtyInput" type="number" value="100" min="1" step="1" />
+          </label>
+          <label>SL Ticks
+            <input id="stopTicksInput" type="number" value="100" min="1" step="1" />
+          </label>
+          <label>Offset ($)
+            <input id="offsetInput" type="number" value="0.05" min="0" step="0.01" />
+          </label>
+          <label>TIF / Sess
+            <select id="tifSelect">
+              <option value="DAY" selected>DAY</option>
+              <option value="GTC">GTC</option>
+              <option value="ERL">ERL (Early)</option>
+              <option value="EPD">EPD (23×5)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="preset-row" id="presetRow">
+          <button type="button" data-risk="100">$100</button>
+          <button type="button" data-risk="250" class="btn-active">$250</button>
+          <button type="button" data-risk="500">$500</button>
+          <button type="button" data-risk="1000">$1k</button>
+          <select id="execModeSelect" aria-label="Transmission mode" style="margin-left:auto;padding:2px 4px;">
+            <option value="2step" selected>2-Step</option>
+            <option value="1click">1-Click</option>
+          </select>
+        </div>
+
+        <div class="toggle-row">
+          <label><input id="autoBracketChk" type="checkbox" checked /> Bkt</label>
+          <label><input id="splitBracketChk" type="checkbox" checked /> Split</label>
+          <label><input id="autoBeChk" type="checkbox" checked /> Auto-BE</label>
+          <label title="Override fat-finger distance check"><input id="overrideFarChk" type="checkbox" /> Far OK</label>
+        </div>
+
+        <!-- DAS Hotkey Execution Buttons -->
+        <div class="das-btn-grid">
+          <button id="buyAskBtn" type="button" class="btn-buy">BUY Ask+Off</button>
+          <button id="sellBidBtn" type="button" class="btn-sell">SELL Bid−Off</button>
+          <button id="longPickBtn" type="button" class="btn-buy">🎯 Long Stop</button>
+          <button id="shortPickBtn" type="button" class="btn-sell">🎯 Short Stop</button>
+        </div>
+        <div class="das-scale-grid">
+          <button id="scale25Btn" type="button" title="Scale out 25%">25%</button>
+          <button id="scale50Btn" type="button" title="Scale out 50% (H)">50%</button>
+          <button id="scale75Btn" type="button" title="Scale out 75%">75%</button>
+          <button id="beBtn" type="button" title="Move stops to Breakeven (E)">BE</button>
+          <button id="trailBarBtn" type="button" title="Trail stop to prior completed bar low/high (T)">Trail</button>
+        </div>
+        <div class="das-kill-grid">
+          <button id="cancelAllBtn" type="button" class="btn-warn">Cxl All [Esc]</button>
+          <button id="flattenBtn" type="button" class="btn-kill">FLATTEN [⇧F]</button>
+        </div>
+
+        <!-- Inline 2-Step Order Preview Ticket -->
+        <div id="previewCard" class="preview-card hidden" aria-live="polite">
+          <div class="preview-hdr">
+            <span id="prevTitle">PREVIEW</span>
+            <span id="prevRR" class="pill">R:R —</span>
+          </div>
+          <div id="prevRows" class="preview-rows"></div>
+          <div class="preview-actions">
+            <button id="prevCancelBtn" type="button" class="btn-warn">✕ Cancel [Esc]</button>
+            <button id="prevSendBtn" type="button" class="btn-buy">✓ SEND [Enter]</button>
+          </div>
+        </div>
+
+        <!-- Position Banner -->
+        <div class="pos-box" id="posBox">
+          <span id="posText">FLAT 0</span>
+          <span id="pnlText">uPnL: $0.00 | rPnL: $0.00</span>
+        </div>
+
+        <!-- Active Working Orders -->
+        <div class="pane-hdr" style="margin-top:4px;">
+          <span>Working Orders</span>
+          <span id="ordersCountLabel">0 open</span>
+        </div>
+        <div id="ordersList" class="orders-list"></div>
+
+        <div class="hotkey-bar">
+          Alt+Click=Stop · ⇧B/⇧S=Buy/Sell · E=BE · H=50% · T=Trail · Esc=Cxl
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Native Modal: Connections & Safety Guards -->
+  <dialog id="connDialog" aria-labelledby="connDialogTitle">
+    <h1 id="connDialogTitle">IBKR Live Data &amp; Safety Settings</h1>
+    <p>Dedicated socket IDs: <code>321</code> (Exec) / <code>322</code> (Data, up to 100 L1 lines). Weekend US equity quotes stream via IBKR <strong>OVERNIGHT</strong> venue.</p>
+    <div class="dialog-row">
+      <label for="connMode">Mode</label>
+      <select id="connMode">
+        <option value="replay">Replay / Sim (Offline)</option>
+        <option value="ibkr">IBKR Live / Paper (321 Exec / 322 Data)</option>
+      </select>
+    </div>
+    <div class="dialog-row">
+      <label for="ibkrTarget">IBKR Target</label>
+      <select id="ibkrTarget">
+        <option value="tws_paper" selected>TWS Paper (7497)</option>
+        <option value="tws_live">TWS Live (7496)</option>
+        <option value="gateway_paper">IB Gateway Paper (4002)</option>
+        <option value="gateway_live">IB Gateway Live (4001)</option>
+      </select>
+    </div>
+    <div class="dialog-row" style="font-size:11px;">
+      <label><input id="dlgOvernightChk" type="checkbox" checked /> Equity OVERNIGHT Weekend/23h Quotes</label>
+      <label><input id="dlgAllowOutsideRthChk" type="checkbox" checked /> Allow Outside RTH (Eq)</label>
+    </div>
+    <div class="dialog-row" style="font-size:11px;">
+      <label><input id="dlgOvernightRouteChk" type="checkbox" /> Route Eq Orders to OVERNIGHT ATS</label>
+    </div>
+    <div class="dialog-row" style="font-size:10.5px;gap:6px;">
+      <label style="display:flex;align-items:center;gap:3px;">Max Notional $ <input id="maxNotionalInput" type="number" value="250000" min="1000" step="5000" style="width:76px;" /></label>
+      <label style="display:flex;align-items:center;gap:3px;">Eq FF % <input id="eqFfPctInput" type="number" value="5" min="0.5" step="0.5" style="width:44px;" /></label>
+      <label style="display:flex;align-items:center;gap:3px;">Fut Tks <input id="futFfTksInput" type="number" value="40" min="5" step="5" style="width:44px;" /></label>
+      <label style="display:flex;align-items:center;gap:3px;" title="Limit IBKR L1 lines so TWS Mosaic retains headroom (1-100)">L1 Cap <input id="maxL1Input" type="number" value="60" min="1" max="100" step="5" style="width:46px;" /></label>
+    </div>
+    <div id="ibkrDiagBox" class="diag-box">IBKR: offline (Sim/Replay active)</div>
+    <div class="dialog-row" style="font-size:10px;color:var(--text-muted);margin-top:6px;">
+      <span>TOS / Schwab API plugin: <strong>Not configured</strong> (requires US phone on developer.schwab.com)</span>
+    </div>
+    <div class="dialog-actions">
+      <button id="disconnectBtn" type="button" class="btn-warn">Disconnect → Sim</button>
+      <form method="dialog"><button value="cancel" autofocus>Close</button></form>
+      <button id="connectApplyBtn" type="button" class="btn-accent">Connect</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal: Live Trading Confirmation -->
+  <dialog id="armLiveDialog" aria-labelledby="armLiveTitle">
+    <h1 id="armLiveTitle">⚠️ Unlock Live Trading Execution?</h1>
+    <p>Type <strong>LIVE</strong> below to allow real-money orders via IBKR <code>clientId=321</code> on port <code>7496</code> / <code>4001</code>.</p>
+    <input id="liveConfirmInput" type="text" placeholder="Type LIVE" style="width:100%;margin-bottom:8px;" />
+    <div class="dialog-actions">
+      <form method="dialog"><button value="cancel" autofocus>Cancel</button></form>
+      <button id="confirmArmLiveBtn" type="button" class="btn-kill">Unlock Live</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal: Real-Time Watchlist Alerts -->
+  <dialog id="alertsDialog" aria-labelledby="alertsDialogTitle" class="alerts-dialog">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h1 id="alertsDialogTitle" style="margin:0;">🔔 Real-Time Watchlist Alerts</h1>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <label style="font-size:10.5px;display:flex;align-items:center;gap:3px;"><input id="alertSoundChk" type="checkbox" checked /> Sound</label>
+        <button id="alertTestBtn" type="button" class="btn-accent">Test Alert</button>
+      </div>
+    </div>
+    <p style="font-size:11px;margin-bottom:8px;">Runs on live L1 quotes + cached daily EPs stats (zero extra IBKR API load). Rules evaluate automatically across your active watchlist.</p>
+
+    <div class="alert-form">
+      <input id="alertNameInput" type="text" placeholder="Rule name (optional)" style="grid-column: span 2;" />
+      <select id="alertScopeSelect" aria-label="Alert scope" style="grid-column: span 2;"></select>
+      <input id="alertTickerInput" type="text" placeholder="Ticker (e.g. NVDA)" class="hidden" style="text-transform:uppercase;" />
+      <select id="alertCondSelect">
+        <option value="rvol_above">Time-Matched RVOL ≥</option>
+        <option value="rvol_tod_above">9:30→Now RVOL ≥</option>
+        <option value="pullback_below_ma">Pullback &lt; Custom MA</option>
+        <option value="reclaim_above_ma">Reclaim &gt; Custom MA</option>
+        <option value="cross_above_vwap">Cross &gt; Session VWAP</option>
+        <option value="cross_below_vwap">Cross &lt; Session VWAP</option>
+        <option value="cross_above_avwap">Cross &gt; Anchored VWAP</option>
+        <option value="cross_below_avwap">Cross &lt; Anchored VWAP</option>
+        <option value="pocket_pivot_10">10D Pocket Pivot (PP10)</option>
+        <option value="pocket_pivot_5">5D Pocket Pivot (PP5)</option>
+        <option value="vdu">VDU Dry-Up (≤ −35%)</option>
+        <option value="hv_milestone">HVE / HVY / HVQ</option>
+        <option value="cross_above_pdh">Cross &gt; PDH</option>
+        <option value="cross_below_pdl">Cross &lt; PDL</option>
+        <option value="cross_above_52wh">Cross &gt; 52W High</option>
+        <option value="pct_move_above">% Chg ≥ +</option>
+        <option value="pct_move_below">% Chg ≤ −</option>
+        <option value="price_above">Price Cross &gt;</option>
+        <option value="price_below">Price Cross &lt;</option>
+      </select>
+      <div id="alertMaWrap" style="display:flex;gap:3px;">
+        <select id="alertMaTypeSelect" aria-label="MA Type" style="width:58px;">
+          <option value="ema" selected>EMA</option>
+          <option value="sma">SMA</option>
+        </select>
+        <input id="alertMaLenInput" type="number" min="2" max="500" value="21" aria-label="MA Period" style="width:56px;" title="Moving average period (2–500)" />
+      </div>
+      <input id="alertThrInput" type="number" step="0.1" value="2.5" placeholder="Threshold" />
+      <button id="alertAddBtn" type="button" class="btn-buy">+ Add Rule</button>
+    </div>
+    <label style="font-size:10px;color:var(--text-muted);display:flex;align-items:center;gap:4px;margin-bottom:4px;">
+      <input id="alertAutoStreamChk" type="checkbox" checked /> Auto-add selected watchlist to Live Stream Pool (so alerts fire even when viewing another list)
+    </label>
+
+    <div class="pane-hdr" style="margin-top:8px;"><span>Active Rules</span></div>
+    <div id="alertRulesList" class="alert-list"></div>
+
+    <div class="pane-hdr" style="margin-top:10px;">
+      <span>Live Alert Feed</span>
+      <button id="alertClearBtn" type="button" class="btn-subtle" style="font-size:9.5px;padding:1px 6px;">Clear</button>
+    </div>
+    <div id="alertEventsList" class="alert-events"></div>
+
+    <div class="dialog-actions">
+      <form method="dialog"><button value="cancel" autofocus>Close</button></form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal: Multi-Watchlist Live Stream Pool -->
+  <dialog id="streamDialog" aria-labelledby="streamDialogTitle" class="stream-dialog">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <h1 id="streamDialogTitle" style="margin:0;">📡 Live Stream Pool (Multi-Watchlist)</h1>
+      <label style="font-size:10.5px;display:flex;align-items:center;gap:4px;" title="TWS limit is 100 L1 lines shared across TWS + Bookmap + Live Charts">
+        L1 Cap <input id="streamCapInput" type="number" value="60" min="1" max="100" step="5" style="width:52px;" />
+      </label>
+    </div>
+    <p style="font-size:11px;margin-bottom:8px;">Check the watchlists you want streamed <strong>simultaneously</strong> so switching lists is instant and named alerts fire across all of them. IBKR account limit: <strong>100</strong> L1 lines shared with TWS Mosaic &amp; Bookmap.</p>
+    <div class="cap-bar-wrap">
+      <div class="cap-bar-meta">
+        <span id="streamCapSummary">0 / 60 unique tickers</span>
+        <span id="streamOverflowText" style="color:#fbbf24;"></span>
+      </div>
+      <div class="cap-bar-track"><div id="streamCapFill" class="cap-bar-fill"></div></div>
+    </div>
+    <div id="streamChecklist" class="alert-list" style="max-height:240px;margin-top:8px;"></div>
+    <div class="dialog-actions">
+      <form method="dialog"><button value="cancel">Cancel</button></form>
+      <button id="streamSaveBtn" type="button" class="btn-buy">Save &amp; Apply Stream</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal: Customizable Indicators & Anchored VWAPs -->
+  <dialog id="indicatorsDialog" aria-labelledby="indDialogTitle" class="ind-dialog">
+    <h1 id="indDialogTitle" style="margin:0 0 6px;">📊 Chart Indicators &amp; Anchored VWAPs</h1>
+    <p style="font-size:11px;margin-bottom:8px;">Add, customize, or remove any EMA/SMA (2–500). Anchored VWAPs save per symbol and stay live on incoming ticks.</p>
+
+    <div class="toggle-row" style="margin-bottom:8px;gap:12px;">
+      <label><input id="indVwapChk" type="checkbox" checked /> Session VWAP</label>
+      <label><input id="indLvlChk" type="checkbox" checked /> Structural Levels</label>
+      <label><input id="indBidAskChk" type="checkbox" checked /> Bid/Ask Lines</label>
+      <label><input id="indOwlVolChk" type="checkbox" checked /> OWL 1D Volume Colors (PP/VDU)</label>
+    </div>
+
+    <div class="pane-hdr"><span>Moving Averages</span></div>
+    <div id="maConfigList" class="alert-list" style="max-height:150px;"></div>
+    <div class="ma-add-row">
+      <select id="maAddType"><option value="ema">EMA</option><option value="sma">SMA</option></select>
+      <input id="maAddPeriod" type="number" min="2" max="500" value="10" placeholder="Period" style="width:68px;" />
+      <input id="maAddColor" type="color" value="#f472b6" style="width:36px;height:24px;padding:1px;border-radius:4px;" />
+      <button id="maAddBtn" type="button" class="btn-buy">+ Add MA</button>
+    </div>
+
+    <div class="pane-hdr" style="margin-top:10px;">
+      <span>Anchored VWAPs (<span id="avwapSymLbl">NVDA</span>)</span>
+      <button id="avwapClearBtn" type="button" class="btn-subtle" style="font-size:9.5px;padding:1px 6px;">Clear All</button>
+    </div>
+    <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:5px;">
+      <button id="avwapPickModalBtn" type="button" class="btn-accent">📌 Click Chart to Anchor</button>
+      <button id="avwapHighBtn" type="button">Anchor Visible High</button>
+      <button id="avwapLowBtn" type="button">Anchor Visible Low</button>
+    </div>
+    <div id="avwapList" class="alert-list" style="max-height:120px;"></div>
+
+    <div class="dialog-actions">
+      <form method="dialog"><button value="cancel" autofocus>Close</button></form>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

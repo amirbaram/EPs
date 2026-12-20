@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""daily_update.py — Automated Daily Retrieval & Multi-App Pipeline Orchestrator.
+"""daily_update.py — Daily Retrieval & Multi-App Pipeline Orchestrator.
 
-Institutional EOD Universe Synchronization for Ports 8782, 8785, 8786, and 8787:
+Institutional EOD Universe Synchronization for active dashboards (Ports 8780, 8786, 8787, 8789, 8791-8799):
 1. Downloads incremental EOD price bars from yfinance across active universe (datastore.py).
 2. Computes daily Relative Strength (RS) ratings, Stage 2 posture, and 52W high distance (update_rs_database.py).
-3. Discovers fresh Episodic Pivots, evaluates zero-lookahead V2 conviction and trade simulations (scripts/update_ep_dataset.py).
-4. Mines new Qullamaggie Momentum Continuation (QM) setups and cross-references against fresh EPs (update_qm_database.py).
-5. Hot-reloads all active server instances (8782, 8785, 8786, 8787) via `/api/reload_dataset` with zero downtime.
+3. Discovers fresh Episodic Pivots and trade simulations (scripts/update_ep_dataset.py).
+4. Synchronizes Optimized EP Strategy dataset (sim_optimized_ep_strategy.py).
+5. Updates Sector & Thematic Momentum Engine (build_perf_history.py, thematic_engine.py).
+6. Synchronizes 8789 Tier 1 EP Focus Watchlist and Martin Luk Watchlists.
+7. Hot-reloads all active server instances in TARGET_SERVERS via `/api/reload_dataset`.
 
 Usage:
-  .venv/bin/python daily_update.py --daemon               # Start scheduled daemon (16:45 US/Eastern)
-  .venv/bin/python daily_update.py --daemon --now         # Run immediately, then continue on schedule
   .venv/bin/python daily_update.py --once                 # Execute single pipeline run and exit
   .venv/bin/python daily_update.py --status               # Check daemon process and dataset timestamps
   .venv/bin/python daily_update.py --stop                 # Gracefully terminate running daemon
@@ -20,16 +20,18 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gc
 import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -57,17 +59,18 @@ PID_FILE = ROOT / "data" / "daily_updater.pid"
 LOG_FILE = ROOT / "logs" / "daily_update.log"
 TARGET_SERVERS = [
     (8780, "Daily Setup Scanner & Point-in-Time Backtester"),
-    (8782, "Historical EP Review & Strategy Backtester"),
-    (8783, "EP Live Follow-Through Tracker"),
-    (8785, "QM Setup & EP Cross-Reference Explorer"),
     (8786, "Institutional RS Universe Explorer"),
     (8787, "Optimized EP Strategy Explorer"),
     (8789, "Universal Chart Viewer, Ratio Analyzer & Watchlist Studio"),
-    (8790, "ML Pivot Ground-Truth Inspector & Training Data Explorer"),
     (8791, "LBR & Shannon Quantitative Screener & Playbook Studio"),
     (8792, "Martin Luk 5-Layer Stock Selection & Watchlist Studio"),
     (8793, "Quantitative Trend, ATH & EMA Alignment Screener"),
     (8794, "Theme & Industry TradingView Watchlist Exporter"),
+    (8795, "CFTC Commitments of Traders (COT) Dashboard & Interpreter"),
+    (8796, "Institutional Multi-Setup Viewer (EP, QM, HTF, Flat Base)"),
+    (8797, "Intraday & EOD High Volume Close (HVC) Long Studio"),
+    (8798, "Bookmap Order-Flow, DOM & IBKR Execution Studio"),
+    (8799, "Live Watchlist, Multi-TF Charts & DAS Execution Studio"),
 ]
 PIVOT_MODEL_PATHS = [
     ROOT / "data" / "models" / "uptrend_pivot_high_classifier.pkl",
@@ -105,9 +108,18 @@ def setup_logger(log_to_stdout: bool = True) -> None:
     logger.addHandler(fh)
 
     if log_to_stdout:
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(formatter)
-        logger.addHandler(sh)
+        same_file = False
+        try:
+            same_file = os.path.sameopenfile(sys.stdout.fileno(), fh.stream.fileno())
+        except Exception:
+            same_file = False
+        if not same_file:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(formatter)
+            logger.addHandler(sh)
+
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def reload_server(port: int, app_name: str) -> Dict[str, Any]:
@@ -115,7 +127,7 @@ def reload_server(port: int, app_name: str) -> Dict[str, Any]:
     url = f"http://127.0.0.1:{port}/api/reload_dataset"
     try:
         req = urllib.request.Request(url, method="POST")
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with _LOCAL_OPENER.open(req, timeout=45) as resp:
             if resp.status == 200:
                 raw = resp.read().decode("utf-8")
                 try:
@@ -220,6 +232,16 @@ def get_dataset_timestamps() -> Dict[str, Any]:
         except Exception:
             pass
 
+    themes_latest = None
+    groups_path = ROOT / "data" / "perf_history" / "groups.parquet"
+    if groups_path.exists():
+        try:
+            df_groups = pd.read_parquet(groups_path, columns=["date"])
+            if not df_groups.empty:
+                themes_latest = str(df_groups["date"].max())[:10]
+        except Exception:
+            pass
+
     return {
         "spy_bars_latest": spy_latest,
         "rsp_bars_latest": rsp_latest,
@@ -231,6 +253,7 @@ def get_dataset_timestamps() -> Dict[str, Any]:
         "qm_setups_count": qm_count,
         "opt_strategy_latest": opt_latest,
         "opt_strategy_count": opt_count,
+        "themes_latest": themes_latest,
         "pivot_models_ready": f"{pivot_models_ready}/{len(PIVOT_MODEL_PATHS)}",
         "pivot_models_latest": pivot_models_latest,
         "tier1_watchlist_count": t1_count,
@@ -238,13 +261,22 @@ def get_dataset_timestamps() -> Dict[str, Any]:
     }
 
 
+def _release_step_memory() -> None:
+    """Clears heavy in-process caches and runs GC between pipeline steps."""
+    try:
+        thematic_engine._THEMATIC_ENGINE_CACHE = None
+    except Exception:
+        pass
+    gc.collect()
+
+
 def run_pipeline(
-    full_bars: bool = True,
+    full_bars: bool = False,
     force: bool = False,
     skip_download: bool = False,
     retrain_models: bool = False,
 ) -> Dict[str, Any]:
-    """Runs the complete 7-step daily retrieval, model check, and dataset update sequence."""
+    """Runs the complete 7-step daily retrieval and dataset update sequence."""
     t_start = time.time()
     logger.info("══════════════════════════════════════════════════════════════════════════════")
     logger.info("🚀 STARTING EOD DAILY UNIVERSE RETRIEVAL & UPDATE PIPELINE")
@@ -275,7 +307,7 @@ def run_pipeline(
         pass
 
     # STEP 1: Download latest EOD daily bars across ALL universe & ETF tickers
-    logger.info(f"▶ STEP 1/9: Downloading incremental daily bars from yfinance (full_universe={full_bars})...")
+    logger.info(f"▶ STEP 1/7: Downloading incremental daily bars from yfinance (full_universe={full_bars})...")
     t0 = time.time()
     try:
         if not skip_download:
@@ -288,9 +320,10 @@ def run_pipeline(
     except Exception as e:
         logger.error(f"⚠️ Error downloading price bars: {e}. Continuing with existing datastore...")
         summary["steps"]["bars_download"] = {"status": "error", "error": str(e)}
+    _release_step_memory()
 
-    # STEP 2: Update Institutional RS Database
-    logger.info("▶ STEP 2/9: Synchronizing Institutional RS Database (Port 8786)...")
+    # STEP 2: Update Institutional RS Database (Port 8786)
+    logger.info("▶ STEP 2/7: Synchronizing Institutional RS Database (Port 8786)...")
     t0 = time.time()
     try:
         rs_updated = update_rs_database.update_database(force=force)
@@ -302,9 +335,10 @@ def run_pipeline(
     except Exception as e:
         logger.error(f"❌ Error updating RS Database: {e}")
         summary["steps"]["rs_database"] = {"status": "error", "error": str(e)}
+    _release_step_memory()
 
-    # STEP 3: Update EP Historical Study Dataset (Port 8782)
-    logger.info("▶ STEP 3/9: Scanning fresh EPs, V2 conviction models & simulations (Port 8782)...")
+    # STEP 3: Update EP Historical Study Dataset (8786, 8787, 8789)
+    logger.info("▶ STEP 3/7: Scanning fresh EPs & running trade simulations...")
     t0 = time.time()
     try:
         ep_updater.update_pipeline(skip_download=True, full_download=False, dry_run=False)
@@ -313,23 +347,10 @@ def run_pipeline(
     except Exception as e:
         logger.error(f"❌ Error updating EP Study dataset: {e}")
         summary["steps"]["ep_study"] = {"status": "error", "error": str(e)}
+    _release_step_memory()
 
-    # STEP 4: Update QM Setups Database & EP Cross-References (Port 8785)
-    logger.info("▶ STEP 4/9: Mining QM Setups & cross-referencing EP igniters (Port 8785)...")
-    t0 = time.time()
-    try:
-        qm_updated = update_qm_database.run_update(force=force)
-        summary["steps"]["qm_setups"] = {
-            "status": "updated" if qm_updated else "up_to_date",
-            "duration_s": round(time.time() - t0, 1),
-        }
-        logger.info(f"✅ QM Setups step completed in {time.time() - t0:.1f}s.")
-    except Exception as e:
-        logger.error(f"❌ Error updating QM Setups: {e}")
-        summary["steps"]["qm_setups"] = {"status": "error", "error": str(e)}
-
-    # STEP 5: Update Optimized EP Strategy Dataset (Port 8787)
-    logger.info("▶ STEP 5/9: Synchronizing Optimized EP Strategy dataset (Port 8787)...")
+    # STEP 4: Update Optimized EP Strategy Dataset (Port 8787, 8789)
+    logger.info("▶ STEP 4/7: Synchronizing Optimized EP Strategy dataset (Port 8787)...")
     t0 = time.time()
     try:
         sim_optimized_ep_strategy.run_optimization()
@@ -341,9 +362,10 @@ def run_pipeline(
     except Exception as e:
         logger.error(f"❌ Error updating Optimized EP Strategy: {e}")
         summary["steps"]["optimized_ep_strategy"] = {"status": "error", "error": str(e)}
+    _release_step_memory()
 
-    # STEP 6: Update Sector & Thematic Momentum Engine (Port 8783)
-    logger.info("▶ STEP 6/9: Updating Sector & Thematic Momentum Engine (Port 8783)...")
+    # STEP 5: Update Sector & Thematic Momentum Engine (8786, 8787, 8789, 8796)
+    logger.info("▶ STEP 5/7: Updating Sector & Thematic Momentum Engine...")
     t0 = time.time()
     try:
         cutoff_date = (dt.datetime.now() - dt.timedelta(days=45)).strftime("%Y-%m-%d")
@@ -357,20 +379,10 @@ def run_pipeline(
     except Exception as e:
         logger.error(f"❌ Error updating Thematic Momentum Engine: {e}")
         summary["steps"]["thematic_engine"] = {"status": "error", "error": str(e)}
+    _release_step_memory()
 
-    # STEP 7: Verify / Retrain the 4 Structural Swing-Pivot ML Models (Port 8789)
-    logger.info("▶ STEP 7/9: Verifying Structural Swing-Pivot ML Models (Port 8789)...")
-    t0 = time.time()
-    try:
-        pm_res = update_pivot_models_if_needed(force=retrain_models)
-        pm_res["duration_s"] = round(time.time() - t0, 1)
-        summary["steps"]["pivot_models"] = pm_res
-    except Exception as e:
-        logger.error(f"❌ Error verifying/updating Structural Pivot Models: {e}")
-        summary["steps"]["pivot_models"] = {"status": "error", "error": str(e)}
-
-    # STEP 8: Synchronize Tier 1 EP Focus Watchlist (Port 8789)
-    logger.info("▶ STEP 8/9: Synchronizing 8789 Tier 1 EP Focus Watchlist with latest EPs...")
+    # STEP 6: Synchronize Tier 1 EP Focus Watchlist & Martin Luk Watchlists
+    logger.info("▶ STEP 6/7: Synchronizing 8789 Tier 1 EP Focus Watchlist & Martin Luk Watchlists...")
     t0 = time.time()
     try:
         wl_res = serve_watchlist.sync_tier1_ep_watchlist(max_items=20)
@@ -384,8 +396,6 @@ def run_pipeline(
         logger.error(f"❌ Error synchronizing Tier 1 EP Focus Watchlist: {e}")
         summary["steps"]["tier1_watchlist"] = {"status": "error", "error": str(e)}
 
-    # STEP 8b: Generate & Export Martin Luk Watchlists (Port 8789 / TradingView Exports)
-    logger.info("▶ STEP 8b: Generating Martin Luk Watchlists (Lead, Mediocre, Lag, Potent, Long/Short)...")
     t0 = time.time()
     try:
         import build_luk_watchlists
@@ -405,9 +415,11 @@ def run_pipeline(
     except Exception as e:
         logger.error(f"❌ Error generating Martin Luk Watchlists: {e}")
         summary["steps"]["martin_luk_watchlists"] = {"status": "error", "error": str(e)}
+    _release_step_memory()
 
-    # STEP 9: Hot-reload active servers across all 8 ports
-    logger.info("▶ STEP 9/9: Notifying live dashboard applications (8780, 8782, 8783, 8785, 8786, 8787, 8789, 8790)...")
+    # STEP 7: Hot-reload active servers across TARGET_SERVERS
+    ports_str = ", ".join(str(p) for p, _ in TARGET_SERVERS)
+    logger.info(f"▶ STEP 7/7: Notifying live dashboard applications ({ports_str})...")
     for port, app_name in TARGET_SERVERS:
         summary["server_reloads"][str(port)] = reload_server(port, app_name)
 
@@ -489,28 +501,107 @@ def is_daemon_running() -> Tuple[bool, Optional[int]]:
         return True, pid
 
 
+def _find_all_daemon_pids() -> List[int]:
+    """Finds all live `daily_update.py --daemon` PIDs (excluding current process)."""
+    my_pid = os.getpid()
+    pids: List[int] = []
+    try:
+        res = subprocess.run(
+            ["pgrep", "-f", "daily_update\\.py.*--daemon"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        for tok in (res.stdout or "").split():
+            if tok.isdigit():
+                p = int(tok)
+                if p != my_pid:
+                    pids.append(p)
+    except Exception:
+        pass
+    return sorted(set(pids))
+
+
+def _run_pipeline_subprocess(
+    full_bars: bool = True,
+    force: bool = False,
+    retrain_models: bool = False,
+) -> int:
+    """Executes `daily_update.py --once` in an isolated child process.
+
+    Running the heavy pipeline in a short-lived subprocess guarantees that 100% of
+    the ~10-13 GB allocated for bars, RS history, and ML models is returned to
+    macOS immediately upon completion instead of remaining pinned in the idle daemon.
+    """
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--once"]
+    cmd.append("--full-bars" if full_bars else "--active-only")
+    if force:
+        cmd.append("--force")
+    if retrain_models:
+        cmd.append("--retrain-models")
+
+    logger.info(f"🧩 Spawning isolated pipeline subprocess: {' '.join(cmd)}")
+    strip_keys = {
+        "http_proxy", "https_proxy", "all_proxy",
+        "curl_ca_bundle", "ssl_cert_file", "requests_ca_bundle",
+    }
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k.lower() not in strip_keys
+    }
+    proc = subprocess.run(cmd, cwd=str(ROOT), env=clean_env)
+    if proc.returncode != 0:
+        logger.error(f"❌ Isolated pipeline subprocess exited with code {proc.returncode}")
+    else:
+        logger.info("✅ Isolated pipeline subprocess completed and released all pipeline memory.")
+    return proc.returncode
+
+
 def stop_daemon() -> bool:
-    """Sends SIGTERM to running daemon and cleans up PID file."""
+    """Sends SIGTERM (then SIGKILL fallback) to running daemon and any orphaned duplicates."""
+    target_pids = set(_find_all_daemon_pids())
     running, pid = is_daemon_running()
-    if not running or pid is None:
+    if running and pid is not None and pid != os.getpid():
+        target_pids.add(pid)
+
+    if not target_pids:
+        PID_FILE.unlink(missing_ok=True)
         print("ℹ️ No daily updater daemon is currently running.")
         return True
 
-    print(f"🛑 Stopping daily updater daemon (PID: {pid})...")
+    print(f"🛑 Stopping daily updater daemon PIDs: {sorted(target_pids)}...")
     try:
-        os.kill(pid, signal.SIGTERM)
+        for p in list(target_pids):
+            try:
+                os.kill(p, signal.SIGTERM)
+            except ProcessLookupError:
+                target_pids.discard(p)
+
         # Wait up to 5 seconds for clean exit
         for _ in range(50):
             time.sleep(0.1)
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            alive = []
+            for p in list(target_pids):
+                try:
+                    os.kill(p, 0)
+                    alive.append(p)
+                except ProcessLookupError:
+                    pass
+            if not alive:
                 break
+        else:
+            # Force kill stubborn survivors
+            for p in list(target_pids):
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
         PID_FILE.unlink(missing_ok=True)
         print("✅ Daily updater daemon stopped successfully.")
         return True
     except Exception as e:
-        print(f"⚠️ Error stopping daemon PID {pid}: {e}")
+        print(f"⚠️ Error stopping daemon PIDs {sorted(target_pids)}: {e}")
         return False
 
 
@@ -523,8 +614,10 @@ def run_daemon(
 ) -> None:
     """Runs the persistent background daily updater loop."""
     running, existing_pid = is_daemon_running()
-    if running:
-        print(f"❌ Error: Daily updater is already running (PID: {existing_pid}).")
+    stray_pids = _find_all_daemon_pids()
+    if running or stray_pids:
+        active = existing_pid or (stray_pids[0] if stray_pids else None)
+        print(f"❌ Error: Daily updater is already running (PID: {active}, all={stray_pids}).")
         print("Run `daily_update.py --stop` to terminate the active daemon first.")
         sys.exit(1)
 
@@ -551,8 +644,8 @@ def run_daemon(
 
     try:
         if run_now:
-            logger.info("⚡ Immediate update requested (--now). Running pipeline now...")
-            run_pipeline(full_bars=full_bars, force=force, retrain_models=retrain_models)
+            logger.info("⚡ Immediate update requested (--now). Running pipeline in isolated subprocess...")
+            _run_pipeline_subprocess(full_bars=full_bars, force=force, retrain_models=retrain_models)
 
         tz = ZoneInfo("America/New_York")
         while not _stop_flag:
@@ -576,9 +669,9 @@ def run_daemon(
             if _stop_flag:
                 break
 
-            logger.info(f"🔔 Target time reached ({target_time_str} ET). Launching daily update...")
+            logger.info(f"🔔 Target time reached ({target_time_str} ET). Launching isolated daily update...")
             try:
-                run_pipeline(full_bars=full_bars, force=force, retrain_models=retrain_models)
+                _run_pipeline_subprocess(full_bars=full_bars, force=force, retrain_models=retrain_models)
             except Exception as e:
                 logger.error(f"❌ Unhandled exception during scheduled update: {e}", exc_info=True)
 
@@ -601,13 +694,13 @@ def main():
     parser.add_argument("--stop", action="store_true", help="Stop running daily updater daemon")
     parser.add_argument("--check", action="store_true", help="Inspect dataset timestamps and status without running updates")
     parser.add_argument("--time", type=str, default="16:45", help="Target scheduled time in HH:MM ET (default: 16:45)")
-    parser.add_argument("--full-bars", action="store_true", default=True, help="Update all universe price bars (default: True)")
+    parser.add_argument("--full-bars", action="store_true", default=False, help="Update all ~6,200 universe price bars instead of active liquid subset")
     parser.add_argument("--active-only", action="store_true", help="Update only active liquid subset instead of full universe")
     parser.add_argument("--retrain-models", action="store_true", help="Force retrain of the 4 structural swing-pivot ML models")
     parser.add_argument("--force", action="store_true", help="Force recalculation across all databases")
     parser.add_argument("--sync-tier1", action="store_true", help="Synchronize the 8789 app's Tier 1 EP focus watchlist immediately and exit")
     args = parser.parse_args()
-    use_full_bars = not args.active_only
+    use_full_bars = bool(args.full_bars) and not bool(args.active_only)
 
     if args.stop:
         success = stop_daemon()

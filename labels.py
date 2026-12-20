@@ -204,6 +204,11 @@ CURATED_THEME_ADDITIONS: dict[str, list[str]] = {
     "ALAB": ["Data Centers", "Semiconductors"],
 }
 
+# Manual 1-to-1 industry overrides (take precedence over Yahoo Finance classifications)
+INDUSTRY_OVERRIDES: dict[str, str] = {
+    "SN": "Household & Personal Products",
+}
+
 _SECTOR: dict[str, str] | None = None
 _SYMS_BY_SECTOR: dict[str, set[str]] | None = None
 _THEMES_BY_SYM: dict[str, list[str]] | None = None
@@ -337,6 +342,16 @@ def load() -> None:
     for sym, sec in broad_sector_fallbacks:
         if sym not in _SECTOR:
             _SECTOR[sym] = sec
+
+    # 6. Manual industry overrides (take precedence over Yahoo Finance classifications)
+    for raw_sym, target_ind in INDUSTRY_OVERRIDES.items():
+        sym = _key(raw_sym)
+        prev_ind = _SECTOR.get(sym)
+        if prev_ind and prev_ind != target_ind and prev_ind in _SYMS_BY_SECTOR:
+            _SYMS_BY_SECTOR[prev_ind].discard(sym)
+        _SECTOR[sym] = target_ind
+        _RAW_INDUSTRIES.add(target_ind)
+        _SYMS_BY_SECTOR.setdefault(target_ind, set()).add(sym)
 
     # Load curated stock themes strictly from themes.csv (excluding ETFs, money-market artifacts,
     # and noisy automated rows from ticker_group_membership.csv).
@@ -509,7 +524,7 @@ SPDR_INDUSTRY = {
             "scientific & technical", "communication equipment", "solar"],
     "XLC": ["internet content", "telecom", "entertainment", "gaming & multimedia",
             "advertising", "broadcasting", "publishing"],
-    "XLY": ["internet retail", "specialty retail", "auto", "restaurant", "apparel", "footwear",
+    "XLY": ["consumer cyclical", "internet retail", "specialty retail", "auto", "restaurant", "apparel", "footwear",
             "residential construction", "travel", "resorts", "lodging", "leisure", "gambling",
             "recreational", "furnishing", "department store", "home improvement", "luxury",
             "personal services", "textile", "packaging"],

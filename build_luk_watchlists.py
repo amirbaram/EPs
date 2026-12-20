@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 import datastore
 import labels
+import tv_export
 from luk import martin_luk_engine as luk_eng
 
 WATCHLIST_DIR = ROOT / "data" / "watchlists"
@@ -39,18 +40,10 @@ _EXCHANGE_MAP = None
 
 
 def get_exchange_map() -> dict[str, str]:
-    """Load symbol-to-exchange mapping from universe.csv."""
+    """Load symbol-to-TradingView-exchange mapping from universe.csv via tv_export."""
     global _EXCHANGE_MAP
     if _EXCHANGE_MAP is None:
-        uni_path = ROOT / "data" / "universe.csv"
-        if uni_path.exists():
-            try:
-                df_uni = pd.read_csv(uni_path)
-                _EXCHANGE_MAP = dict(zip(df_uni["symbol"].str.upper(), df_uni["exchange"]))
-            except Exception:
-                _EXCHANGE_MAP = {}
-        else:
-            _EXCHANGE_MAP = {}
+        _EXCHANGE_MAP = tv_export.get_exchange_map()
     return _EXCHANGE_MAP
 
 
@@ -74,8 +67,13 @@ def get_latest_market_date() -> str:
 
 def load_and_evaluate_symbol(symbol: str) -> dict | None:
     """Load symbol daily bars, calculate indicators, and evaluate setups."""
-    clean_sym = symbol.split(":")[-1].strip().upper()
+    clean_sym = tv_export.to_datastore_symbol(symbol)
     df = datastore.load_bars(clean_sym)
+    if df is None and "." in clean_sym:
+        hyphen_sym = clean_sym.replace(".", "-")
+        df = datastore.load_bars(hyphen_sym)
+        if df is not None:
+            clean_sym = hyphen_sym
     if df is None or len(df) < 50:
         return None
 
@@ -112,9 +110,8 @@ def load_and_evaluate_symbol(symbol: str) -> dict | None:
     themes_list = labels.themes(clean_sym) or []
     theme = ", ".join(themes_list[:2]) if themes_list else ""
 
-    exch_map = get_exchange_map()
-    exch = exch_map.get(clean_sym, "NASDAQ")
-    full_symbol = f"{exch}:{clean_sym}"
+    full_symbol = tv_export.format_tv_symbol(clean_sym)
+    exch = full_symbol.split(":")[0] if ":" in full_symbol else ""
 
     return {
         "symbol": clean_sym,
@@ -159,65 +156,47 @@ def write_watchlist_file(
     target_dir: Path | None = None,
 ):
     """Write list of symbols to a plain-text file suitable for TradingView import with exchange prefix and theme sections."""
-    exch_map = get_exchange_map()
     path = (target_dir or WATCHLIST_DIR) / filename
-
-    parsed_items = []
-    for it in items:
-        if isinstance(it, dict):
-            sym = str(it.get("symbol", "")).strip().upper()
-            th = str(it.get("theme", "")).strip()
-            sec = str(it.get("sector", "")).strip()
-        else:
-            sym = str(it).strip().upper()
-            if ":" in sym:
-                sym = sym.split(":")[-1].strip()
-            th_list = labels.themes(sym) or []
-            th = th_list[0] if th_list else ""
-            sec = labels.sector(sym) or "General"
-
-        if not sym:
-            continue
-
-        # Extract clean primary theme or sector fallback
-        primary_theme = th.split(",")[0].strip() if (th and th != "--") else (sec if (sec and sec != "Unassigned") else "General / Other")
-        exch = exch_map.get(sym, "NASDAQ")
-        full_sym = f"{exch}:{sym}"
-        parsed_items.append((sym, full_sym, primary_theme))
-
+    txt = tv_export.build_tv_watchlist_text(
+        items,
+        header_comment=header_comment,
+        group_by_theme=group_by_theme,
+    )
     with open(path, "w") as f:
-        if header_comment:
-            f.write(f"### {header_comment}\n")
-
-        if group_by_theme and parsed_items:
-            from collections import defaultdict
-            groups = defaultdict(list)
-            for sym, full_sym, p_theme in parsed_items:
-                groups[p_theme].append(full_sym)
-
-            # Sort themes: substantive themes first by size, General/Other last
-            sorted_themes = sorted(
-                groups.keys(),
-                key=lambda t: (1 if t.startswith("General") or t.startswith("Unassigned") else 0, -len(groups[t]), t)
-            )
-            for t_name in sorted_themes:
-                f.write(f"### {t_name}\n")
-                for fs in groups[t_name]:
-                    f.write(f"{fs}\n")
-        else:
-            for _, full_sym, _ in parsed_items:
-                f.write(f"{full_sym}\n")
+        f.write(txt)
 
 
-def run_luk_pipeline(max_symbols: int | None = None, target_dir: Path | None = None) -> dict:
+def is_excluded_instrument(symbol: str) -> bool:
+    """Return True for ETFs and crypto pairs so Luk lists contain individual stocks only."""
+    sym_u = tv_export.to_datastore_symbol(symbol)
+    if not sym_u:
+        return True
+    if sym_u.endswith("-USD"):
+        return True
+    if sym_u in tv_export.AMEX_ETFS or sym_u in tv_export.NASDAQ_ETFS:
+        return True
+    return bool(labels.is_etf(sym_u))
+
+
+def run_luk_pipeline(
+    max_symbols: int | None = None,
+    target_dir: Path | None = None,
+    lookback_sessions: int = luk_eng.DEFAULT_POOL_LOOKBACK_SESSIONS,
+    staging_lookback_sessions: int = luk_eng.DEFAULT_STAGING_LOOKBACK_SESSIONS,
+    max_pool_size: int = luk_eng.DEFAULT_MAX_POOL_SIZE,
+    reseed: bool = False,
+) -> dict:
     """Run full universe scan and export all Martin Luk watchlists."""
     t0 = time.time()
     labels.load()
     out_dir = target_dir or WATCHLIST_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     all_syms = datastore.list_symbols()
-    # Filter out futures or invalid ticker symbols
-    clean_syms = [s for s in all_syms if not s.endswith("=F") and not s.startswith("^") and "." not in s]
+    # Filter out futures, indices, dot-tickers, ETFs, and crypto pairs (individual stocks only)
+    clean_syms = [
+        s for s in all_syms
+        if not s.endswith("=F") and not s.startswith("^") and "." not in s and not is_excluded_instrument(s)
+    ]
     if max_symbols:
         clean_syms = clean_syms[:max_symbols]
 
@@ -240,28 +219,62 @@ def run_luk_pipeline(max_symbols: int | None = None, target_dir: Path | None = N
     weekly_leaders.sort(key=lambda r: (r["roc30"], r["dollar_vol_m"]), reverse=True)
 
     # ==========================================================================
-    # MARTIN LUK POOL MANAGEMENT & PRUNING LIFECYCLE
+    # MARTIN LUK POOL MANAGEMENT, AUTO-ROLL & ACCUMULATING STAGING
     # ==========================================================================
+    latest_mkt_date = get_latest_market_date() or time.strftime("%Y-%m-%d")
     pool_file = out_dir / "luk_momentum_pool.json"
     user_pruned_file = out_dir / "luk_user_pruned.json"
     user_pruned = set()
     if user_pruned_file.exists():
         try:
             with open(user_pruned_file, "r") as f:
-                user_pruned = set(json.load(f))
+                user_pruned = {str(s).strip().upper() for s in json.load(f)}
         except Exception:
             user_pruned = set()
 
-    pool = luk_eng.load_momentum_pool(pool_file)
+    pool = {} if reseed else luk_eng.load_momentum_pool(pool_file)
+    seeded_fresh = False
     if not pool:
-        print("[*] Seeding Martin Luk momentum pool from recent 20-session history...")
-        pool = luk_eng.seed_momentum_pool_from_history(clean_syms, datastore.load_bars, lookback_sessions=20)
+        print(f"[*] Chronologically replaying Martin Luk momentum pool across {lookback_sessions} sessions...")
+        spy_cal_df = datastore.load_bars("SPY")
+        trading_dates = (
+            [str(idx)[:10] for idx in spy_cal_df.index[-lookback_sessions:]]
+            if spy_cal_df is not None and not spy_cal_df.empty
+            else None
+        )
+        pool = luk_eng.seed_momentum_pool_from_history(
+            clean_syms,
+            datastore.load_bars,
+            lookback_sessions=lookback_sessions,
+            max_pool_size=max_pool_size,
+            latest_date=latest_mkt_date,
+            user_pruned=user_pruned,
+            trading_dates=trading_dates,
+            min_atr_pct=luk_eng.DEFAULT_MIN_ATR_PCT,
+        )
+        seeded_fresh = True
 
     # 1. Strip any symbols user previously explicitly pruned
     pool = {k: v for k, v in pool.items() if k not in user_pruned}
+    pre_roll_pool_syms = set(pool.keys())
 
-    # 2. Automated Baseline Pruning: Loss of Liquidity (< $30M), Loss of Volatility (< 1.8% ATR), or Buyout Pins
+    # 2. Auto-roll today's Potent & Weekly Leaders into the Curated Pool
     results_by_sym = {r["symbol"]: r for r in results}
+    liquidity_map = {r["symbol"]: r["dollar_vol_m"] for r in results}
+    potent_syms = [r["symbol"] for r in potent if r["symbol"] not in user_pruned]
+    leader_syms = [r["symbol"] for r in weekly_leaders if r["symbol"] not in user_pruned]
+    pool = luk_eng.update_momentum_pool(
+        existing_pool=pool,
+        potent_syms=potent_syms,
+        leader_syms=leader_syms,
+        current_date=latest_mkt_date,
+        max_inactive_sessions=lookback_sessions,
+        max_pool_size=max_pool_size,
+        user_pruned=user_pruned,
+        liquidity_map=liquidity_map,
+    )
+
+    # 3. Automated Baseline Pruning: Loss of Liquidity (< $100M), Buyout Pins, or Delisted
     auto_pruned = []
     clean_pool = {}
     for sym, meta in pool.items():
@@ -269,7 +282,7 @@ def run_luk_pipeline(max_symbols: int | None = None, target_dir: Path | None = N
         if not r:
             auto_pruned.append((sym, "DELISTED_OR_ILLIQUID"))
             continue
-        prune_why = luk_eng.check_automated_prune_reason(r)
+        prune_why = luk_eng.check_automated_prune_reason(r, min_atr_pct=luk_eng.DEFAULT_MIN_ATR_PCT)
         if prune_why:
             auto_pruned.append((sym, prune_why))
             continue
@@ -279,32 +292,53 @@ def run_luk_pipeline(max_symbols: int | None = None, target_dir: Path | None = N
         print(f"[*] Automated Pruning: removed {len(auto_pruned)} tickers ({', '.join([f'{s}:{w}' for s, w in auto_pruned[:5]])}...)")
     pool = clean_pool
 
-    # 3. Detect newly added scan discoveries for user review & staging
-    staging_new = []
-    for r in potent + weekly_leaders:
-        sym = r["symbol"]
-        if sym not in pool and sym not in user_pruned and not any(s["symbol"] == sym for s in staging_new):
-            staging_new.append({
-                "symbol": sym,
-                "close": r["close"],
-                "scan_type": "POTENT" if r["is_potent"] else "WEEKLY_LEADER",
-                "pct_change": r.get("pct_change", 0.0),
-                "roc30": r.get("roc30", 0.0),
-                "roc90": r.get("roc90", 0.0),
-                "atr_pct": r.get("atr_pct", 0.0),
-                "dollar_vol_m": r.get("dollar_vol_m", 0.0),
-                "bucket": r.get("bucket", "MEDIOCRE"),
-                "sector": r.get("sector", "Unassigned"),
-                "theme": r.get("theme", "--"),
-            })
-
+    # 4. Accumulate recent discoveries across `staging_lookback_sessions` for user review
     staging_file = out_dir / "luk_staging_new.json"
+    existing_staging = [] if reseed else luk_eng.load_staging_history(staging_file)
+    existing_staging_syms = {str(x.get("symbol", "")).strip().upper() for x in existing_staging}
+
+    new_discoveries = []
+    if seeded_fresh:
+        for sym, meta in pool.items():
+            if int(meta.get("days_inactive", 999)) < staging_lookback_sessions and sym in results_by_sym:
+                new_discoveries.append({
+                    "symbol": sym,
+                    "scan_type": meta.get("last_seen_reason", "POTENT"),
+                    "discovered_date": meta.get("first_added", latest_mkt_date),
+                    "last_seen_date": meta.get("last_seen_date", latest_mkt_date),
+                    "sessions_ago": int(meta.get("days_inactive", 0)),
+                })
+    else:
+        seen_disc = set()
+        for r in potent + weekly_leaders:
+            sym = r["symbol"]
+            if sym in seen_disc or sym in user_pruned:
+                continue
+            seen_disc.add(sym)
+            if sym not in pre_roll_pool_syms or sym in existing_staging_syms:
+                new_discoveries.append({
+                    "symbol": sym,
+                    "scan_type": "POTENT" if r["is_potent"] else "WEEKLY_LEADER",
+                    "discovered_date": latest_mkt_date,
+                    "last_seen_date": latest_mkt_date,
+                    "sessions_ago": 0,
+                })
+
+    staging_new = luk_eng.update_staging_history(
+        existing_staging=existing_staging,
+        new_discoveries=new_discoveries,
+        results_by_sym=results_by_sym,
+        current_date=latest_mkt_date,
+        user_pruned=user_pruned,
+        max_staging_sessions=staging_lookback_sessions,
+    )
+
     with open(staging_file, "w") as f:
         json.dump(_to_json_serializable(staging_new), f, indent=2)
 
     luk_eng.save_momentum_pool(pool, pool_file)
     pool_symbols = set(pool.keys())
-    print(f"[✓] Active Martin Luk Curated Universe: {len(pool_symbols)} tickers | Staging New: {len(staging_new)} tickers")
+    print(f"[✓] Active Martin Luk Curated Universe: {len(pool_symbols)} tickers | Recent Staging ({staging_lookback_sessions}d): {len(staging_new)} tickers")
 
     # 1. Curated Pool Classification (Martin Luk's Focused Universe)
     curated_results = [r for r in results if r["symbol"] in pool_symbols]
@@ -365,6 +399,8 @@ def run_luk_pipeline(max_symbols: int | None = None, target_dir: Path | None = N
         "symbols_scanned": len(clean_syms),
         "liquid_universe": len(results),
         "curated_pool_size": len(pool_symbols),
+        "pool_lookback_sessions": lookback_sessions,
+        "staging_lookback_sessions": staging_lookback_sessions,
         "staging_count": len(staging_new),
         "user_pruned_count": len(user_pruned),
         "market_regime": regime_all,
@@ -421,5 +457,30 @@ def run_luk_pipeline(max_symbols: int | None = None, target_dir: Path | None = N
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Martin Luk Watchlist Generator")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of symbols to scan for testing")
+    parser.add_argument(
+        "--lookback",
+        type=int,
+        default=luk_eng.DEFAULT_POOL_LOOKBACK_SESSIONS,
+        help="Sessions lookback for seeding and inactivity pruning (default: 60)",
+    )
+    parser.add_argument(
+        "--staging-sessions",
+        type=int,
+        default=luk_eng.DEFAULT_STAGING_LOOKBACK_SESSIONS,
+        help="Sessions to retain discoveries in staging (default: 10)",
+    )
+    parser.add_argument(
+        "--max-pool",
+        type=int,
+        default=luk_eng.DEFAULT_MAX_POOL_SIZE,
+        help="Maximum curated pool size (default: 350)",
+    )
+    parser.add_argument("--reseed", action="store_true", help="Force reseed of curated pool and staging from history")
     args = parser.parse_args()
-    run_luk_pipeline(max_symbols=args.limit)
+    run_luk_pipeline(
+        max_symbols=args.limit,
+        lookback_sessions=args.lookback,
+        staging_lookback_sessions=args.staging_sessions,
+        max_pool_size=args.max_pool,
+        reseed=args.reseed,
+    )

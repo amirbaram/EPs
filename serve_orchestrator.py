@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
-"""serve_orchestrator.py — Institutional EP Data Orchestrator & Auto-Updater Dashboard (Port 8784).
+"""serve_orchestrator.py — EP System Data Orchestrator (Port 8784).
 
-Provides a comprehensive visual Mission Control for all daily data retrieval pipelines,
-model verification, and background automation daemons:
-1. Live visual status & start/stop controls for the EOD Daily Updater Daemon.
-2. Complete health & freshness matrix across all 5 core databases:
+Provides a visual Mission Control for manual data retrieval pipelines and dashboard server management:
+1. Health & freshness matrix across the 4 core databases:
    - Tickers Daily Bars (data/bars/*.parquet)
    - Episodic Pivots (EP) Study & Strategy (ep_combined_study_scored.parquet)
    - Institutional Relative Strength (RS) Database (rs_history/*.parquet)
-   - Themes & Sector Performance Database (data/thematic_perf.parquet)
-   - ML Pivot Models & Dynamic Trailing Classifiers (data/models/*.pkl)
-   - Plus Qullamaggie Momentum (QM) Setups Database (qm_historical_setups.parquet)
-3. 1-Click Refresh actions:
-   - Run Full Pipeline (all databases + ML check + app reloads)
+   - Themes & Sector Performance Database (data/perf_history/groups.parquet)
+2. 1-Click Manual Refresh actions:
+   - Run Full Pipeline (Bars, RS, EP, Themes, Luk watchlists + app reloads)
    - Quick Sync Daily Bars Only
    - Individual database refresh triggers
-4. Ecosystem Server Health:
-   - Live status & hot-reload controls for all active servers (Ports 8780, 8782, 8783, 8785, 8786, 8787, 8789, 8790).
-5. Real-time streaming log console displaying `logs/daily_update.log`.
+3. Ecosystem Server Health:
+   - Live status, start/stop/restart, & hot-reload controls for active servers (8780, 8786, 8787, 8789, 8791-8799).
+4. Real-time streaming log console displaying `logs/daily_update.log`.
 """
 from __future__ import annotations
 
@@ -28,6 +24,7 @@ import logging
 import math
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -52,11 +49,12 @@ import daily_update
 import datastore
 import trading_calendar
 import update_rs_database
-import update_qm_database
 
 PORT = int(os.environ.get("PORT", 8784))
 LOG_FILE = ROOT / "logs" / "daily_update.log"
-PID_FILE = ROOT / "data" / "daily_updater.pid"
+LUK_LEADING_PATH = ROOT / "data" / "watchlists" / "luk_leading.txt"
+LUK_ALL_LEADING_PATH = ROOT / "data" / "watchlists" / "luk_all_leading.txt"
+VALID_JOB_TYPES = {"all", "bars", "rs", "ep", "themes", "reload_all"}
 
 app = Flask(__name__)
 
@@ -95,6 +93,29 @@ def add_cors_headers(response):
 _JOB_LOCK = threading.Lock()
 _ACTIVE_JOB: Optional[Dict[str, Any]] = None
 _ACTIVE_JOB_PROC: Optional[subprocess.Popen] = None
+
+_PROXY_ENV_KEYS = {
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "curl_ca_bundle",
+    "ssl_cert_file",
+    "requests_ca_bundle",
+    "aws_ca_bundle",
+    "git_ssl_cainfo",
+    "grpc_default_ssl_roots_file_path",
+    "node_extra_ca_certs",
+    "pip_cert",
+    "npm_config_cafile",
+}
+
+
+def _clean_subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Returns a copy of os.environ without proxy/cert env vars that can break local or yfinance requests."""
+    cleaned = {k: v for k, v in os.environ.items() if k.lower() not in _PROXY_ENV_KEYS}
+    if extra:
+        cleaned.update(extra)
+    return cleaned
 
 
 def _log_to_daily_update(msg: str) -> None:
@@ -135,7 +156,8 @@ def _execute_job_task(job_type: str, full_bars: bool = False, force: bool = Fals
             cmd = [
                 py_bin,
                 "-c",
-                f"import datastore, daily_update; datastore.update_daily(full={full_bars}); daily_update.reload_server(8789, 'Universal Watchlist Studio')",
+                f"import datastore, daily_update; datastore.update_daily(full={full_bars}); "
+                "[daily_update.reload_server(p, n) for p, n in daily_update.TARGET_SERVERS]",
             ]
 
         elif job_type == "rs":
@@ -156,9 +178,9 @@ def _execute_job_task(job_type: str, full_bars: bool = False, force: bool = Fals
                 "import scripts.update_ep_dataset as ep_updater, sim_optimized_ep_strategy, daily_update; "
                 "ep_updater.update_pipeline(skip_download=True, full_download=False, dry_run=False); "
                 "sim_optimized_ep_strategy.run_optimization(); "
-                "daily_update.reload_server(8782, 'Historical EP Review'); "
-                "daily_update.reload_server(8783, 'Live EP Tracker'); "
-                "daily_update.reload_server(8787, 'Optimized EP Strategy')",
+                "daily_update.reload_server(8786, 'Institutional RS Universe Explorer'); "
+                "daily_update.reload_server(8787, 'Optimized EP Strategy Explorer'); "
+                "daily_update.reload_server(8789, 'Universal Chart Viewer, Ratio Analyzer & Watchlist Studio')",
             ]
 
         elif job_type == "themes":
@@ -172,26 +194,10 @@ def _execute_job_task(job_type: str, full_bars: bool = False, force: bool = Fals
                 "cutoff = (dt.datetime.now() - dt.timedelta(days=45)).strftime('%Y-%m-%d'); "
                 "build_perf_history.build(since=cutoff); "
                 "thematic_engine.get_thematic_engine(force_rebuild=True); "
-                "daily_update.reload_server(8783, 'Live EP Tracker')",
-            ]
-
-        elif job_type == "qm":
-            with _JOB_LOCK:
-                if _ACTIVE_JOB:
-                    _ACTIVE_JOB["step"] = "Updating QM Setups & cross-referencing EPs..."
-            cmd = [py_bin, str(ROOT / "update_qm_database.py")]
-            if force:
-                cmd.append("--force")
-
-        elif job_type == "models":
-            with _JOB_LOCK:
-                if _ACTIVE_JOB:
-                    _ACTIVE_JOB["step"] = "Verifying / Retraining ML Pivot Models..."
-            cmd = [
-                py_bin,
-                "-c",
-                "import daily_update; daily_update.update_pivot_models_if_needed(force=True); "
-                "daily_update.reload_server(8789, 'Universal Watchlist Studio')",
+                "daily_update.reload_server(8786, 'Institutional RS Universe Explorer'); "
+                "daily_update.reload_server(8787, 'Optimized EP Strategy Explorer'); "
+                "daily_update.reload_server(8789, 'Universal Chart Viewer, Ratio Analyzer & Watchlist Studio'); "
+                "daily_update.reload_server(8796, 'Institutional Multi-Setup Viewer')",
             ]
 
         elif job_type == "reload_all":
@@ -211,6 +217,7 @@ def _execute_job_task(job_type: str, full_bars: bool = False, force: bool = Fals
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(ROOT),
+                    env=_clean_subprocess_env(),
                     stdout=out,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
@@ -246,33 +253,6 @@ APP_PORT_CONFIGS: Dict[int, Dict[str, Any]] = {
         "args": [],
         "env": {"PORT": "8780"},
     },
-    8782: {
-        "name": "Historical EP Review & Strategy Backtester",
-        "cwd": ROOT,
-        "script": "serve_ep.py",
-        "script_path": ROOT / "serve_ep.py",
-        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
-        "args": ["--port", "8782"],
-        "env": {},
-    },
-    8783: {
-        "name": "EP Live Follow-Through Tracker",
-        "cwd": ROOT,
-        "script": "serve_ep_tracker.py",
-        "script_path": ROOT / "serve_ep_tracker.py",
-        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
-        "args": ["--port", "8783"],
-        "env": {},
-    },
-    8785: {
-        "name": "QM Setup & EP Cross-Reference Explorer",
-        "cwd": ROOT,
-        "script": "serve_qm.py",
-        "script_path": ROOT / "serve_qm.py",
-        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
-        "args": ["--port", "8785"],
-        "env": {},
-    },
     8786: {
         "name": "Institutional RS Universe Explorer",
         "cwd": ROOT,
@@ -298,15 +278,6 @@ APP_PORT_CONFIGS: Dict[int, Dict[str, Any]] = {
         "script_path": ROOT / "serve_watchlist.py",
         "py_bin": str(ROOT / ".venv" / "bin" / "python"),
         "args": ["--port", "8789"],
-        "env": {},
-    },
-    8790: {
-        "name": "ML Pivot Ground-Truth Inspector & Training Data Explorer",
-        "cwd": ROOT,
-        "script": "serve_training_pivots.py",
-        "script_path": ROOT / "serve_training_pivots.py",
-        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
-        "args": ["--port", "8790"],
         "env": {},
     },
     8791: {
@@ -343,6 +314,51 @@ APP_PORT_CONFIGS: Dict[int, Dict[str, Any]] = {
         "script_path": ROOT / "serve_themes.py",
         "py_bin": str(ROOT / ".venv" / "bin" / "python"),
         "args": ["--port", "8794"],
+        "env": {},
+    },
+    8795: {
+        "name": "CFTC Commitments of Traders (COT) Dashboard & Interpreter",
+        "cwd": ROOT,
+        "script": "serve_cot.py",
+        "script_path": ROOT / "serve_cot.py",
+        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
+        "args": ["--port", "8795"],
+        "env": {},
+    },
+    8796: {
+        "name": "Institutional Multi-Setup Viewer (EP, QM, HTF, Flat Base)",
+        "cwd": ROOT,
+        "script": "serve_setups.py",
+        "script_path": ROOT / "serve_setups.py",
+        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
+        "args": ["--port", "8796"],
+        "env": {},
+    },
+    8797: {
+        "name": "Intraday & EOD High Volume Close (HVC) Long Studio",
+        "cwd": ROOT,
+        "script": "serve_hvc.py",
+        "script_path": ROOT / "serve_hvc.py",
+        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
+        "args": ["--port", "8797"],
+        "env": {},
+    },
+    8798: {
+        "name": "Bookmap Order-Flow, DOM & IBKR Execution Studio",
+        "cwd": ROOT,
+        "script": "serve_bookmap.py",
+        "script_path": ROOT / "serve_bookmap.py",
+        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
+        "args": ["--port", "8798"],
+        "env": {},
+    },
+    8799: {
+        "name": "Live Watchlist, Multi-TF Charts & DAS Execution Studio",
+        "cwd": ROOT,
+        "script": "serve_live_charts.py",
+        "script_path": ROOT / "serve_live_charts.py",
+        "py_bin": str(ROOT / ".venv" / "bin" / "python"),
+        "args": ["--port", "8799"],
         "env": {},
     },
 }
@@ -400,8 +416,7 @@ def start_app_server(port: int) -> Dict[str, Any]:
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = [cfg["py_bin"], str(script_path)] + cfg.get("args", [])
-    proc_env = dict(os.environ)
-    proc_env.update(cfg.get("env", {}))
+    proc_env = _clean_subprocess_env(cfg.get("env"))
 
     try:
         with open(log_file, "a", encoding="utf-8") as out:
@@ -522,8 +537,11 @@ def reload_app_server(port: int) -> Dict[str, Any]:
     return daily_update.reload_server(port, app_name)
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _get_ecosystem_servers_status() -> List[Dict[str, Any]]:
-    """Checks the live HTTP connectivity of all target dashboard servers."""
+    """Checks live connectivity of all target dashboard servers via lightweight TCP connect (no GET / churn)."""
     results = []
     for port, name in daily_update.TARGET_SERVERS:
         url = f"http://127.0.0.1:{port}"
@@ -532,11 +550,9 @@ def _get_ecosystem_servers_status() -> List[Dict[str, Any]]:
         pid = get_pid_on_port(port)
         try:
             t0 = time.time()
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                if resp.status in (200, 302):
-                    online = True
-                    latency_ms = round((time.time() - t0) * 1000, 1)
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.35):
+                online = True
+                latency_ms = round((time.time() - t0) * 1000, 1)
         except Exception:
             online = False
 
@@ -552,37 +568,12 @@ def _get_ecosystem_servers_status() -> List[Dict[str, Any]]:
 
 
 def _get_complete_system_telemetry() -> Dict[str, Any]:
-    """Compiles comprehensive status of daemon, databases, and servers."""
+    """Compiles comprehensive status of databases and servers."""
     tz = ZoneInfo("America/New_York")
     now_et = dt.datetime.now(tz)
     now_et_str = now_et.strftime("%Y-%m-%d %H:%M:%S ET")
 
-    # 1. Daemon Status
-    is_running, pid = daily_update.is_daemon_running()
-    target_time_str = "16:45"
-    next_run_dt = daily_update.get_next_run_time(target_time_str, now_et=now_et)
-    time_diff = next_run_dt - now_et
-    total_seconds = max(0, int(time_diff.total_seconds()))
-    days, rem = divmod(total_seconds, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, _ = divmod(rem, 60)
-    if days > 0:
-        countdown_str = f"{days}d {hours}h {minutes}m"
-    elif hours > 0:
-        countdown_str = f"{hours}h {minutes}m"
-    else:
-        countdown_str = f"{minutes}m"
-
-    daemon_info = {
-        "is_running": is_running,
-        "pid": pid,
-        "target_time": f"{target_time_str} ET",
-        "next_run_dt": next_run_dt.strftime("%A, %b %d, %Y at %H:%M ET"),
-        "countdown": countdown_str,
-        "seconds_until_run": total_seconds,
-    }
-
-    # 2. Dataset Timestamps
+    # 1. Dataset Timestamps
     ts = daily_update.get_dataset_timestamps()
 
     # Determine expected latest settled trading day
@@ -604,17 +595,17 @@ def _get_complete_system_telemetry() -> Dict[str, Any]:
     ep_latest = ts.get("ep_study_latest")
     ep_up_to_date = bool(ep_latest and ep_latest >= expected_eod)
 
-    qm_latest = ts.get("qm_setups_latest")
-    qm_up_to_date = bool(qm_latest and qm_latest >= expected_eod)
+    themes_latest = ts.get("themes_latest") or rs_latest
+    themes_up_to_date = bool(themes_latest and themes_latest >= expected_eod)
 
-    # 3. Active manual job
+    # 2. Active manual job
     with _JOB_LOCK:
         active_job = dict(_ACTIVE_JOB) if _ACTIVE_JOB else None
 
-    # 4. Connected Servers
+    # 3. Connected Servers
     servers = _get_ecosystem_servers_status()
 
-    # 5. Log file info
+    # 4. Log file info
     log_size_kb = round(LOG_FILE.stat().st_size / 1024, 1) if LOG_FILE.exists() else 0.0
     log_mtime = (
         dt.datetime.fromtimestamp(LOG_FILE.stat().st_mtime, tz=tz).strftime("%Y-%m-%d %H:%M:%S ET")
@@ -626,7 +617,6 @@ def _get_complete_system_telemetry() -> Dict[str, Any]:
         "status": "ok",
         "now_et": now_et_str,
         "expected_eod": expected_eod,
-        "daemon": daemon_info,
         "active_job": active_job,
         "databases": {
             "bars": {
@@ -655,27 +645,11 @@ def _get_complete_system_telemetry() -> Dict[str, Any]:
             },
             "themes": {
                 "name": "Themes & Sector Momentum Database",
-                "path": "data/thematic_perf.parquet",
-                "latest_date": rs_latest,
+                "path": "data/perf_history/groups.parquet",
+                "latest_date": themes_latest,
                 "expected_date": expected_eod,
-                "is_up_to_date": rs_up_to_date,
-                "details": "85 Themes & Sectors tracking relative rotation & leaders",
-            },
-            "models": {
-                "name": "ML Pivot Models & Dynamic Trailers",
-                "path": "data/models/*.pkl",
-                "latest_date": ts.get("pivot_models_latest"),
-                "expected_date": expected_eod,
-                "is_up_to_date": True,
-                "details": f"{ts.get('pivot_models_ready')} Models Ready (V3, V4, Major Reversals, Climax)",
-            },
-            "qm": {
-                "name": "QM Setups & EP Cross-References",
-                "path": "data/simulations/qm_historical_setups.parquet",
-                "latest_date": qm_latest,
-                "expected_date": expected_eod,
-                "is_up_to_date": qm_up_to_date,
-                "details": f"{ts.get('qm_setups_count', 0):,} setups mined",
+                "is_up_to_date": themes_up_to_date,
+                "details": "Themes & Sectors tracking relative rotation & leaders",
             },
         },
         "servers": servers,
@@ -700,47 +674,16 @@ def api_status():
     return jsonify(_get_complete_system_telemetry())
 
 
-@app.route("/api/daemon/start", methods=["POST"])
-def api_daemon_start():
-    running, pid = daily_update.is_daemon_running()
-    if running:
-        return jsonify({"status": "already_running", "pid": pid})
-
-    try:
-        py_bin = str(ROOT / ".venv" / "bin" / "python")
-        script = str(ROOT / "daily_update.py")
-        cmd = [py_bin, script, "--daemon", "--full-bars"]
-        
-        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as out:
-            p = subprocess.Popen(
-                cmd,
-                cwd=str(ROOT),
-                stdout=out,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        
-        # Give it a second to initialize PID file
-        time.sleep(1.0)
-        _log_to_daily_update(f"🚀 Started Daily Updater Daemon from Orchestrator (PID: {p.pid}).")
-        return jsonify({"status": "started", "pid": p.pid})
-    except Exception as e:
-        return jsonify({"status": "error", "error": str(e)}), 500
-
-
-@app.route("/api/daemon/stop", methods=["POST"])
-def api_daemon_stop():
-    success = daily_update.stop_daemon()
-    _log_to_daily_update("🛑 Daily Updater Daemon stopped via Orchestrator.")
-    return jsonify({"status": "stopped" if success else "failed"})
-
-
 @app.route("/api/run_pipeline", methods=["POST"])
 def api_run_pipeline():
     global _ACTIVE_JOB
     data = request.get_json(silent=True) or {}
-    job_type = str(data.get("job_type", "all"))
+    job_type = str(data.get("job_type", "all")).strip()
+    if job_type not in VALID_JOB_TYPES:
+        return jsonify({
+            "status": "error",
+            "error": f"Unsupported job_type '{job_type}'. Valid values: {sorted(VALID_JOB_TYPES)}",
+        }), 400
     full_bars = bool(data.get("full_bars", False))
     force = bool(data.get("force", False))
 
@@ -890,6 +833,153 @@ def api_logs():
         return jsonify({"status": "error", "error": str(e), "lines": []}), 500
 
 
+def build_strong_tv_combo(
+    min_dvol_m: float = 100.0,
+    min_adr_pct: float = 3.5,
+    group_by_theme: bool = True,
+) -> Tuple[List[Dict[str, Any]], str, Dict[str, Any]]:
+    """Combine Luk Leading (8792) + 8793 Bullish filtered by $Vol and ADR%."""
+    import custom_scanner_engine
+    import labels
+    import serve_themes
+    import tv_export
+
+    labels.load()
+    exch_map = tv_export.get_exchange_map()
+
+    # 1. Luk Leading (8792)
+    luk_syms: set[str] = set()
+    luk_path = LUK_LEADING_PATH if LUK_LEADING_PATH.exists() else LUK_ALL_LEADING_PATH
+    if luk_path.exists():
+        try:
+            for line in luk_path.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    luk_syms.add(s.split(":")[-1].strip().upper())
+        except Exception:
+            pass
+
+    # 2. Live universe lookup table for $Vol, ADR%, and RS score (filtering & sorting only)
+    rows_8794 = serve_themes._compute_leading_stocks_universe()
+    live_map: Dict[str, Dict[str, Any]] = {str(r["symbol"]).upper(): r for r in rows_8794 if r.get("symbol")}
+
+    # 3. Port 8793 Bullish tickers (Price > EMA20 > EMA50 or Super Ribbon)
+    cs_bull_syms: set[str] = set()
+    try:
+        cs_df: Optional[pd.DataFrame] = None
+        if custom_scanner_engine.SNAPSHOT_FILE.exists():
+            cs_df = pd.read_parquet(custom_scanner_engine.SNAPSHOT_FILE)
+        else:
+            cs_df = custom_scanner_engine.build_universe_snapshot(force_refresh=False)
+        if cs_df is not None and not cs_df.empty and "symbol" in cs_df.columns:
+            sym_s = cs_df["symbol"].dropna().astype(str).str.upper()
+            bull_mask = pd.Series(False, index=cs_df.index)
+            if "stack_bull_20_50" in cs_df.columns:
+                bull_mask |= cs_df["stack_bull_20_50"].fillna(False).astype(bool)
+            elif "ema20" in cs_df.columns and "ema50" in cs_df.columns:
+                bull_mask |= (cs_df["close"] > cs_df["ema20"]) & (cs_df["ema20"] > cs_df["ema50"])
+            if "stack_bull_full" in cs_df.columns:
+                bull_mask |= cs_df["stack_bull_full"].fillna(False).astype(bool)
+            cs_bull_syms = set(sym_s.loc[bull_mask])
+    except Exception:
+        pass
+
+    union_syms = luk_syms | cs_bull_syms
+    items: List[Dict[str, Any]] = []
+    for sym in sorted(union_syms):
+        m = live_map.get(sym)
+        if m is None:
+            m = serve_themes._get_live_bar_metrics(sym)
+        if not m:
+            continue
+        dv = m.get("dollar_vol_m")
+        adr = m.get("adr_pct")
+        if dv is None or adr is None:
+            continue
+        dv_val = float(dv)
+        adr_val = float(adr)
+        if dv_val <= float(min_dvol_m) or adr_val <= float(min_adr_pct):
+            continue
+
+        rs_val = m.get("rs_score")
+        if rs_val is None:
+            rs_val = serve_themes._get_rs_score(sym, m)
+
+        sources: List[str] = []
+        if sym in luk_syms:
+            sources.append("Luk Leading")
+        if sym in cs_bull_syms:
+            sources.append("8793 Bullish")
+
+        th_list = labels.themes(sym) or []
+        items.append({
+            "symbol": sym,
+            "tv_symbol": tv_export.format_tv_symbol(sym, exchange_map=exch_map),
+            "rs_score": int(rs_val) if rs_val is not None else None,
+            "dollar_vol_m": round(dv_val, 1),
+            "adr_pct": round(adr_val, 2),
+            "theme": th_list[0] if th_list else "",
+            "sector": labels.sector(sym) or "",
+            "sources": sources,
+        })
+
+    items.sort(key=lambda x: (-(x["rs_score"] if x["rs_score"] is not None else -1), -x["dollar_vol_m"], x["symbol"]))
+
+    as_of_date = time.strftime("%Y-%m-%d")
+    try:
+        spy_df = datastore.load_bars("SPY")
+        if spy_df is not None and not spy_df.empty:
+            as_of_date = str(spy_df.index[-1].date())
+    except Exception:
+        pass
+
+    header = (
+        f"Strong TV Combo ({len(items)} tickers | Luk Leading + 8793 Bullish "
+        f"| $Vol>${int(min_dvol_m)}M, ADR>{min_adr_pct}%)"
+    )
+    tv_text = tv_export.build_tv_watchlist_text(items, header_comment=header, group_by_theme=group_by_theme)
+    meta = {
+        "as_of_date": as_of_date,
+        "luk_leading_count": len(luk_syms),
+        "bullish_8793_count": len(cs_bull_syms),
+        "union_raw_count": len(union_syms),
+        "filtered_count": len(items),
+        "min_dvol_m": float(min_dvol_m),
+        "min_adr_pct": float(min_adr_pct),
+    }
+    return items, tv_text, meta
+
+
+@app.route("/api/export_strong_tv")
+def api_export_strong_tv():
+    """Exports Strong TradingView combo watchlist (Luk Leading + 8793 Bullish)."""
+    min_dvol_m = request.args.get("min_dvol_m", default=100.0, type=float)
+    min_adr_pct = request.args.get("min_adr_pct", default=3.5, type=float)
+    group_by_theme = request.args.get("group", "theme").strip().lower() != "flat"
+    out_fmt = request.args.get("format", "txt").strip().lower()
+
+    items, tv_text, meta = build_strong_tv_combo(
+        min_dvol_m=min_dvol_m,
+        min_adr_pct=min_adr_pct,
+        group_by_theme=group_by_theme,
+    )
+    if out_fmt == "json":
+        return jsonify({
+            "status": "ok",
+            "count": len(items),
+            "meta": meta,
+            "items": items,
+            "tv_text": tv_text,
+        })
+
+    filename = f"strong_tv_combo_{meta['as_of_date']}.txt"
+    return Response(
+        tv_text,
+        mimetype="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 # ==============================================================================
 # EMBEDDED DASHBOARD HTML & CLIENT-SIDE JS
 # ==============================================================================
@@ -898,7 +988,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>⚡ EP System Data Orchestrator & Auto-Updater Control Center</title>
+  <title>⚡ EP System Data Orchestrator</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='45' fill='%23090d16' stroke='%2306b6d4' stroke-width='6'/><path d='M30 65 L45 35 L58 48 L75 25' stroke='%23f59e0b' stroke-width='6' fill='none' stroke-linecap='round'/></svg>">
   <style>
@@ -1020,15 +1110,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .btn-secondary:hover:not(:disabled) {
       background: rgba(255, 255, 255, 0.1);
     }
-    /* Hero / Status Section */
-    .hero-grid {
-      display: grid;
-      grid-template-columns: 1.2fr 1fr;
-      gap: 20px;
-    }
-    @media (max-width: 900px) {
-      .hero-grid { grid-template-columns: 1fr; }
-    }
+    /* Pipeline Actions Card */
     .card {
       background: var(--card-bg);
       border: 1px solid var(--card-border);
@@ -1049,69 +1131,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       align-items: center;
       justify-content: space-between;
     }
-    /* Daemon Banner */
-    .daemon-banner {
-      display: flex;
-      align-items: center;
-      gap: 18px;
-      padding: 16px 20px;
-      border-radius: 12px;
-      background: rgba(0, 0, 0, 0.3);
-      border: 1px solid rgba(255, 255, 255, 0.05);
-    }
-    .status-bulb {
-      width: 22px;
-      height: 22px;
-      border-radius: 50%;
-      flex-shrink: 0;
-      position: relative;
-    }
-    .status-bulb.active {
-      background: #10b981;
-      box-shadow: 0 0 16px #10b981;
-      animation: pulse-green 2s infinite;
-    }
-    .status-bulb.stopped {
-      background: #ef4444;
-      box-shadow: 0 0 12px rgba(239, 68, 68, 0.4);
-    }
-    @keyframes pulse-green {
-      0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
-      70% { box-shadow: 0 0 0 12px rgba(16, 185, 129, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-    }
-    .daemon-info h2 {
-      font-size: 18px;
-      font-weight: 700;
-    }
-    .daemon-info p {
-      font-size: 13px;
-      color: var(--text-dim);
-      margin-top: 4px;
-    }
-    .metrics-row {
+    .pipeline-actions-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: 2fr 1fr 1fr;
       gap: 12px;
     }
-    .metric-box {
-      background: rgba(0, 0, 0, 0.25);
-      border: 1px solid rgba(255, 255, 255, 0.04);
-      border-radius: 10px;
-      padding: 12px 14px;
-    }
-    .metric-box .label {
-      font-size: 11px;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      font-weight: 600;
-    }
-    .metric-box .val {
-      font-size: 16px;
-      font-weight: 700;
-      color: var(--text-main);
-      margin-top: 4px;
-      font-feature-settings: "tnum";
+    @media (max-width: 900px) {
+      .pipeline-actions-grid { grid-template-columns: 1fr; }
     }
     /* Database Grid */
     .section-header {
@@ -1129,13 +1155,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .db-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 18px;
     }
     @media (max-width: 1100px) {
       .db-grid { grid-template-columns: repeat(2, 1fr); }
     }
-    @media (max-width: 700px) {
+    @media (max-width: 650px) {
       .db-grid { grid-template-columns: 1fr; }
     }
     .db-card {
@@ -1312,10 +1338,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="brand-icon">⚡</div>
         <div>
           <h1>EP System Data Orchestrator</h1>
-          <p>Automated EOD Pipeline, Freshness Telemetry & Server Control Center</p>
+          <p>Manual Data Pipeline, Freshness Telemetry &amp; App Control Center</p>
         </div>
       </div>
       <div class="header-actions">
+        <button id="btn_export_strong_tv" class="btn btn-green" onclick="exportStrongTvList()" title="Export TradingView .txt combo: Luk Leading (8792) + Bullish (8793), filtered by $Vol>$100M &amp; ADR>3.5%">⬇️ Export Strong TV List</button>
         <button class="btn btn-secondary" onclick="fetchStatus()">🔄 Refresh Status</button>
         <button class="btn btn-primary" onclick="triggerJob('all')">⚡ Run All Updates Now</button>
       </div>
@@ -1336,74 +1363,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- Hero Status Grid -->
-    <div class="hero-grid">
-      <!-- Daemon Automation Card -->
-      <div class="card">
-        <div class="card-title">
-          <span>Automated Daily Scheduler</span>
-          <span id="daemon_badge" class="badge badge-yellow">CHECKING</span>
-        </div>
-        <div class="daemon-banner">
-          <div id="daemon_bulb" class="status-bulb stopped"></div>
-          <div class="daemon-info">
-            <h2 id="daemon_heading">Auto-Updater Daemon</h2>
-            <p id="daemon_subheading">Checking process status...</p>
-          </div>
-        </div>
-        <div class="metrics-row">
-          <div class="metric-box">
-            <div class="label">Schedule Target</div>
-            <div class="val" id="metric_schedule">16:45 ET</div>
-          </div>
-          <div class="metric-box">
-            <div class="label">Next Auto Run</div>
-            <div class="val" id="metric_countdown">--</div>
-          </div>
-          <div class="metric-box">
-            <div class="label">Process ID</div>
-            <div class="val" id="metric_pid">--</div>
-          </div>
-        </div>
-        <div style="display: flex; gap: 10px; margin-top: auto;">
-          <button id="btn_start_daemon" class="btn btn-green" style="flex: 1;" onclick="startDaemon()">
-            ▶ Start Auto-Updater
-          </button>
-          <button id="btn_stop_daemon" class="btn btn-red" style="flex: 1;" onclick="stopDaemon()">
-            ⏹ Stop Daemon
-          </button>
-        </div>
+    <!-- Manual Pipeline Actions -->
+    <div class="card">
+      <div class="card-title">
+        <span>Manual Pipeline Actions</span>
+        <span class="badge badge-green">ON-DEMAND</span>
       </div>
-
-      <!-- Quick Execution & Global Controls -->
-      <div class="card">
-        <div class="card-title">
-          <span>Instant Pipeline Execution</span>
-          <span class="badge badge-green">READY</span>
-        </div>
-        <p style="font-size: 13px; color: var(--text-dim); line-height: 1.5;">
-          Trigger real-time synchronization across all institutional databases or targeted components. All updates run asynchronously with zero downtime and live streaming telemetry below.
-        </p>
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: auto;">
-          <button class="btn btn-primary" onclick="triggerJob('all')" style="grid-column: span 2;">
-            ⚡ Complete Daily Update (All 5 DBs + ML)
-          </button>
-          <button class="btn btn-secondary" onclick="triggerJob('bars')">
-            📊 Sync Daily Bars Only
-          </button>
-          <button class="btn btn-secondary" onclick="reloadAllServers()">
-            🔄 Reload All Running Apps
-          </button>
-          <button class="btn btn-secondary" onclick="startAllServers()" style="border-color: #059669; color: #34d399;">
-            ▶ Start All Offline Apps (8780-8790)
-          </button>
-          <button class="btn btn-red" onclick="stopAllServers()">
-            ⏹ Stop All Running Apps (8780-8790)
-          </button>
-          <button class="btn btn-red" onclick="stopSingleServer(8780)" style="grid-column: span 2; font-weight: 700; border-color: rgba(239, 68, 68, 0.5);" title="Instantly terminate the 8780 Scanner App process">
-            ⏹ Stop 8780 Scanner App
-          </button>
-        </div>
+      <p style="font-size: 13px; color: var(--text-dim); line-height: 1.5;">
+        Run manual synchronization across your core datasets (Daily Bars, RS, EP Study, Themes, and Luk Watchlists) with live streaming telemetry below.
+      </p>
+      <div class="pipeline-actions-grid">
+        <button class="btn btn-primary" onclick="triggerJob('all')">
+          ⚡ Run Daily Update (Active Universe — Bars, RS, EP, Themes, Luk)
+        </button>
+        <button class="btn btn-secondary" onclick="triggerJob('bars')">
+          📊 Sync Daily Bars Only
+        </button>
+        <button class="btn btn-secondary" onclick="reloadAllServers()">
+          🔄 Reload All Running Apps
+        </button>
       </div>
     </div>
 
@@ -1475,40 +1453,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function renderStatus(data) {
-      // 1. Daemon state
-      const d = data.daemon || {};
-      const isRunning = d.is_running;
-      const bulb = document.getElementById('daemon_bulb');
-      const badge = document.getElementById('daemon_badge');
-      const heading = document.getElementById('daemon_heading');
-      const subheading = document.getElementById('daemon_subheading');
-      const btnStart = document.getElementById('btn_start_daemon');
-      const btnStop = document.getElementById('btn_stop_daemon');
-
-      if (isRunning) {
-        bulb.className = 'status-bulb active';
-        badge.className = 'badge badge-green';
-        badge.textContent = 'ACTIVE (RUNNING)';
-        heading.textContent = 'Auto-Updater Active';
-        subheading.textContent = `Daemon PID: ${d.pid} | Automated daily run scheduled for ${d.next_run_dt}`;
-        btnStart.disabled = true;
-        btnStop.disabled = false;
-      } else {
-        bulb.className = 'status-bulb stopped';
-        badge.className = 'badge badge-red';
-        badge.textContent = 'STOPPED';
-        heading.textContent = 'Auto-Updater Stopped';
-        subheading.textContent = 'Daemon is offline. Click Start to resume scheduled daily retrieval at 16:45 ET.';
-        btnStart.disabled = false;
-        btnStop.disabled = true;
-      }
-
-      document.getElementById('metric_schedule').textContent = d.target_time || '16:45 ET';
-      document.getElementById('metric_countdown').textContent = isRunning ? (d.countdown || '--') : 'Paused';
-      document.getElementById('metric_pid').textContent = isRunning ? d.pid : 'None';
       document.getElementById('expected_eod_label').textContent = `Latest Expected Settled EOD: ${data.expected_eod}`;
 
-      // 2. Active Job Banner
+      // 1. Active Job Banner
       const job = data.active_job;
       const jobBanner = document.getElementById('job_banner');
       if (job) {
@@ -1604,28 +1551,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       sGrid.innerHTML = sHtml;
     }
 
-    async function startDaemon() {
-      try {
-        const res = await fetch('/api/daemon/start', { method: 'POST' });
-        const d = await res.json();
-        fetchStatus();
-        fetchLogs();
-      } catch (e) {
-        alert('Failed to start daemon: ' + e);
-      }
-    }
-
-    async function stopDaemon() {
-      if (!confirm('Are you sure you want to stop the Daily Updater Daemon? Scheduled 16:45 ET runs will be paused.')) return;
-      try {
-        const res = await fetch('/api/daemon/stop', { method: 'POST' });
-        fetchStatus();
-        fetchLogs();
-      } catch (e) {
-        alert('Failed to stop daemon: ' + e);
-      }
-    }
-
     async function triggerJob(jobType) {
       try {
         const res = await fetch('/api/run_pipeline', {
@@ -1706,7 +1631,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function stopAllServers() {
-      if (!confirm("Are you sure you want to stop all running dashboard applications (8780-8790)?")) return;
+      if (!confirm("Are you sure you want to stop all running dashboard applications?")) return;
       try {
         const res = await fetch('/api/stop_all_servers', { method: 'POST' });
         const d = await res.json();
@@ -1803,6 +1728,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function exportStrongTvList() {
+      const btn = document.getElementById('btn_export_strong_tv');
+      const origHtml = btn ? btn.innerHTML : '⬇️ Export Strong TV List';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '⏳ Exporting Strong TV...';
+      }
+      try {
+        const res = await fetch('/api/export_strong_tv?format=json');
+        const data = await res.json();
+        if (data.status !== 'ok') {
+          alert('Failed to export Strong TV list.');
+          if (btn) btn.innerHTML = origHtml;
+          return;
+        }
+        const dt = (data.meta && data.meta.as_of_date) ? data.meta.as_of_date : new Date().toISOString().slice(0, 10);
+        const blob = new Blob([data.tv_text || ''], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `strong_tv_combo_${dt}.txt`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        if (btn) {
+          btn.innerHTML = `✅ Exported ${data.count} Tickers`;
+          setTimeout(() => { btn.innerHTML = origHtml; }, 3000);
+        }
+      } catch (e) {
+        alert('Error exporting Strong TV list: ' + e);
+        if (btn) btn.innerHTML = origHtml;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     async function fetchLogs() {
       try {
         const res = await fetch('/api/logs?lines=120');
@@ -1821,23 +1783,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    // Auto-refresh loop
-    fetchStatus();
-    fetchLogs();
-    setInterval(fetchStatus, 3000);
-    setInterval(fetchLogs, 2500);
+    // Adaptive auto-refresh loop (slower when idle to avoid server churn)
+    async function scheduleStatusPoll() {
+      await fetchStatus();
+      setTimeout(scheduleStatusPoll, isJobActive ? 3000 : 10000);
+    }
+    async function scheduleLogsPoll() {
+      await fetchLogs();
+      setTimeout(scheduleLogsPoll, isJobActive ? 2500 : 15000);
+    }
+    scheduleStatusPoll();
+    scheduleLogsPoll();
   </script>
 </body>
 </html>
 """
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="EP Data Orchestrator & Auto-Updater Dashboard")
+    for _k in list(os.environ.keys()):
+        if _k.lower() in _PROXY_ENV_KEYS:
+            os.environ.pop(_k, None)
+
+    parser = argparse.ArgumentParser(description="EP System Data Orchestrator Dashboard")
     parser.add_argument("--port", type=int, default=PORT, help=f"HTTP port (default {PORT})")
     args = parser.parse_args()
 
     print("══════════════════════════════════════════════════════════════════════════════")
-    print(f"🚀 EP SYSTEM DATA ORCHESTRATOR & AUTO-UPDATER CONTROL CENTER")
+    print(f"🚀 EP SYSTEM DATA ORCHESTRATOR CONTROL CENTER")
     print(f"   URL: http://127.0.0.1:{args.port}")
     print("══════════════════════════════════════════════════════════════════════════════")
     app.run(host="127.0.0.1", port=args.port, debug=False)

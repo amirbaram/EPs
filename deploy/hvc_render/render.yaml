@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: eod-hvc-studio
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn serve_hvc:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120
+    healthCheckPath: /healthz
+    envVars:
+      - key: HVC_READ_ONLY
+        value: "1"
+      - key: HVC_UPLOAD_TOKEN
+        generateValue: true
+      - key: HVC_ACCESS_PASSWORD
+        sync: false

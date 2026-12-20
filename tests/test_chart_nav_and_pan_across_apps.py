@@ -23,6 +23,8 @@ class TestChartNavAndPanAcrossApps(unittest.TestCase):
             ROOT / "serve_luk.py",
             ROOT / "serve_custom_scanner.py",
             ROOT / "serve_themes.py",
+            ROOT / "serve_setups.py",
+            ROOT / "serve_hvc.py",
         ]
         if SCAN_REPORT.exists():
             apps.append(SCAN_REPORT)
@@ -43,7 +45,10 @@ class TestChartNavAndPanAcrossApps(unittest.TestCase):
             ROOT / "serve_watchlist.py",
             ROOT / "serve_training_pivots.py",
             ROOT / "serve_lbr.py",
+            ROOT / "serve_luk.py",
             ROOT / "serve_custom_scanner.py",
+            ROOT / "serve_setups.py",
+            ROOT / "serve_hvc.py",
         ]
         if SCAN_REPORT.exists():
             lwc_apps.append(SCAN_REPORT)
@@ -60,7 +65,10 @@ class TestChartNavAndPanAcrossApps(unittest.TestCase):
             ROOT / "serve_optimized_ep.py",
             ROOT / "serve_watchlist.py",
             ROOT / "serve_lbr.py",
+            ROOT / "serve_luk.py",
             ROOT / "serve_custom_scanner.py",
+            ROOT / "serve_setups.py",
+            ROOT / "serve_hvc.py",
         ]
         if SCAN_REPORT.exists():
             live_apps.append(SCAN_REPORT)

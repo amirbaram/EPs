@@ -28,6 +28,7 @@ from flask.json.provider import DefaultJSONProvider
 
 import build_rs_history
 import config
+import contraction_engine
 import datastore
 import ep_catalyst_enricher
 import indicators
@@ -110,6 +111,12 @@ def compute_universe_rs(force: bool = False) -> pd.DataFrame:
         try:
             print(f"Loading cached RS universe scores from {DATA_PATH}...")
             DF = pd.read_parquet(DATA_PATH)
+            if DF is not None and not DF.empty and "contraction_score" not in DF.columns:
+                DF = contraction_engine.enrich_dataframe_with_contraction(DF)
+                try:
+                    DF.to_parquet(DATA_PATH, index=False)
+                except Exception:
+                    pass
             print(f"Loaded {len(DF)} stocks with RS scores.")
             return DF
         except Exception as e:
@@ -295,6 +302,10 @@ def compute_universe_rs(force: bool = False) -> pd.DataFrame:
 
     DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
     df_to_save = df_active.drop(columns=["last_dt"])
+    try:
+        df_to_save = contraction_engine.enrich_dataframe_with_contraction(df_to_save, force_refresh=force)
+    except Exception as e:
+        print(f"Warning: contraction enrichment skipped ({e})")
     df_to_save.to_parquet(DATA_PATH)
     DF = df_to_save
     print(f"Saved {len(DF)} stocks with RS scores to {DATA_PATH} in {time.time()-t0:.2f}s.")
@@ -305,6 +316,11 @@ def get_df() -> pd.DataFrame:
     global DF
     if DF is None:
         DF = compute_universe_rs(force=False)
+    elif not DF.empty and "contraction_score" not in DF.columns:
+        try:
+            DF = contraction_engine.enrich_dataframe_with_contraction(DF)
+        except Exception:
+            pass
     return DF
 
 
@@ -443,12 +459,48 @@ def api_stocks():
     if search:
         q = q[q["symbol"].str.contains(search, na=False) | q["name"].str.upper().str.contains(search, na=False)]
 
+    # Contraction filters (safely no-op when absent on historical RS tables)
+    min_coil_raw = request.args.get("min_coil", "").strip()
+    if min_coil_raw and "contraction_score" in q.columns:
+        try:
+            q = q[q["contraction_score"].fillna(-1.0) >= float(min_coil_raw)]
+        except ValueError:
+            pass
+
+    coil_tier = request.args.get("coil_tier", "all").strip().lower()
+    if coil_tier and coil_tier != "all" and "contraction_score" in q.columns:
+        not_pinned = (
+            ~q["is_buyout_pin"].fillna(False).astype(bool)
+            if "is_buyout_pin" in q.columns
+            else pd.Series(True, index=q.index)
+        )
+        if coil_tier == "coil_a_plus":
+            q = q[not_pinned & (q["contraction_score"].fillna(-1.0) >= 80.0)]
+        elif coil_tier == "coiling_plus":
+            q = q[not_pinned & (q["contraction_score"].fillna(-1.0) >= 65.0)]
+        elif coil_tier == "tightening_plus":
+            q = q[not_pinned & (q["contraction_score"].fillna(-1.0) >= 50.0)]
+        elif coil_tier == "in_squeeze" and "squeeze_bars" in q.columns:
+            q = q[q["squeeze_bars"].fillna(0) > 0]
+        elif coil_tier == "exclude_pinned":
+            if "contraction_tier" in q.columns:
+                q = q[not_pinned & (q["contraction_tier"] != "Pinned")]
+            else:
+                q = q[not_pinned]
+
+    min_accum_raw = request.args.get("min_accum", "").strip()
+    if min_accum_raw and "accum_score" in q.columns:
+        try:
+            q = q[q["accum_score"].fillna(-1.0) >= float(min_accum_raw)]
+        except ValueError:
+            pass
+
     # Sorting
     sort_by = request.args.get("sort_by", "rs_score").strip()
     sort_dir = request.args.get("sort_dir", "desc").strip().lower()
     ascending = (sort_dir == "asc")
     if sort_by in q.columns:
-        q = q.sort_values(sort_by, ascending=ascending)
+        q = q.sort_values(sort_by, ascending=ascending, na_position="last")
     else:
         q = q.sort_values("rs_score", ascending=False)
 
@@ -476,10 +528,13 @@ def api_stocks():
     raw_stocks = q.head(1500).to_dict(orient="records")
     top_stocks = []
     for r in raw_stocks:
-        top_stocks.append({
+        row_obj = {
             k: (None if (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else v)
             for k, v in r.items()
-        })
+        }
+        for c_col in ("contraction_score", "contraction_tier", "squeeze_bars", "accum_score", "is_buyout_pin"):
+            row_obj.setdefault(c_col, None)
+        top_stocks.append(row_obj)
 
     active_date_str = target_date if is_historical else (
         str(df["last_date"].iloc[0]) if "last_date" in df.columns and not df.empty else (
@@ -769,6 +824,9 @@ def api_chart():
         except Exception:
             pass
 
+    contraction_payload = contraction_engine.compute_latest_contraction(df)
+    overlays_payload = contraction_engine.compute_chart_overlays(df, window=len(bars))
+
     return jsonify({
         "symbol": sym,
         "bars": bars,
@@ -786,6 +844,8 @@ def api_chart():
         "sector": sector_payload,
         "theme": theme_payload,
         "catalyst": catalyst_dossier,
+        "contraction": contraction_payload,
+        "overlays": overlays_payload,
         "target_date": target_date if is_historical else None,
         "is_historical": is_historical,
         "cut_chart": cut_chart,
@@ -1221,6 +1281,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <option value="all">All Themes</option>
     </select>
   </div>
+  <div class="filter-group">
+    <label>Coil:</label>
+    <select id="filter_coil" onchange="onFilterChange()">
+      <option value="all" selected>All Coils</option>
+      <option value="coil_a_plus">Coil A+ (≥80)</option>
+      <option value="coiling_plus">Coiling (≥65)</option>
+      <option value="tightening_plus">Tightening (≥50)</option>
+      <option value="in_squeeze">TTM Squeeze</option>
+      <option value="exclude_pinned">Exclude Pinned</option>
+    </select>
+    <input type="number" id="filter_min_coil" min="0" max="100" step="5" placeholder="Min" title="Min Contraction Score (0-100)" style="width:58px;" onchange="onFilterChange()">
+  </div>
+  <div class="filter-group">
+    <label>Accum:</label>
+    <input type="number" id="filter_min_accum" min="0" max="100" step="5" placeholder="Min Acc" title="Min Accumulation Score (0-100)" style="width:66px;" onchange="onFilterChange()">
+  </div>
   <div style="margin-left:auto; display:flex; align-items:center; gap:6px;">
     <button class="btn-filter-chip" onclick="openTradingViewExportModal()" title="Export top N symbols to TradingView Watchlist" style="background:#1e293b; color:#38bdf8; border-color:#0284c7; font-weight:600; padding:4px 10px; display:flex; align-items:center; gap:5px;">
       <span>📺</span> Export to TradingView
@@ -1240,6 +1316,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <th class="tl" onclick="changeSort('symbol')">Symbol</th>
           <th class="tl" onclick="changeSort('name')">Name</th>
           <th onclick="changeSort('rs_score')">RS</th>
+          <th onclick="changeSort('contraction_score')" title="Long-Horizon Contraction Score (0-100)">Coil</th>
+          <th onclick="changeSort('accum_score')" title="Institutional Accumulation Score (0-100)">Accum</th>
           <th onclick="changeSort('close')">Price</th>
           <th onclick="changeSort('ret_1d')">1D %</th>
           <th onclick="changeSort('ret_1w')">1W %</th>
@@ -1273,6 +1351,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <button class="btn-chart-enlarge" onclick="stepStock(-1)">◀ Prev</button>
           <button class="btn-chart-enlarge" onclick="stepStock(1)">Next ▶</button>
         </div>
+        <label class="btn-chart-enlarge" style="cursor:pointer;" title="Overlay BB(20,2σ) & KC(20,1.5 ATR20)"><input type="checkbox" id="cfg_bb_kc" onchange="updateVisibility()" style="accent-color:#22d3ee;"> BB/KC Squeeze</label>
+        <label class="btn-chart-enlarge" style="cursor:pointer;" title="Overlay causal 35-bar TrendLab OLS envelope"><input type="checkbox" id="cfg_ols_env" onchange="updateVisibility()" style="accent-color:#a855f7;"> OLS Envelope</label>
         <button id="btn_toggle_cut_chart" class="btn-chart-enlarge" onclick="toggleCutChart()" title="Toggle cutting chart at historical date (zero lookahead replay)">✂️ Full Chart</button>
         <button id="btn_chart_settings" class="btn-chart-enlarge" onclick="toggleSettingsPanel()">⚙️ Settings</button>
         <button id="btn_toggle_draw" class="btn-chart-enlarge" onclick="toggleDrawToolbar()">✏️ Tools</button>
@@ -1393,6 +1473,44 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="dossier-row">
           <span class="dossier-label">Trend Alignment:</span>
           <span class="dossier-val" id="dos_alignment">Stage 2 Bullish</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Card 1B: Volatility Contraction & Coiling -->
+    <div class="dossier-card" id="dos_contraction_card">
+      <div class="dossier-title">
+        <span>Volatility Contraction</span>
+        <span id="dos_coil_tier" class="badge" style="color:#94a3b8;">Loose</span>
+      </div>
+      <div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:2px;">
+        <span class="dossier-label">Coil Score (S_LH_Ridge):</span>
+        <span id="dos_coil_score" style="font-size:16px; font-weight:800; color:#cbd5e1; font-family:monospace;">—</span>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:4px;">
+        <div class="dossier-row">
+          <span class="dossier-label">BBW 6M Pct:</span>
+          <span class="dossier-val" id="dos_bbw_pct">—</span>
+        </div>
+        <div class="dossier-row">
+          <span class="dossier-label">VPR 1Y Pct (Yang-Zhang):</span>
+          <span class="dossier-val" id="dos_vpr_pct">—</span>
+        </div>
+        <div class="dossier-row">
+          <span class="dossier-label">TTM Squeeze Bars:</span>
+          <span class="dossier-val" id="dos_sqz_bars">—</span>
+        </div>
+        <div class="dossier-row">
+          <span class="dossier-label">Vol Dry-Up 60d Pct:</span>
+          <span class="dossier-val" id="dos_vol_pct">—</span>
+        </div>
+        <div class="dossier-row">
+          <span class="dossier-label">OLS Env Width Ratio:</span>
+          <span class="dossier-val" id="dos_ols_env">—</span>
+        </div>
+        <div class="dossier-row">
+          <span class="dossier-label">Accumulation Score:</span>
+          <span class="dossier-val" id="dos_accum_score">—</span>
         </div>
       </div>
     </div>
@@ -1659,6 +1777,12 @@ let ema10Series = null;
 let ema20Series = null;
 let sma50Series = null;
 let sma200Series = null;
+let bbUpperSeries = null;
+let bbLowerSeries = null;
+let kcUpperSeries = null;
+let kcLowerSeries = null;
+let olsUpperSeries = null;
+let olsLowerSeries = null;
 let rsLineSeries = null;
 let rsMaSeries = null;
 let larssonFastSeries = null;
@@ -1678,6 +1802,9 @@ function loadStocks() {
   const trend = document.getElementById('filter_trend').value;
   const sec = document.getElementById('filter_sector').value;
   const thm = document.getElementById('filter_theme').value;
+  const coilTier = document.getElementById('filter_coil')?.value || 'all';
+  const minCoil = document.getElementById('filter_min_coil')?.value || '';
+  const minAccum = document.getElementById('filter_min_accum')?.value || '';
 
   let url = `/api/stocks?universe_type=${encodeURIComponent(uType)}` +
     `&min_rs=${encodeURIComponent(selectedMinRS)}` +
@@ -1685,6 +1812,9 @@ function loadStocks() {
     `&trend=${encodeURIComponent(trend)}` +
     `&sector=${encodeURIComponent(sec)}` +
     `&theme=${encodeURIComponent(thm)}` +
+    `&coil_tier=${encodeURIComponent(coilTier)}` +
+    `&min_coil=${encodeURIComponent(minCoil)}` +
+    `&min_accum=${encodeURIComponent(minAccum)}` +
     `&search=${encodeURIComponent(search)}` +
     `&sort_by=${encodeURIComponent(currentSortBy)}` +
     `&sort_dir=${encodeURIComponent(currentSortDir)}`;
@@ -1765,11 +1895,31 @@ function renderTable() {
     const adrStr = (s.adr_pct != null) ? `${Number(s.adr_pct).toFixed(1)}%` : '-';
     const dvolStr = (s.dvol_m != null) ? `$${Number(s.dvol_m).toFixed(1)}M` : '-';
 
+    let coilHtml = '<span style="color:var(--muted);">—</span>';
+    if (s.contraction_tier === 'Pinned') {
+      coilHtml = '<span class="badge" style="color:#64748b; border-color:#334155;">Pinned</span>';
+    } else if (s.contraction_score != null) {
+      const sc = Math.round(Number(s.contraction_score));
+      const sqz = (s.squeeze_bars && s.squeeze_bars > 0) ? `·${s.squeeze_bars}b` : '';
+      const clr = sc >= 80 ? '#fbbf24' : (sc >= 65 ? '#22d3ee' : (sc >= 50 ? '#cbd5e1' : '#64748b'));
+      const bdr = sc >= 80 ? '#b45309' : (sc >= 65 ? '#0891b2' : '#334155');
+      coilHtml = `<span class="badge" style="color:${clr}; border-color:${bdr}; font-family:monospace;">${sc}${sqz}</span>`;
+    }
+
+    let accumHtml = '<span style="color:var(--muted);">—</span>';
+    if (s.accum_score != null) {
+      const acc = Math.round(Number(s.accum_score));
+      const aClr = acc >= 65 ? '#34d399' : (acc < 40 ? '#f87171' : 'var(--muted)');
+      accumHtml = `<span style="color:${aClr}; font-weight:${acc >= 65 ? '700' : '500'}; font-family:monospace;">${acc}</span>`;
+    }
+
     tr.innerHTML = `
       <td style="color:var(--muted);">${s.rank || (idx + 1)}</td>
       <td class="tl"><strong style="color:#fff;">${s.symbol}</strong></td>
       <td class="tl" style="max-width:140px; overflow:hidden; text-overflow:ellipsis;" title="${s.name || s.symbol}">${s.name || s.symbol}</td>
       <td><span class="${rsClass}">${s.rs_score != null ? s.rs_score : 50}</span></td>
+      <td>${coilHtml}</td>
+      <td>${accumHtml}</td>
       <td>${closeStr}</td>
       <td style="color:${d1Color};">${d1Str}</td>
       <td style="color:${w1Color};">${w1Str}</td>
@@ -1933,6 +2083,31 @@ function initChart() {
   sma50Series = chart.addLineSeries({ color: '#ef4444', lineWidth: 1.5, title: 'SMA50' });
   sma200Series = chart.addLineSeries({ color: '#64748b', lineWidth: 1.5, title: 'SMA200' });
 
+  bbUpperSeries = chart.addLineSeries({
+    color: '#22d3ee', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  bbLowerSeries = chart.addLineSeries({
+    color: '#22d3ee', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  kcUpperSeries = chart.addLineSeries({
+    color: '#fb923c', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  kcLowerSeries = chart.addLineSeries({
+    color: '#fb923c', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  olsUpperSeries = chart.addLineSeries({
+    color: '#a855f7', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  olsLowerSeries = chart.addLineSeries({
+    color: '#a855f7', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+
   chart.subscribeCrosshairMove(param => {
     const hud = document.getElementById('chart_hud');
     if (!param.time || !param.seriesPrices || !param.seriesPrices.get(candleSeries)) {
@@ -1997,6 +2172,14 @@ function renderChart(data) {
   ema20Series.setData(data.ema20);
   sma50Series.setData(data.sma50);
   sma200Series.setData(data.sma200);
+
+  const ov = data.overlays || {};
+  if (bbUpperSeries) bbUpperSeries.setData(ov.bb_upper || []);
+  if (bbLowerSeries) bbLowerSeries.setData(ov.bb_lower || []);
+  if (kcUpperSeries) kcUpperSeries.setData(ov.kc_upper || []);
+  if (kcLowerSeries) kcLowerSeries.setData(ov.kc_lower || []);
+  if (olsUpperSeries) olsUpperSeries.setData(ov.ols_upper || []);
+  if (olsLowerSeries) olsLowerSeries.setData(ov.ols_lower || []);
 
   if (data.rs_line && data.rs_line.length > 0) {
     rsLineSeries.setData(data.rs_line.map(x => ({ time: x.time, value: x.value })));
@@ -2228,6 +2411,36 @@ function renderDossier(data) {
   } else {
     epCard.style.display = 'none';
   }
+
+  // Volatility Contraction Dossier Card
+  const co = data.contraction || {};
+  const tierEl = document.getElementById('dos_coil_tier');
+  const scoreEl = document.getElementById('dos_coil_score');
+  if (tierEl && scoreEl) {
+    const tier = co.contraction_tier || 'Loose';
+    tierEl.textContent = tier;
+    if (tier === 'Pinned') {
+      tierEl.style.color = '#64748b';
+      scoreEl.textContent = '0.0 (Pinned)';
+      scoreEl.style.color = '#64748b';
+    } else if (co.contraction_score != null) {
+      const sc = Number(co.contraction_score);
+      const clr = sc >= 80 ? '#fbbf24' : (sc >= 65 ? '#22d3ee' : (sc >= 50 ? '#cbd5e1' : '#94a3b8'));
+      tierEl.style.color = clr;
+      scoreEl.textContent = `${sc.toFixed(1)} / 100`;
+      scoreEl.style.color = clr;
+    } else {
+      tierEl.style.color = '#94a3b8';
+      scoreEl.textContent = '—';
+      scoreEl.style.color = '#94a3b8';
+    }
+    document.getElementById('dos_bbw_pct').textContent = co.bbw_pct_125 != null ? `${Number(co.bbw_pct_125).toFixed(1)}%` : '—';
+    document.getElementById('dos_vpr_pct').textContent = co.vpr_252 != null ? `${Number(co.vpr_252).toFixed(1)}%` : '—';
+    document.getElementById('dos_sqz_bars').textContent = co.squeeze_bars != null ? (co.squeeze_bars > 0 ? `${co.squeeze_bars} bars (${co.squeeze_ratio ?? ''})` : '0 (No Squeeze)') : '—';
+    document.getElementById('dos_vol_pct').textContent = co.vol_pct_60 != null ? `${Number(co.vol_pct_60).toFixed(1)}%` : '—';
+    document.getElementById('dos_ols_env').textContent = co.ols_env_ratio != null ? `${Number(co.ols_env_ratio).toFixed(2)}x` : '—';
+    document.getElementById('dos_accum_score').textContent = co.accum_score != null ? `${Number(co.accum_score).toFixed(1)} / 100` : '—';
+  }
 }
 
 // Larsson Ribbon Render
@@ -2285,6 +2498,16 @@ function updateVisibility() {
   const showRS = document.getElementById('cfg_rs_line').checked;
   rsLineSeries.applyOptions({ visible: showRS });
   rsMaSeries.applyOptions({ visible: showRS });
+
+  const showBbKc = Boolean(document.getElementById('cfg_bb_kc')?.checked);
+  if (bbUpperSeries) bbUpperSeries.applyOptions({ visible: showBbKc });
+  if (bbLowerSeries) bbLowerSeries.applyOptions({ visible: showBbKc });
+  if (kcUpperSeries) kcUpperSeries.applyOptions({ visible: showBbKc });
+  if (kcLowerSeries) kcLowerSeries.applyOptions({ visible: showBbKc });
+
+  const showOls = Boolean(document.getElementById('cfg_ols_env')?.checked);
+  if (olsUpperSeries) olsUpperSeries.applyOptions({ visible: showOls });
+  if (olsLowerSeries) olsLowerSeries.applyOptions({ visible: showOls });
 
   volumeSeries.applyOptions({ visible: document.getElementById('cfg_volume').checked });
   volMa20Series.applyOptions({ visible: document.getElementById('cfg_volume').checked });

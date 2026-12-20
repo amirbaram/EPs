@@ -27,6 +27,7 @@ Read:  import build_perf_history as bph; bph.load_groups("2025-10-01"); bph.load
 from __future__ import annotations
 
 import argparse
+import gc
 import time
 from pathlib import Path
 
@@ -108,12 +109,16 @@ def compute_groups(wide: dict[str, pd.DataFrame], sector: dict[str, str],
     return g.sort_values(["date", "kind", "name"]).reset_index(drop=True)
 
 
-def _load_closes(start: str) -> dict[str, pd.Series]:
+def _load_closes(start: str, min_date: pd.Timestamp | None = None) -> dict[str, pd.Series]:
     closes = {}
     for sym in datastore.list_symbols():
         d = datastore.load_bars(sym)
         if d is None or not len(d):
             continue
+        if min_date is not None:
+            d = d.loc[d.index >= min_date]
+            if not len(d):
+                continue
         closes[sym] = d["close"].astype(float)
     return closes
 
@@ -121,10 +126,23 @@ def _load_closes(start: str) -> dict[str, pd.Series]:
 def build(since: str | None = None, start: str = START_DEFAULT) -> None:
     t0 = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    cut = pd.Timestamp(since) if since else None
+    gpath = OUT_DIR / "groups.parquet"
+    incremental = cut is not None and gpath.exists()
+
     print("loading bars ...", flush=True)
-    closes = _load_closes(start)
-    spy = closes["SPY"]
-    dates = spy.index[spy.index >= pd.Timestamp(start)]
+    if incremental:
+        load_from = min(
+            pd.Timestamp(year=cut.year - 1, month=12, day=1),
+            cut - pd.Timedelta(days=140),
+        )
+        closes = _load_closes(start, min_date=load_from)
+        spy = closes["SPY"]
+        dates = spy.index[spy.index >= cut]
+    else:
+        closes = _load_closes(start)
+        spy = closes["SPY"]
+        dates = spy.index[spy.index >= pd.Timestamp(start)]
     print(f"  {len(closes)} symbols, {len(dates)} sessions {dates[0].date()} -> {dates[-1].date()} "
           f"({time.time()-t0:.0f}s)", flush=True)
 
@@ -139,9 +157,7 @@ def build(since: str | None = None, start: str = START_DEFAULT) -> None:
     groups = compute_groups(wide, sector, themes)
     print(f"  {len(groups)} group-days ({time.time()-t0:.0f}s)", flush=True)
 
-    cut = pd.Timestamp(since) if since else None
-    gpath = OUT_DIR / "groups.parquet"
-    if cut is not None and gpath.exists():
+    if incremental:
         old = pd.read_parquet(gpath)
         groups = pd.concat([old[old["date"] < cut], groups[groups["date"] >= cut]], ignore_index=True)
         groups = groups.sort_values(["date", "kind", "name"]).reset_index(drop=True)
@@ -159,6 +175,8 @@ def build(since: str | None = None, start: str = START_DEFAULT) -> None:
             old = pd.read_parquet(p)
             part = pd.concat([old[old["date"] < cut], part[part["date"] >= cut]], ignore_index=True)
         part.sort_values(["date", "symbol"]).to_parquet(p, index=False, row_group_size=200_000)
+    del wide, long, closes
+    gc.collect()
     print(f"wrote {OUT_DIR} in {time.time()-t0:.0f}s", flush=True)
 
 

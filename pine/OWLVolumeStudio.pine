@@ -1,0 +1,444 @@
+//@version=6
+// =============================================================================
+// OWL Volume Studio (PP / VDU / HVE-HVY-HVQ + Intraday Projection)
+// Based on Gil Morales & Chris Kacher's OWL Methodology and EPs RVOL curves.
+//
+// Features:
+//   - Separate-pane Volume Histogram (overlay=false)
+//   - Color Priority:
+//       1. Blue       : 10-Day Pocket Pivot (PP)
+//       2. Light Blue : 5-Day Pocket Pivot (5D PP)
+//       3. Yellow     : VooDoo / Volume Dry-Up (VDU, default <= -35% vs 50d avg)
+//       4. Red        : Down Day Volume > 50d Avg
+//       5. Green      : Up Day Volume > 50d Avg
+//       6. Grey       : All other volume bars
+//   - HVE (Highest Volume Ever), HVY (Highest Volume Year), HVQ (Highest Volume Quarter)
+//   - Intraday Developing Daily Bar Projection (Live + Bar Replay):
+//       * Automatic live vs. 5m-intrabar Replay clock detection
+//       * Stock-specific Time-Matched 5m RTH vs 1D/RTH share with optional
+//         gap-day front-load adjustment (GAP_FRACS / BO_FRACS) & pre-market preservation
+//       * Single RTH-only (session.regular) tuple LTF request
+//       * Calibrated U-Curve & Gap-Day fallback + Linear Pace / Raw modes
+//       * Translucent projected ghost bar + live ~HVE/~HVY/~HVQ tag
+//   - Compact Info Table: Live/Replay RVOL (projected intraday on 1D chart), 9:30->Now/HH:MM RVOL, & Avg $ Volume/Day
+// =============================================================================
+indicator(
+  title="OWL Volume Studio (PP / VDU / HVE-HVY-HVQ)",
+  shorttitle="OWL Vol",
+  overlay=false,
+  format=format.volume,
+  max_labels_count=500,
+  max_bars_back=500
+)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpCore = "1. Volume & OWL Signal Rules"
+volLen             = input.int(50,    "Avg Volume Lookback (Days)", minval=5, group=grpCore)
+dollarVolLen       = input.int(50,    "Avg $ Volume Lookback (Days)", minval=5, group=grpCore)
+vduBelowAvgPct     = input.float(35.0, "VDU Cutoff (% Below 50d Avg)", minval=5.0, maxval=95.0, step=1.0, group=grpCore,
+  tooltip="Gil Morales theoretical minimum is 35% below 50d avg volume (i.e. <= 0.65x RVOL). Practical sweet spot is 40%-65% below.")
+ppRequireUpperHalf = input.bool(false, "Pocket Pivot Requires Upper-Half Close", group=grpCore,
+  tooltip="Off = pure volume+up-close coloring (HGSI style). On = requires close in upper 50% of daily range.")
+showAvgLine        = input.bool(true,  "Show 50d Avg Volume Line", group=grpCore)
+showVduLine        = input.bool(false, "Show VDU Threshold Line", group=grpCore)
+
+grpIntraday = "2. Intraday Developing Daily Estimation"
+estMode       = input.string("Time-Matched (5m Stock)", "Intraday Projection Mode",
+  options=["Time-Matched (5m Stock)", "U-Curve (Calibrated)", "Linear Pace", "Off (Raw Volume)"], group=grpIntraday,
+  tooltip="Time-Matched (5m Stock) pulls a single RTH-only 5m tuple request and projects total 1D volume via todayRthVol / (histTodSum / hist1dSum), eliminating both pre-market over-projection and dark-pool/post-market under-projection. Falls back to U-Curve if <5 sessions of 5m data are available.")
+minSessFrac   = input.float(0.05, "Early-Session Fraction Floor", minval=0.01, maxval=0.50, step=0.01, group=grpIntraday,
+  tooltip="Clamps expected session volume fraction near the open (default 5%) to prevent extreme opening-minute RVOL spikes.")
+gapAdjustTM   = input.bool(true, "Gap-Day Front-Load Adjustment (Time-Matched)", group=grpIntraday,
+  tooltip="When |open gap| >= Gap-Day Threshold, scales Time-Matched expected session share by the empirical Gap/Normal front-load ratio (GAP_FRACS / BO_FRACS) and preserves already-banked pre-market volume. Keeps 9:30->Now raw while preventing EOD RVOL over-projection on EP/gap days.")
+gapThreshPct  = input.float(4.0, "Gap-Day Threshold (%)", minval=1.0, maxval=25.0, step=0.5, group=grpIntraday,
+  tooltip="Minimum |open - prevClose| / prevClose % to trigger gap-day front-loading adjustment in both Time-Matched and U-Curve modes.")
+showProjGhost = input.bool(true,  "Show Translucent Projected Volume Ghost Bar", group=grpIntraday)
+
+grpHV = "3. High Volume Milestones (HVE / HVY / HVQ)"
+showHVLabels = input.bool(true, "Show HVE / HVY / HVQ Labels", group=grpHV)
+hvqLen       = input.int(63,    "HVQ Lookback (Quarter Bars)", minval=10, group=grpHV)
+hvyLen       = input.int(252,   "HVY Lookback (Year Bars)", minval=20, group=grpHV)
+hveMinBars   = input.int(20,    "Min History Bars Before HVE", minval=5, group=grpHV)
+
+grpColors = "4. Colors"
+colPP10 = input.color(#2962FF, "10-Day Pocket Pivot", group=grpColors)
+colPP5  = input.color(#4FC3F7, "5-Day Pocket Pivot", group=grpColors)
+colVDU  = input.color(#FFD600, "VDU (Volume Dry-Up)", group=grpColors)
+colDnHi = input.color(#F23645, "Down Day > 50d Avg", group=grpColors)
+colUpHi = input.color(#089981, "Up Day > 50d Avg", group=grpColors)
+colGrey = input.color(#787B86, "Other / Normal Volume", group=grpColors)
+colAvg  = input.color(#FF9800, "50d Avg Volume Line", group=grpColors)
+
+grpTbl = "5. Info Table"
+showTable     = input.bool(true,        "Show Info Table", group=grpTbl)
+tablePosStr   = input.string("Top Right", "Table Position",
+  options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=grpTbl)
+showSignalRow = input.bool(true,        "Show Signal / HV Tag Row", group=grpTbl)
+
+// ── Calibrated Intraday Volume Curves (ET RTH 09:30–16:00 = 390 min) ─────────
+var array<float> CURVE_MINS = array.from(0.0, 15.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0, 270.0, 300.0, 330.0, 360.0, 375.0, 390.0)
+var array<float> BO_FRACS   = array.from(0.0, 0.089, 0.133, 0.215, 0.286, 0.351, 0.410, 0.464, 0.515, 0.567, 0.618, 0.670, 0.728, 0.800, 0.849, 1.0)
+var array<float> GAP_FRACS  = array.from(0.0, 0.110, 0.190, 0.300, 0.380, 0.450, 0.510, 0.560, 0.610, 0.660, 0.710, 0.760, 0.800, 0.860, 0.910, 1.0)
+
+f_interpCurve(float mins, array<float> fracs) =>
+    float out = 1.0
+    if mins <= 0.0
+        out := 0.0
+    else if mins >= 390.0
+        out := 1.0
+    else
+        int n = array.size(CURVE_MINS)
+        for i = 0 to n - 2
+            float m0 = array.get(CURVE_MINS, i)
+            float m1 = array.get(CURVE_MINS, i + 1)
+            if mins >= m0 and mins <= m1
+                float f0 = array.get(fracs, i)
+                float f1 = array.get(fracs, i + 1)
+                float w = m1 > m0 ? (mins - m0) / (m1 - m0) : 0.0
+                out := f0 + w * (f1 - f0)
+                break
+    out
+
+f_gapFrontLoadMult(float minsFromOpen) =>
+    float boF = f_interpCurve(minsFromOpen, BO_FRACS)
+    float gpF = f_interpCurve(minsFromOpen, GAP_FRACS)
+    boF > 0.0 ? math.max(1.0, gpF / boF) : 1.0
+
+f_fmtEtMin(float totalMin) =>
+    string out = "Now"
+    if not na(totalMin)
+        int tm = int(math.floor(totalMin))
+        int h  = int(math.floor(tm / 60.0))
+        int m  = tm % 60
+        out := str.tostring(h) + ":" + (m < 10 ? "0" : "") + str.tostring(m)
+    out
+
+f_sessionFraction(string mode, bool isDeveloping, float gapPctVal, float gapThresh, float fracFloor, float nowMinEt) =>
+    float frac = 1.0
+    bool active = false
+    if mode != "Off (Raw Volume)" and isDeveloping
+        if syminfo.type == "crypto"
+            // Crypto 24/7 daily bars roll at 00:00 UTC (1440 minutes); live unconfirmed day only
+            bool isSameUtcDay = year(timenow, "UTC") == year(time, "UTC") and month(timenow, "UTC") == month(time, "UTC") and dayofmonth(timenow, "UTC") == dayofmonth(time, "UTC")
+            float minsUtc = hour(timenow, "UTC") * 60.0 + minute(timenow, "UTC") + second(timenow, "UTC") / 60.0
+            if not barstate.isconfirmed and isSameUtcDay and minsUtc > 0.0 and minsUtc < 1440.0
+                active := true
+                frac := math.max(fracFloor, minsUtc / 1440.0)
+        else if not na(nowMinEt)
+            float minsFromOpen = nowMinEt - 570.0
+            if minsFromOpen > 0.0 and minsFromOpen < 390.0
+                active := true
+                if mode == "Linear Pace"
+                    frac := math.max(fracFloor, minsFromOpen / 390.0)
+                else
+                    float boF = f_interpCurve(minsFromOpen, BO_FRACS)
+                    float gpF = f_interpCurve(minsFromOpen, GAP_FRACS)
+                    float rawF = math.abs(gapPctVal) >= gapThresh ? math.max(boF, gpF) : boF
+                    frac := math.max(fracFloor, rawF)
+    [frac, active]
+
+// ── Helper Functions ─────────────────────────────────────────────────────────
+f_maxDownVol(int lookback) =>
+    float mx = 0.0
+    for i = 1 to lookback
+        if not na(close[i]) and not na(close[i + 1]) and close[i] < close[i + 1]
+            if not na(volume[i]) and volume[i] > mx
+                mx := volume[i]
+    mx
+
+f_fmtDollar(float val) =>
+    string s = "N/A"
+    if not na(val)
+        float av = math.abs(val)
+        if av >= 1e9
+            s := "$" + str.tostring(val / 1e9, "#.##") + "B"
+        else if av >= 1e6
+            s := "$" + str.tostring(val / 1e6, "#.##") + "M"
+        else if av >= 1e3
+            s := "$" + str.tostring(val / 1e3, "#.#") + "K"
+        else
+            s := "$" + str.tostring(val, "#")
+    s
+
+f_tablePos(string posStr) =>
+    switch posStr
+        "Top Left"     => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left"  => position.bottom_left
+        => position.top_right
+
+// ── Unconditional Series Calculations (Pine v6 Safe) ─────────────────────────
+float volAvgSeries    = ta.sma(volume, volLen)
+float dollarVolSeries = ta.sma(close * volume, dollarVolLen)
+float prevQtrMax      = ta.highest(volume, hvqLen)[1]
+float prevYearMax     = ta.highest(volume, hvyLen)[1]
+float maxDown10       = f_maxDownVol(10)
+float maxDown5        = f_maxDownVol(5)
+
+// Single 5m tuple request matching chart ticker (all loops filter RTH 09:30-16:00 ET; skipped on non-daily/crypto/Off)
+array<int>   ltTimes = na
+array<float> ltVols  = na
+if timeframe.isdaily and estMode != "Off (Raw Volume)" and syminfo.type != "crypto"
+    [tArr, vArr] = request.security_lower_tf(syminfo.tickerid, "5", [time, volume])
+    ltTimes := tArr
+    ltVols  := vArr
+
+// Confirmed-bar running state (prevents intraday ticks from mutating historical baselines)
+var float cumConfirmedVol = 0.0
+var int   confirmedBars   = 0
+var float histMaxVol      = na
+
+float ipoVolAvg      = confirmedBars >= 5 ? cumConfirmedVol / confirmedBars : na
+float volAvg50Ref    = not na(volAvgSeries[1]) ? volAvgSeries[1] : ipoVolAvg
+float prevAllMax     = histMaxVol
+
+// ── Effective Volume (Actual on Historical Bars, Projected on Developing/Replay Daily) ─
+float gapPct   = not na(close[1]) and close[1] > 0 ? (open - close[1]) / close[1] * 100.0 : 0.0
+bool  isGapDay = math.abs(gapPct) >= gapThreshPct
+
+// Check if the current last bar is a live unconfirmed RTH bar
+bool  isSameNyDay = year(timenow, "America/New_York") == year(time, "America/New_York") and month(timenow, "America/New_York") == month(time, "America/New_York") and dayofmonth(timenow, "America/New_York") == dayofmonth(time, "America/New_York")
+int   wallDow     = dayofweek(timenow, "America/New_York")
+bool  wallWkday   = wallDow != dayofweek.saturday and wallDow != dayofweek.sunday
+float wallMinEt   = hour(timenow, "America/New_York") * 60.0 + minute(timenow, "America/New_York") + second(timenow, "America/New_York") / 60.0
+bool  wallInRth   = wallWkday and wallMinEt > 570.0 and wallMinEt < 960.0
+bool  isLiveBar   = timeframe.isdaily and barstate.islast and not barstate.isconfirmed and isSameNyDay and wallInRth
+
+// Scan today's 5m RTH intrabars; on non-live last bars (incl. 1D Replay where isconfirmed=true and
+// LTF returns the full day's 5m bars), cap at volume * 1.005 to detect partial Replay bars & timestamp
+float todayRthVol     = 0.0
+int   lastRthMin      = na
+float replayInterpMin = na
+bool  truncatedByVol  = false
+if timeframe.isdaily and barstate.islast and estMode != "Off (Raw Volume)" and syminfo.type != "crypto" and not na(ltTimes) and not na(ltVols)
+    int nToday = math.min(array.size(ltTimes), array.size(ltVols))
+    if nToday > 0
+        for j = 0 to nToday - 1
+            int   bt = array.get(ltTimes, j)
+            float v  = array.get(ltVols, j)
+            int   m  = hour(bt, "America/New_York") * 60 + minute(bt, "America/New_York")
+            if m >= 570 and m < 960 and not na(v)
+                if not isLiveBar
+                    if todayRthVol > 0.0 and (todayRthVol + v > volume * 1.005)
+                        float rem   = math.max(0.0, volume - todayRthVol)
+                        float partW = v > 0.0 ? math.min(1.0, rem / v) : 0.0
+                        if partW > 0.05
+                            todayRthVol     += rem
+                            replayInterpMin := float(m) + 5.0 * partW
+                        else
+                            replayInterpMin := not na(lastRthMin) ? float(lastRthMin) + 5.0 : float(m)
+                        truncatedByVol := true
+                        break
+                    else if todayRthVol == 0.0 and v > volume * 1.005 and volume > 0.0
+                        float partW     = math.min(1.0, volume / v)
+                        todayRthVol     := volume
+                        lastRthMin      := m
+                        replayInterpMin := float(m) + 5.0 * partW
+                        truncatedByVol  := true
+                        break
+                todayRthVol += v
+                lastRthMin  := m
+
+// Developing daily bar includes live unconfirmed bars AND partial 1D Replay bars (isconfirmed=true)
+bool isLiveDeveloping  = timeframe.isdaily and barstate.islast and not barstate.isconfirmed
+bool isReplayPartial   = timeframe.isdaily and barstate.islast and barstate.isconfirmed and syminfo.type != "crypto" and truncatedByVol and not na(replayInterpMin) and replayInterpMin > 570.0 and replayInterpMin < 955.0
+bool isDevelopingDaily = isLiveDeveloping or isReplayPartial
+
+// Resolve effective ET clock: live wall-clock when bar is today & synced, else Replay 5m intrabar clock
+float effNowMin        = na
+bool  usingReplayClock = false
+if isDevelopingDaily and estMode != "Off (Raw Volume)" and syminfo.type != "crypto"
+    if isLiveBar and (na(lastRthMin) or (wallMinEt >= float(lastRthMin) - 1.0 and wallMinEt <= float(lastRthMin) + 30.0))
+        effNowMin := wallMinEt
+    else if truncatedByVol and not na(replayInterpMin)
+        effNowMin        := math.min(960.0, replayInterpMin)
+        usingReplayClock := true
+    else if isLiveDeveloping and not na(lastRthMin)
+        effNowMin        := math.min(960.0, float(lastRthMin) + 5.0)
+        usingReplayClock := true
+
+// Avg $ Volume/Day uses settled prior-bar SMA on developing/replay daily bar so partial day doesn't skew it
+float ipoDollarAvg     = not na(ipoVolAvg) and not na(close[1]) ? ipoVolAvg * close[1] : na
+float settledDollarVol = not na(dollarVolSeries[1]) ? dollarVolSeries[1] : ipoDollarAvg
+float avgDollarVol     = isDevelopingDaily ? settledDollarVol : (not na(dollarVolSeries) ? dollarVolSeries : settledDollarVol)
+
+[curveFrac, curveActive] = f_sessionFraction(estMode == "Time-Matched (5m Stock)" ? "U-Curve (Calibrated)" : estMode, isDevelopingDaily, gapPct, gapThreshPct, minSessFrac, effNowMin)
+
+float sessFrac        = curveFrac
+bool  isEstimating    = curveActive
+bool  usedTimeMatched = false
+bool  usedGapAdj      = false
+float effVol          = volume
+float rvolTod         = na
+
+if curveActive
+    // Extended/pre-market volume already completed on the 1D bar (never scaled up in RTH-based projections)
+    float todayExtVol = todayRthVol > 0.0 ? math.max(0.0, volume - todayRthVol) : 0.0
+
+    if estMode == "Time-Matched (5m Stock)" and syminfo.type != "crypto" and todayRthVol > 0.0 and not na(effNowMin)
+        float curNowMin = effNowMin
+        if curNowMin > 570.0 and curNowMin < 960.0
+            float histTodSum     = 0.0
+            float histRthFullSum = 0.0
+            float hist1dSum      = 0.0
+            int   validDays      = 0
+            int   maxLook        = math.min(volLen, math.min(490, bar_index))
+            if maxLook >= 1
+                for i = 1 to maxLook
+                    float        day1d = volume[i]
+                    array<int>   pastT = ltTimes[i]
+                    array<float> pastV = ltVols[i]
+                    if not na(day1d) and day1d > 0.0 and not na(pastT) and not na(pastV)
+                        int nBars = math.min(array.size(pastT), array.size(pastV))
+                        if nBars > 0
+                            bool  dayHasRth  = false
+                            float dayTod     = 0.0
+                            float dayRthFull = 0.0
+                            for k = 0 to nBars - 1
+                                int bt = array.get(pastT, k)
+                                int bm = hour(bt, "America/New_York") * 60 + minute(bt, "America/New_York")
+                                if bm >= 570 and bm < 960
+                                    dayHasRth := true
+                                    float bv = array.get(pastV, k)
+                                    if not na(bv)
+                                        dayRthFull += bv
+                                        if bm < curNowMin
+                                            float w = curNowMin >= (bm + 5.0) ? 1.0 : (curNowMin - bm) / 5.0
+                                            dayTod += bv * math.max(0.0, math.min(1.0, w))
+                            if dayHasRth and dayRthFull > 0.0
+                                hist1dSum      += day1d
+                                histRthFullSum += dayRthFull
+                                histTodSum     += dayTod
+                                validDays      += 1
+            if validDays >= 5 and hist1dSum > 0.0 and histRthFullSum > 0.0 and histTodSum > 0.0
+                float minsFromOpen = curNowMin - 570.0
+                float gapMult      = (gapAdjustTM and isGapDay) ? f_gapFrontLoadMult(minsFromOpen) : 1.0
+                float fracOfRth    = math.max(minSessFrac, math.min(1.0, (histTodSum / histRthFullSum) * gapMult))
+                float rthTo1dRatio = histRthFullSum / hist1dSum
+                float fracOf1D     = math.min(1.0, fracOfRth * rthTo1dRatio)
+                float avgHistTod   = histTodSum / validDays
+                float projFrom1D   = fracOf1D > 0.0 ? todayRthVol / fracOf1D : volume
+                float projFromRth  = todayExtVol + todayRthVol / fracOfRth
+                sessFrac        := fracOfRth
+                effVol          := math.max(volume, math.max(projFrom1D, projFromRth))
+                rvolTod         := avgHistTod > 0.0 ? todayRthVol / avgHistTod : na
+                usedTimeMatched := true
+                usedGapAdj      := gapMult > 1.0
+
+    if not usedTimeMatched
+        if syminfo.type != "crypto" and todayRthVol > 0.0 and sessFrac > 0.0
+            effVol := math.max(volume, todayExtVol + todayRthVol / sessFrac)
+        else if sessFrac > 0.0
+            effVol := math.max(volume, volume / sessFrac)
+
+float rvol = not na(volAvg50Ref) and volAvg50Ref > 0 ? effVol / volAvg50Ref : na
+
+// ── Signal Classification & Color Priority ───────────────────────────────────
+float barRange   = high - low
+float closePos   = barRange > 0 ? (close - low) / barRange : 0.5
+bool  ppCloseOk  = not ppRequireUpperHalf or closePos >= 0.5
+bool  isUpDay    = not na(close[1]) and close > close[1]
+bool  isDownDay  = not na(close[1]) and close < close[1]
+
+bool isPP10      = isUpDay and ppCloseOk and maxDown10 > 0 and effVol > maxDown10
+bool isPP5       = isUpDay and ppCloseOk and maxDown5  > 0 and effVol > maxDown5
+bool isVDU       = not na(volAvg50Ref) and volAvg50Ref > 0 and effVol <= volAvg50Ref * (1.0 - vduBelowAvgPct / 100.0)
+bool isDnAbove50 = isDownDay and not na(volAvg50Ref) and volAvg50Ref > 0 and effVol > volAvg50Ref
+bool isUpAbove50 = isUpDay   and not na(volAvg50Ref) and volAvg50Ref > 0 and effVol > volAvg50Ref
+
+color barColor = isPP10      ? colPP10 :
+                 isPP5       ? colPP5  :
+                 isVDU       ? colVDU  :
+                 isDnAbove50 ? colDnHi :
+                 isUpAbove50 ? colUpHi :
+                 colGrey
+
+string sigName = isPP10      ? "10D PP"  :
+                 isPP5       ? "5D PP"   :
+                 isVDU       ? "VDU"     :
+                 isDnAbove50 ? ">50d DN" :
+                 isUpAbove50 ? ">50d UP" :
+                 "Normal"
+
+// ── HVE / HVY / HVQ Detection ────────────────────────────────────────────────
+bool isHVE = not na(prevAllMax) and bar_index >= hveMinBars and effVol > prevAllMax
+bool isHVY = not isHVE and not na(prevYearMax) and effVol > prevYearMax
+bool isHVQ = not isHVE and not isHVY and not na(prevQtrMax) and effVol > prevQtrMax
+
+string hvTag = isHVE ? "HVE" : isHVY ? "HVY" : isHVQ ? "HVQ" : ""
+
+// ── Plotting ─────────────────────────────────────────────────────────────────
+// 1. Translucent projected ghost column behind solid actual volume on developing daily bar
+float projGhostVal = showProjGhost and isEstimating and effVol > volume ? effVol : na
+plot(projGhostVal, title="Projected Intraday Volume (Est)", style=plot.style_columns,
+  color=color.new(barColor, 72))
+
+// 2. Solid actual volume column
+plot(volume, title="Volume", style=plot.style_columns, color=barColor)
+
+// 3. Reference lines (50d avg & optional -35% VDU line)
+plot(showAvgLine ? volAvg50Ref : na, title="50d Avg Volume", color=colAvg, linewidth=1)
+plot(showVduLine and not na(volAvg50Ref) ? volAvg50Ref * (1.0 - vduBelowAvgPct / 100.0) : na,
+  title="VDU Threshold", color=color.new(colVDU, 45), linewidth=1, style=plot.style_line)
+
+// ── HVE / HVY / HVQ Labels ───────────────────────────────────────────────────
+var label liveHvLabel = na
+if not na(liveHvLabel)
+    label.delete(liveHvLabel)
+    liveHvLabel := na
+
+if showHVLabels and hvTag != ""
+    color lblBg = isHVE ? #D500F9 : isHVY ? #2962FF : #00BFA5
+    string lblTxt = isEstimating ? "~" + hvTag : hvTag
+    if barstate.isconfirmed and not isEstimating
+        label.new(bar_index, effVol, lblTxt, style=label.style_label_down,
+          color=color.new(lblBg, 15), textcolor=color.white, size=size.tiny)
+    else if barstate.islast
+        liveHvLabel := label.new(bar_index, effVol, lblTxt, style=label.style_label_down,
+          color=color.new(lblBg, 35), textcolor=color.white, size=size.tiny)
+
+// ── Commit Confirmed Bar State ───────────────────────────────────────────────
+if barstate.isconfirmed
+    cumConfirmedVol += nz(volume)
+    confirmedBars   += 1
+    histMaxVol      := na(histMaxVol) ? volume : math.max(histMaxVol, volume)
+
+// ── Info Table (RVOL & Avg $ Volume/Day) ─────────────────────────────────────
+var table infoTbl = table.new(f_tablePos(tablePosStr), 2, showSignalRow ? 4 : 3,
+  bgcolor=color.new(#131722, 12), border_color=color.new(#363A45, 25),
+  border_width=1, frame_color=color.new(#363A45, 10), frame_width=1)
+
+if showTable and barstate.islast
+    bool   gapModeActive = usedGapAdj or (not usedTimeMatched and estMode != "Linear Pace" and isGapDay)
+    string estTag        = (usingReplayClock ? "rep " : "est ") + (gapModeActive ? "gap " : "") + str.tostring(sessFrac * 100.0, "#") + "%"
+    string rvolStr       = na(rvol) ? "N/A" : str.tostring(rvol, "#.##") + "x" + (isEstimating ? " (" + estTag + ")" : "")
+    color  rvolCol       = na(rvol) ? color.silver :
+      rvol >= 1.5 ? #089981 : rvol >= 1.0 ? color.white : isVDU ? colVDU : color.silver
+
+    table.cell(infoTbl, 0, 0, "RVOL", text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    table.cell(infoTbl, 1, 0, rvolStr, text_color=rvolCol, text_size=size.small, text_halign=text.align_right)
+
+    string todLbl = usingReplayClock and isEstimating ? "9:30→" + f_fmtEtMin(effNowMin) : "9:30→Now"
+    string todStr = usedTimeMatched and not na(rvolTod) ? str.tostring(rvolTod, "#.##") + "x" :
+      isEstimating ? "Curve" : "Settled"
+    color todCol = usedTimeMatched and not na(rvolTod) ?
+      (rvolTod >= 1.5 ? #089981 : rvolTod >= 1.0 ? color.white : rvolTod <= (1.0 - vduBelowAvgPct / 100.0) ? colVDU : color.silver) :
+      color.gray
+    table.cell(infoTbl, 0, 1, todLbl, text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    table.cell(infoTbl, 1, 1, todStr, text_color=todCol, text_size=size.small, text_halign=text.align_right)
+
+    table.cell(infoTbl, 0, 2, "Avg $ Vol", text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+    table.cell(infoTbl, 1, 2, f_fmtDollar(avgDollarVol), text_color=color.white, text_size=size.small, text_halign=text.align_right)
+
+    if showSignalRow
+        string badge = hvTag != "" ? sigName + " | " + (isEstimating ? "~" + hvTag : hvTag) : sigName
+        table.cell(infoTbl, 0, 3, "Bar", text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+        table.cell(infoTbl, 1, 3, badge, text_color=barColor, text_size=size.small, text_halign=text.align_right)
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+alertcondition(isPP10, "10-Day Pocket Pivot", "{{ticker}}: 10-Day Pocket Pivot volume signal")
+alertcondition(isPP5 and not isPP10, "5-Day Pocket Pivot", "{{ticker}}: 5-Day Pocket Pivot volume signal")
+alertcondition(isVDU, "VDU (Volume Dry-Up)", "{{ticker}}: VooDoo (VDU) dry-up volume signal")
+alertcondition(isHVE, "HVE (Highest Volume Ever)", "{{ticker}}: Highest Volume Ever (HVE)")
+alertcondition(isHVY, "HVY (Highest Volume Year)", "{{ticker}}: Highest Volume Year (HVY)")
+alertcondition(isHVQ, "HVQ (Highest Volume Quarter)", "{{ticker}}: Highest Volume Quarter (HVQ)")

@@ -30,6 +30,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+import drendel_gaps
+
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Compute moving averages, ATRs, dollar volumes, and momentum metrics."""
@@ -147,6 +149,7 @@ def classify_bucket(row: pd.Series) -> str:
         (not has_150 or ((ema50 >= 0.98 * ema150) and c > ema150)) and
         (not has_200 or c > sma200) and
         (ema50_s5 >= -0.05) and
+        (atr_pct >= 2.0) and
         (dist_h60 <= 22.0)
     )
 
@@ -155,7 +158,8 @@ def classify_bucket(row: pd.Series) -> str:
         (c < ema50) and
         (not has_150 or (ema50 < ema150 and c < ema150)) and
         (not has_200 or c < sma200) and
-        (ema50_s5 <= 0.05)
+        (ema50_s5 <= 0.05) and
+        (atr_pct >= 2.0)
     )
 
     if is_lead:
@@ -167,43 +171,58 @@ def classify_bucket(row: pd.Series) -> str:
 
 
 def check_potent_scan(row: pd.Series, min_dollar_vol: float = 100_000_000.0) -> bool:
-    """Daily Potent Scan: Aligned 1:1 with TradingView's Potent Screener preset.
+    """Daily Potent Scan: Martin Luk big-mover criteria for explosive daily leaders.
 
     Filters:
       1. Price >= $5.00
-      2. 1-Day Turnover (Price * Volume) >= $100M (or 20D Median Dollar Vol >= $50M)
+      2. 1-Day Turnover (Price * Volume) >= $100M (or 20D Median Dollar Vol >= $100M)
       3. Price > EMA 21
-      4. Single-day Price Change % >= +4.0% (or ATR % >= 3.5%)
-      5. Directional move (filters out flat opens)
+      4. Volatility (ATR %) >= 3.5%
+      5. Single-day Price Change % >= +6.0% (big up-move on the day)
+      6. Close Position in daily range >= 0.50 (bullish finish, rejects fade traps)
+      7. Relative Volume (RVOL vs 20D avg) >= 1.25x
     """
     c = float(row.get("close", 0.0) or 0.0)
     if c < 5.0:
         return False
 
-    # Check 1-day turnover and 20D median (strict >$100M requirement)
+    # Check 1-day turnover and 20D median (strict >= $100M requirement)
     day_turnover = float(row.get("dollar_volume", 0.0) or 0.0)
     med_dv = float(row.get("med_dollar_vol20", 0.0) or 0.0)
     if day_turnover < min_dollar_vol and med_dv < min_dollar_vol:
         return False
 
-    # Must be above daily 21 EMA (TradingView standard)
+    # Must be above daily 21 EMA
     ema21 = float(row.get("ema21", 0.0) or 0.0)
     if ema21 > 0 and c <= ema21:
         return False
 
     pct_chg = float(row.get("pct_change", 0.0) or 0.0)
     atr_pct = float(row.get("atr_pct", 0.0) or 0.0)
-    rng = float(row.get("bar_range", 0.0) or 0.0)
-    atr = float(row.get("atr14", 0.0) or 0.0)
+    c_pos = float(row.get("close_pos", 0.5) if row.get("close_pos") is not None else 0.5)
+    rvol = float(row.get("rvol20", 1.0) or 1.0)
 
-    # Explosive move: >= +4.0% gain OR high range expansion (>= 1.4x ATR)
-    is_explosive = (pct_chg >= 4.0) or (atr > 0 and rng >= 1.4 * atr) or (atr_pct >= 3.5 and pct_chg >= 2.5)
+    if math.isnan(pct_chg) or math.isnan(atr_pct) or math.isnan(c_pos) or math.isnan(rvol):
+        return False
 
-    return bool(is_explosive)
+    return bool(
+        (atr_pct >= 3.5) and
+        (pct_chg >= 6.0) and
+        (c_pos >= 0.50) and
+        (rvol >= 1.25)
+    )
 
 
 def check_weekly_leader_scan(row: pd.Series, min_dollar_vol: float = 100_000_000.0) -> bool:
-    """Weekly Performance / Leader Scan: High multi-timeframe relative strength."""
+    """Weekend 1M / 3M Leader Scan: High-beta multi-timeframe relative strength leaders.
+
+    Filters:
+      1. Price >= $10.00 and 20D Median Dollar Vol >= $100M
+      2. ATR % >= 2.5% (filters out slow utilities, staples, and flatlines)
+      3. 30D ROC >= +25.0% OR 90D ROC >= +40.0%
+      4. Price > EMA 50 and EMA 50 >= 0.98 * EMA 150
+      5. Within 20% of 60-day high
+    """
     c = float(row.get("close", 0.0) or 0.0)
     if c < 10.0:
         return False
@@ -212,14 +231,17 @@ def check_weekly_leader_scan(row: pd.Series, min_dollar_vol: float = 100_000_000
     if med_dv < min_dollar_vol:
         return False
 
+    atr_pct = float(row.get("atr_pct", 0.0) or 0.0)
+    if math.isnan(atr_pct) or atr_pct < 2.5:
+        return False
+
     roc30 = float(row.get("roc30", 0.0) or 0.0)
     roc90 = float(row.get("roc90", 0.0) or 0.0)
     ema50 = float(row.get("ema50", 0.0) or 0.0)
     ema150 = float(row.get("ema150", 0.0) or 0.0)
     dist_h60 = float(row.get("dist_high60", 100.0) or 100.0)
 
-    # Multi-timeframe relative strength leader: up >= 14% in 30D OR up >= 22% in 90D OR near highs (dist <= 6%) with positive momentum
-    is_rs_leader = (roc30 >= 14.0) or (roc90 >= 22.0) or (dist_h60 <= 6.0 and roc30 >= 10.0)
+    is_rs_leader = (roc30 >= 25.0) or (roc90 >= 40.0)
     is_aligned = (c > ema50) and (ema50 >= 0.98 * ema150)
     near_highs = dist_h60 <= 20.0
 
@@ -599,11 +621,17 @@ def calculate_market_regime(
 # PERSISTENT MOMENTUM POOL MANAGEMENT (LUK ROLLING MODEL)
 # ==============================================================================
 
+DEFAULT_POOL_LOOKBACK_SESSIONS = 60
+DEFAULT_MAX_POOL_SIZE = 350
+DEFAULT_STAGING_LOOKBACK_SESSIONS = 10
+DEFAULT_MIN_ATR_PCT = 2.0
+
+
 def check_automated_prune_reason(
     row: dict | pd.Series,
     recent_bars: Optional[pd.DataFrame] = None,
     min_dollar_vol_m: float = 100.0,
-    min_atr_pct: float = 0.0,
+    min_atr_pct: float = DEFAULT_MIN_ATR_PCT,
 ) -> Optional[str]:
     """Evaluates if a ticker should be pruned due to loss of liquidity or buyout pin.
 
@@ -657,60 +685,90 @@ def update_momentum_pool(
     potent_syms: list[str],
     leader_syms: list[str],
     current_date: str = "",
-    max_inactive_sessions: int = 20,
-    max_pool_size: int = 350,
+    max_inactive_sessions: int = DEFAULT_POOL_LOOKBACK_SESSIONS,
+    max_pool_size: int = DEFAULT_MAX_POOL_SIZE,
+    user_pruned: Optional[set[str]] = None,
+    liquidity_map: Optional[dict[str, float]] = None,
 ) -> dict:
     """Update the persistent momentum pool with newly discovered Potent and Weekly Leader tickers.
 
     Retention Rule:
       - Tickers discovered today are added/updated with days_inactive = 0.
-      - Tickers in the pool not seen today increment days_inactive by 1.
-      - Tickers inactive for > max_inactive_sessions (default 20 trading days) are pruned.
-      - If pool exceeds max_pool_size (default 350), oldest inactive members are pruned.
+      - Tickers in the pool not seen today increment days_inactive by 1 (idempotent on same current_date).
+      - Tickers inactive for > max_inactive_sessions (default 60 trading days) are pruned.
+      - User-pruned tickers are excluded from carryover and new additions.
+      - If pool exceeds max_pool_size (default 500), today-active / user-merged tickers are
+        prioritized first, then highest-liquidity members across the lookback window.
     """
-    updated_pool = {}
-    today_active = set(s.upper() for s in potent_syms + leader_syms)
+    updated_pool: dict = {}
+    pruned_set = {s.upper() for s in (user_pruned or set())}
+    potent_set = {s.upper() for s in potent_syms} - pruned_set
+    leader_set = {s.upper() for s in leader_syms} - pruned_set
+    today_active = potent_set | leader_set
+    liq_lookup = {str(k).upper(): float(v or 0.0) for k, v in (liquidity_map or {}).items()}
 
-    # 1. Carry over existing members with inactivity aging
+    # 1. Carry over existing members with inactivity aging (idempotent when current_date repeats)
     for sym, meta in existing_pool.items():
         sym_u = sym.upper()
+        if sym_u in pruned_set:
+            continue
+        same_day = bool(current_date and meta.get("last_eval_date") == current_date)
+        liq_m = liq_lookup.get(sym_u, float(meta.get("dollar_vol_m", 0.0) or 0.0))
+
         if sym_u in today_active:
-            reason = "POTENT" if sym_u in potent_syms else "WEEKLY_LEADER"
+            reason = "POTENT" if sym_u in potent_set else "WEEKLY_LEADER"
+            days_in_pool = meta.get("days_in_pool", 1) if same_day else meta.get("days_in_pool", 0) + 1
+            hit_count = meta.get("hit_count", 1) if same_day else meta.get("hit_count", 0) + 1
             updated_pool[sym_u] = {
                 "first_added": meta.get("first_added", current_date),
                 "last_seen_date": current_date or meta.get("last_seen_date", ""),
+                "last_eval_date": current_date or meta.get("last_eval_date", ""),
                 "last_seen_reason": reason,
-                "days_in_pool": meta.get("days_in_pool", 0) + 1,
+                "days_in_pool": days_in_pool,
                 "days_inactive": 0,
+                "hit_count": hit_count,
+                "dollar_vol_m": round(liq_m, 1),
             }
         else:
-            inact = meta.get("days_inactive", 0) + 1
+            inact = meta.get("days_inactive", 0) if same_day else meta.get("days_inactive", 0) + 1
+            days_in_pool = meta.get("days_in_pool", 1) if same_day else meta.get("days_in_pool", 0) + 1
             if inact <= max_inactive_sessions:
                 updated_pool[sym_u] = {
                     "first_added": meta.get("first_added", current_date),
                     "last_seen_date": meta.get("last_seen_date", ""),
+                    "last_eval_date": current_date or meta.get("last_eval_date", ""),
                     "last_seen_reason": meta.get("last_seen_reason", "HISTORICAL"),
-                    "days_in_pool": meta.get("days_in_pool", 0) + 1,
+                    "days_in_pool": days_in_pool,
                     "days_inactive": inact,
+                    "hit_count": meta.get("hit_count", 1),
+                    "dollar_vol_m": round(liq_m, 1),
                 }
 
     # 2. Add brand-new discoveries
-    for sym_u in today_active:
+    for sym_u in sorted(today_active):
         if sym_u not in updated_pool:
-            reason = "POTENT" if sym_u in potent_syms else "WEEKLY_LEADER"
+            reason = "POTENT" if sym_u in potent_set else "WEEKLY_LEADER"
+            liq_m = liq_lookup.get(sym_u, 0.0)
             updated_pool[sym_u] = {
                 "first_added": current_date,
                 "last_seen_date": current_date,
+                "last_eval_date": current_date,
                 "last_seen_reason": reason,
                 "days_in_pool": 1,
                 "days_inactive": 0,
+                "hit_count": 1,
+                "dollar_vol_m": round(liq_m, 1),
             }
 
-    # 3. Cap pool to target size (prune oldest inactive tickers)
+    # 3. 2-tier cap: today-active / USER_MERGED first, then highest institutional liquidity
     if len(updated_pool) > max_pool_size:
-        items = list(updated_pool.items())
-        # Sort so lowest days_inactive and highest days_in_pool come first
-        items.sort(key=lambda x: (x[1].get("days_inactive", 0), -x[1].get("days_in_pool", 0)))
+        def _keep_sort_key(item: tuple[str, dict]) -> tuple:
+            _, m = item
+            is_priority = 0 if (m.get("days_inactive", 0) == 0 or m.get("last_seen_reason") == "USER_MERGED") else 1
+            dv = float(m.get("dollar_vol_m", 0.0) or 0.0)
+            return (is_priority, -dv, m.get("days_inactive", 0), -m.get("days_in_pool", 0))
+
+        items = sorted(updated_pool.items(), key=_keep_sort_key)
         updated_pool = dict(items[:max_pool_size])
 
     return updated_pool
@@ -719,60 +777,585 @@ def update_momentum_pool(
 def seed_momentum_pool_from_history(
     symbols: list[str],
     load_bars_fn: Callable[[str], Optional[pd.DataFrame]],
-    lookback_sessions: int = 20,
+    lookback_sessions: int = DEFAULT_POOL_LOOKBACK_SESSIONS,
     min_dollar_vol: float = 100_000_000.0,
-    max_pool_size: int = 350,
+    max_pool_size: int = DEFAULT_MAX_POOL_SIZE,
+    latest_date: str = "",
+    user_pruned: Optional[set[str]] = None,
+    trading_dates: Optional[list[str]] = None,
+    min_atr_pct: float = DEFAULT_MIN_ATR_PCT,
 ) -> dict:
-    """Seed the momentum pool by scanning the last `lookback_sessions` bars for Potent / Leader triggers."""
-    scored_candidates = []
+    """Chronologically replay the last `lookback_sessions` trading days to rebuild the Martin Luk pool.
+
+    Mimics Luk's actual workflow over time:
+      - Daily `check_potent_scan` runs on every trading session in the window.
+      - Weekly `check_weekly_leader_scan` runs on the final session of each week (plus the latest session).
+      - Entries age via `update_momentum_pool` and are pruned at the end if liquidity (< $100M) or
+        volatility (ATR% < `min_atr_pct`) has broken down.
+    """
+    pruned_set = {s.upper() for s in (user_pruned or set())}
+    ind_map: dict[str, pd.DataFrame] = {}
+    all_dates: set[str] = set()
+
     for sym in symbols:
+        sym_u = sym.upper()
+        if sym_u in pruned_set:
+            continue
         df = load_bars_fn(sym)
         if df is None or len(df) < 50:
             continue
-        ind = compute_indicators(df)
-        if ind.empty or len(ind) < lookback_sessions:
+        if latest_date and str(df.index[-1])[:10] < latest_date:
             continue
-        tail = ind.tail(lookback_sessions)
-        best_to = 0.0
-        best_roc30 = float(tail["roc30"].iloc[-1] or 0.0)
-        days_ago = lookback_sessions
-        matched = False
-        matched_date = ""
-        matched_reason = "POTENT"
-        for i, (dt_idx, row) in enumerate(tail.iterrows()):
-            is_pot = check_potent_scan(row, min_dollar_vol=min_dollar_vol)
-            is_wld = check_weekly_leader_scan(row, min_dollar_vol=min_dollar_vol)
-            if is_pot or is_wld:
-                matched = True
-                days_ago = len(tail) - 1 - i
-                matched_reason = "POTENT" if is_pot else "WEEKLY_LEADER"
-                matched_date = str(dt_idx)[:10]
-                day_to = float(row.get("dollar_volume", 0.0) or 0.0)
-                best_to = max(best_to, day_to)
 
-        if matched:
-            scored_candidates.append({
-                "sym": sym.upper(),
-                "first_added": matched_date,
-                "last_seen_date": matched_date,
-                "last_seen_reason": matched_reason,
-                "days_in_pool": lookback_sessions - days_ago,
-                "days_inactive": days_ago,
-                "turnover": best_to,
-                "roc30": best_roc30,
-            })
+        # Fast pre-filter: must have reached >= min_dollar_vol at least once in lookback window
+        tail_raw = df.tail(max(lookback_sessions, 20))
+        c_raw = tail_raw["close"].to_numpy(dtype=float)
+        v_raw = tail_raw["volume"].to_numpy(dtype=float)
+        if float((c_raw * v_raw).max()) < min_dollar_vol:
+            continue
 
-    # Prioritize candidates by relative strength momentum (roc30) and liquidity
-    scored_candidates.sort(key=lambda x: (x["roc30"], x["turnover"]), reverse=True)
-    top_candidates = scored_candidates[:max_pool_size]
+        ind = compute_indicators(df)
+        if ind.empty:
+            continue
 
-    pool = {}
-    for c in top_candidates:
-        pool[c["sym"]] = {
-            "first_added": c["first_added"],
-            "last_seen_date": c["last_seen_date"],
-            "last_seen_reason": c["last_seen_reason"],
-            "days_in_pool": c["days_in_pool"],
-            "days_inactive": c["days_inactive"],
+        sub = ind.tail(lookback_sessions + 2).copy()
+        date_strs = [str(x)[:10] for x in sub.index]
+        sub.index = date_strs
+        ind_map[sym_u] = sub
+        all_dates.update(date_strs)
+
+    if not ind_map:
+        return {}
+
+    if trading_dates:
+        dates = [str(d)[:10] for d in trading_dates][-lookback_sessions:]
+    else:
+        dates = sorted(all_dates)[-lookback_sessions:]
+
+    if not dates:
+        return {}
+
+    # Identify weekend scan sessions (last trading day of each ISO week) + latest session
+    week_end_dates: set[str] = {dates[-1]}
+    for i, d_str in enumerate(dates[:-1]):
+        cur_wk = pd.Timestamp(d_str).isocalendar()[:2]
+        nxt_wk = pd.Timestamp(dates[i + 1]).isocalendar()[:2]
+        if cur_wk != nxt_wk:
+            week_end_dates.add(d_str)
+
+    # Replay day-by-day chronologically
+    pool: dict = {}
+    replay_cap = max(len(ind_map) + 10, max_pool_size)
+    for d_str in dates:
+        is_wk_end = d_str in week_end_dates
+        day_potent: list[str] = []
+        day_leaders: list[str] = []
+        day_liq: dict[str, float] = {}
+
+        for sym_u, sub in ind_map.items():
+            if d_str not in sub.index:
+                continue
+            row = sub.loc[d_str]
+            if isinstance(row, pd.DataFrame):
+                row = row.iloc[-1]
+
+            day_dv = float(row.get("dollar_volume", 0.0) or 0.0)
+            med_dv = float(row.get("med_dollar_vol20", 0.0) or 0.0)
+            day_liq[sym_u] = round(max(day_dv, med_dv) / 1_000_000.0, 1)
+
+            if check_potent_scan(row, min_dollar_vol=min_dollar_vol):
+                day_potent.append(sym_u)
+            elif is_wk_end and check_weekly_leader_scan(row, min_dollar_vol=min_dollar_vol):
+                day_leaders.append(sym_u)
+
+        pool = update_momentum_pool(
+            existing_pool=pool,
+            potent_syms=day_potent,
+            leader_syms=day_leaders,
+            current_date=d_str,
+            max_inactive_sessions=lookback_sessions,
+            max_pool_size=replay_cap,
+            user_pruned=pruned_set,
+            liquidity_map=day_liq,
+        )
+
+    # Final latest-session liquidity, price, and ATR% pruning
+    final_date = latest_date or dates[-1]
+    min_dv_m = min_dollar_vol / 1_000_000.0
+    clean_pool: dict = {}
+    for sym_u, meta in pool.items():
+        sub = ind_map.get(sym_u)
+        if sub is None:
+            continue
+        last_row = sub.loc[final_date] if final_date in sub.index else sub.iloc[-1]
+        if isinstance(last_row, pd.DataFrame):
+            last_row = last_row.iloc[-1]
+
+        c_last = float(last_row.get("close", 0.0) or 0.0)
+        if c_last < 5.0:
+            continue
+        day_dv = float(last_row.get("dollar_volume", 0.0) or 0.0)
+        med_dv = float(last_row.get("med_dollar_vol20", 0.0) or 0.0)
+        dv_m = round(max(day_dv, med_dv) / 1_000_000.0, 1)
+        atr_pct = float(last_row.get("atr_pct", 0.0) or 0.0)
+
+        prune_why = check_automated_prune_reason(
+            {"dollar_vol_m": dv_m, "atr_pct": atr_pct},
+            recent_bars=sub.tail(10),
+            min_dollar_vol_m=min_dv_m,
+            min_atr_pct=min_atr_pct,
+        )
+        if prune_why is not None:
+            continue
+
+        meta["dollar_vol_m"] = dv_m
+        clean_pool[sym_u] = meta
+
+    if len(clean_pool) > max_pool_size:
+        def _keep_sort_key(item: tuple[str, dict]) -> tuple:
+            _, m = item
+            is_priority = 0 if (m.get("days_inactive", 0) == 0 or m.get("last_seen_reason") == "USER_MERGED") else 1
+            dv = float(m.get("dollar_vol_m", 0.0) or 0.0)
+            return (is_priority, -dv, m.get("days_inactive", 0), -m.get("days_in_pool", 0))
+
+        clean_pool = dict(sorted(clean_pool.items(), key=_keep_sort_key)[:max_pool_size])
+
+    return clean_pool
+
+
+def load_staging_history(staging_file: Path) -> list[dict]:
+    """Load accumulated recent discoveries from JSON."""
+    if staging_file.exists():
+        try:
+            with open(staging_file, "r") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def update_staging_history(
+    existing_staging: list[dict],
+    new_discoveries: list[dict],
+    results_by_sym: dict[str, dict],
+    current_date: str = "",
+    user_pruned: Optional[set[str]] = None,
+    max_staging_sessions: int = DEFAULT_STAGING_LOOKBACK_SESSIONS,
+) -> list[dict]:
+    """Accumulate and age staging discoveries across `max_staging_sessions` trading sessions."""
+    pruned_set = {s.upper() for s in (user_pruned or set())}
+    by_sym: dict[str, dict] = {}
+
+    def _live_fields(sym: str, fallback: dict) -> dict:
+        r = results_by_sym.get(sym)
+        if r:
+            return {
+                "close": r.get("close", fallback.get("close", 0.0)),
+                "pct_change": r.get("pct_change", fallback.get("pct_change", 0.0)),
+                "roc30": r.get("roc30", fallback.get("roc30", 0.0)),
+                "roc90": r.get("roc90", fallback.get("roc90", 0.0)),
+                "atr_pct": r.get("atr_pct", fallback.get("atr_pct", 0.0)),
+                "dollar_vol_m": r.get("dollar_vol_m", fallback.get("dollar_vol_m", 0.0)),
+                "bucket": r.get("bucket", fallback.get("bucket", "MEDIOCRE")),
+                "sector": r.get("sector", fallback.get("sector", "Unassigned")),
+                "theme": r.get("theme", fallback.get("theme", "--")),
+            }
+        return {
+            "close": fallback.get("close", 0.0),
+            "pct_change": fallback.get("pct_change", 0.0),
+            "roc30": fallback.get("roc30", 0.0),
+            "roc90": fallback.get("roc90", 0.0),
+            "atr_pct": fallback.get("atr_pct", 0.0),
+            "dollar_vol_m": fallback.get("dollar_vol_m", 0.0),
+            "bucket": fallback.get("bucket", "MEDIOCRE"),
+            "sector": fallback.get("sector", "Unassigned"),
+            "theme": fallback.get("theme", "--"),
         }
-    return pool
+
+    # 1. Carry over existing staging rows that remain liquid/valid and within window
+    for item in existing_staging:
+        sym = str(item.get("symbol", "")).strip().upper()
+        if not sym or sym in pruned_set or sym not in results_by_sym:
+            continue
+        same_day = bool(current_date and item.get("last_eval_date") == current_date)
+        sessions_ago = int(item.get("sessions_ago", 0)) if same_day else int(item.get("sessions_ago", 0)) + 1
+        if sessions_ago >= max_staging_sessions:
+            continue
+
+        row = {
+            "symbol": sym,
+            "scan_type": item.get("scan_type", "POTENT"),
+            "discovered_date": item.get("discovered_date") or item.get("last_seen_date") or current_date,
+            "last_seen_date": item.get("last_seen_date") or current_date,
+            "last_eval_date": current_date or item.get("last_eval_date", ""),
+            "sessions_ago": sessions_ago,
+        }
+        row.update(_live_fields(sym, item))
+        by_sym[sym] = row
+
+    # 2. Merge new discoveries
+    for item in new_discoveries:
+        sym = str(item.get("symbol", "")).strip().upper()
+        if not sym or sym in pruned_set:
+            continue
+        if sym in by_sym:
+            existing = by_sym[sym]
+            existing["scan_type"] = item.get("scan_type", existing.get("scan_type", "POTENT"))
+            existing["last_seen_date"] = item.get("last_seen_date") or current_date or existing.get("last_seen_date", "")
+            existing["last_eval_date"] = current_date or existing.get("last_eval_date", "")
+            existing["sessions_ago"] = int(item.get("sessions_ago", existing.get("sessions_ago", 0)))
+            existing.update(_live_fields(sym, item))
+        else:
+            sessions_ago = int(item.get("sessions_ago", 0))
+            if sessions_ago >= max_staging_sessions:
+                continue
+            row = {
+                "symbol": sym,
+                "scan_type": item.get("scan_type", "POTENT"),
+                "discovered_date": item.get("discovered_date") or item.get("last_seen_date") or current_date,
+                "last_seen_date": item.get("last_seen_date") or current_date,
+                "last_eval_date": current_date or item.get("last_eval_date", ""),
+                "sessions_ago": sessions_ago,
+            }
+            row.update(_live_fields(sym, item))
+            by_sym[sym] = row
+
+    out = list(by_sym.values())
+    out.sort(key=lambda x: (int(x.get("sessions_ago", 0)), -float(x.get("dollar_vol_m", 0.0) or 0.0)))
+    return out
+
+
+# ==============================================================================
+# INTRADAY MERGE, MA / S&R GAP PROXIMITY, AND HVC-STYLE PROJECTED RVOL
+# ==============================================================================
+
+def apply_intraday_bar(df: pd.DataFrame, intraday_bar: Optional[dict]) -> pd.DataFrame:
+    """Merge a live intraday OHLCV bar onto a local daily DataFrame (replace today or append).
+
+    Never overwrites newer local bars if `intraday_bar["date"]` is older than `df.index[-1]`.
+    """
+    if df is None or df.empty or not intraday_bar:
+        return df
+
+    raw_date = str(intraday_bar.get("date", "") or "").strip()[:10]
+    if not raw_date:
+        return df
+
+    try:
+        c = float(intraday_bar.get("close", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return df
+    if not math.isfinite(c) or c <= 0.0:
+        return df
+
+    o = float(intraday_bar.get("open", c) or c)
+    h = float(intraday_bar.get("high", max(o, c)) or max(o, c))
+    l = float(intraday_bar.get("low", min(o, c)) or min(o, c))
+    v = float(intraday_bar.get("volume", 0.0) or 0.0)
+    if not math.isfinite(o) or o <= 0.0:
+        o = c
+    if not math.isfinite(h) or h <= 0.0:
+        h = max(o, c)
+    if not math.isfinite(l) or l <= 0.0:
+        l = min(o, c)
+    h = max(h, o, c)
+    l = min(l, o, c)
+    if not math.isfinite(v) or v < 0.0:
+        v = 0.0
+
+    last_dt_str = str(df.index[-1])[:10]
+    if raw_date < last_dt_str:
+        return df
+
+    out = df.copy()
+    if raw_date == last_dt_str:
+        idx_last = out.index[-1]
+        out.loc[idx_last, "open"] = o
+        out.loc[idx_last, "high"] = h
+        out.loc[idx_last, "low"] = l
+        out.loc[idx_last, "close"] = c
+        out.loc[idx_last, "volume"] = v
+        return out
+
+    bar_ts = pd.Timestamp(raw_date)
+    idx_tz = getattr(out.index, "tz", None)
+    if idx_tz is not None:
+        bar_ts = bar_ts.tz_localize(idx_tz)
+    row_data: dict[str, Any] = {col: np.nan for col in out.columns}
+    row_data.update({"open": o, "high": h, "low": l, "close": c, "volume": v})
+    new_row = pd.DataFrame([row_data], index=[bar_ts])
+    return pd.concat([out, new_row])
+
+
+def detect_unfilled_gaps(
+    df: pd.DataFrame,
+    lookback_bars: int = 260,
+    min_gap_atr: float = 0.0,
+    min_gap_pct: float = 0.0,
+) -> list[dict]:
+    """Detect active 3-state Drendel Gaps (Support, Resistance, Unfilled/Untested)."""
+    if df is None or len(df) < 3:
+        return []
+
+    res = drendel_gaps.detect_drendel_gaps(df, lookback_bars=lookback_bars)
+    if not res.active_gaps:
+        return []
+
+    atr_arr = None
+    if min_gap_atr > 0.0:
+        if "atr14" in df.columns:
+            atr_arr = df["atr14"].to_numpy(dtype=float)
+        else:
+            c_arr = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+            h_arr = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
+            l_arr = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
+            prev_c = np.roll(c_arr, 1)
+            prev_c[0] = c_arr[0]
+            tr = np.maximum(h_arr - l_arr, np.maximum(np.abs(h_arr - prev_c), np.abs(l_arr - prev_c)))
+            atr_arr = pd.Series(tr).rolling(14).mean().to_numpy(dtype=float)
+        tail_offset = max(0, len(df) - res.n)
+
+    levels: list[dict] = []
+    for g in res.active_gaps:
+        if min_gap_pct > 0.0 and float(g.gap_pct) < float(min_gap_pct):
+            continue
+        if min_gap_atr > 0.0 and atr_arr is not None:
+            idx_in_df = tail_offset + int(g.day2_bar)
+            atr_i = float(atr_arr[idx_in_df]) if 0 <= idx_in_df < len(atr_arr) else float("nan")
+            gap_pts = float(g.orig_top - g.orig_bottom)
+            if math.isfinite(atr_i) and atr_i > 0.0 and gap_pts < float(min_gap_atr) * atr_i:
+                continue
+
+        direction = "UP" if g.direction == "up" else "DOWN"
+        state = g.state
+        if state == "support":
+            role = "Support"
+            label = f"Supp Gap ({g.day2_date[5:]})"
+        elif state == "resistance":
+            role = "Resistance"
+            label = f"Res Gap ({g.day2_date[5:]})"
+        else:
+            role = "Unfilled"
+            label = f"Unfilled Gap ({g.day2_date[5:]})"
+
+        level_price = float(g.top if direction == "UP" else g.bottom)
+        levels.append({
+            "gap_id": int(g.gap_id),
+            "gap_date": g.day2_date,
+            "day1_date": g.day1_date,
+            "day2_date": g.day2_date,
+            "tested_date": g.tested_date,
+            "direction": direction,
+            "state": state,
+            "role": role,
+            "bottom": round(float(g.bottom), 4),
+            "top": round(float(g.top), 4),
+            "orig_bottom": round(float(g.orig_bottom), 4),
+            "orig_top": round(float(g.orig_top), 4),
+            "shrunk": bool(g.shrunk),
+            "touch_count": int(g.touch_count),
+            "gap_pct": round(float(g.gap_pct), 2),
+            "level_price": round(level_price, 2),
+            "label": label,
+        })
+
+    return levels
+
+
+def compute_ma_and_gap_proximity(
+    ind_df: pd.DataFrame,
+    max_atr_dist: float = 0.10,
+    lookback_gap_bars: int = 260,
+) -> dict:
+    """Measure ATR-normalized distance from latest close to key MAs and 3-state Drendel gap zones."""
+    empty_res: dict[str, Any] = {
+        "ma_levels": {},
+        "nearest_ma": None,
+        "nearest_ma_price": None,
+        "nearest_ma_dist_atr": None,
+        "nearest_ma_signed_atr": None,
+        "near_mas": [],
+        "nearest_gap": None,
+        "nearest_gap_dist_atr": None,
+        "nearest_gap_by_state": {},
+        "near_gaps": [],
+        "active_gaps": [],
+    }
+    if ind_df is None or ind_df.empty:
+        return empty_res
+
+    last = ind_df.iloc[-1]
+    c = float(last.get("close", 0.0) or 0.0)
+    h = float(last.get("high", c) or c)
+    l = float(last.get("low", c) or c)
+    atr = float(last.get("atr14", 0.0) or 0.0)
+    if not math.isfinite(c) or c <= 0.0 or not math.isfinite(atr) or atr <= 0.0:
+        return empty_res
+
+    ma_cols = [
+        ("EMA9", "ema9"),
+        ("EMA21", "ema21"),
+        ("EMA50", "ema50"),
+        ("SMA50", "sma50"),
+        ("EMA150", "ema150"),
+        ("SMA200", "sma200"),
+    ]
+    ma_levels: dict[str, dict[str, Any]] = {}
+    ma_list: list[dict[str, Any]] = []
+    for name, col in ma_cols:
+        raw_val = last.get(col)
+        if raw_val is None:
+            continue
+        val = float(raw_val)
+        if not math.isfinite(val) or val <= 0.0:
+            continue
+        dist_atr = round(abs(c - val) / atr, 3)
+        signed_atr = round((c - val) / atr, 3)
+        touched = bool(l <= val <= h)
+        info = {
+            "name": name,
+            "price": round(val, 2),
+            "dist_atr": dist_atr,
+            "signed_atr": signed_atr,
+            "touched": touched,
+        }
+        ma_levels[name] = {
+            "price": info["price"],
+            "dist_atr": dist_atr,
+            "signed_atr": signed_atr,
+            "touched": touched,
+        }
+        ma_list.append(info)
+
+    ma_list.sort(key=lambda x: x["dist_atr"])
+    near_mas = [x for x in ma_list if x["dist_atr"] <= max_atr_dist]
+    nearest_ma = ma_list[0] if ma_list else None
+
+    raw_gaps = detect_unfilled_gaps(ind_df, lookback_bars=lookback_gap_bars)
+    enriched_gaps: list[dict[str, Any]] = []
+    for g in raw_gaps:
+        bot = float(g["bottom"])
+        top = float(g["top"])
+        if bot <= c <= top:
+            inside_zone = True
+            dist_atr = 0.0
+            signed_atr = 0.0
+            nearest_edge = top if g["direction"] == "UP" else bot
+        elif c > top:
+            inside_zone = False
+            dist_atr = round((c - top) / atr, 3)
+            signed_atr = round((c - top) / atr, 3)
+            nearest_edge = top
+        else:
+            inside_zone = False
+            dist_atr = round((bot - c) / atr, 3)
+            signed_atr = round((c - bot) / atr, 3)
+            nearest_edge = bot
+        touched = bool(l <= top and h >= bot)
+        enriched_gaps.append({
+            **g,
+            "level_price": round(nearest_edge, 2),
+            "dist_atr": dist_atr,
+            "signed_atr": signed_atr,
+            "inside_zone": inside_zone,
+            "touched": touched,
+        })
+
+    enriched_gaps.sort(
+        key=lambda x: (
+            x["dist_atr"],
+            0 if x["state"] in ("support", "resistance") else 1,
+            -int(str(x["day2_date"]).replace("-", "")),
+        )
+    )
+    nearest_gap_by_state: dict[str, dict[str, Any]] = {}
+    for st in ("support", "resistance", "untested"):
+        for g in enriched_gaps:
+            if g["state"] == st:
+                nearest_gap_by_state[st] = g
+                break
+
+    near_gaps = [g for g in enriched_gaps if g["dist_atr"] <= max_atr_dist]
+    nearest_gap = enriched_gaps[0] if enriched_gaps else None
+
+    return {
+        "ma_levels": ma_levels,
+        "nearest_ma": nearest_ma["name"] if nearest_ma else None,
+        "nearest_ma_price": nearest_ma["price"] if nearest_ma else None,
+        "nearest_ma_dist_atr": nearest_ma["dist_atr"] if nearest_ma else None,
+        "nearest_ma_signed_atr": nearest_ma["signed_atr"] if nearest_ma else None,
+        "near_mas": near_mas,
+        "nearest_gap": nearest_gap,
+        "nearest_gap_dist_atr": nearest_gap["dist_atr"] if nearest_gap else None,
+        "nearest_gap_by_state": nearest_gap_by_state,
+        "near_gaps": near_gaps,
+        "active_gaps": enriched_gaps[:30],
+    }
+
+
+def compute_hvc_style_rvol(
+    df: pd.DataFrame,
+    now_et: Optional[Any] = None,
+    stock_curve: Optional[list[tuple[float, float]]] = None,
+    is_intraday: bool = False,
+) -> dict:
+    """Compute HVC-parity time-of-day projected RVOL, HV20, HVQ, and Pocket Pivot flags."""
+    defaults = {
+        "raw_rvol": 0.0,
+        "proj_rvol": 0.0,
+        "vol_pace_frac": 1.0,
+        "is_hv20": False,
+        "is_hvq": False,
+        "is_pocket_pivot": False,
+    }
+    if df is None or len(df) < 15:
+        return defaults
+
+    prior = df.iloc[:-1]
+    v_prior = prior["volume"].to_numpy(dtype=float)
+    c_prior = prior["close"].to_numpy(dtype=float)
+    v50_slice = v_prior[-50:] if len(v_prior) >= 50 else v_prior
+    vol_avg50 = float(np.nanmean(v50_slice))
+    if not math.isfinite(vol_avg50) or vol_avg50 <= 0.0:
+        return defaults
+
+    vol_max20 = float(np.nanmax(v_prior[-20:])) if len(v_prior) >= 20 else float(np.nanmax(v_prior))
+    vol_max63 = float(np.nanmax(v_prior[-63:])) if len(v_prior) >= 63 else float(np.nanmax(v_prior))
+
+    max_down_vol10 = 0.0
+    if len(c_prior) >= 11:
+        c11 = c_prior[-11:]
+        v10 = v_prior[-10:]
+        down_mask = c11[1:] < c11[:-1]
+        if np.any(down_mask):
+            max_down_vol10 = float(np.nanmax(v10[down_mask]))
+
+    last = df.iloc[-1]
+    o = float(last.get("open", 0.0) or 0.0)
+    c = float(last.get("close", 0.0) or 0.0)
+    v = float(last.get("volume", 0.0) or 0.0)
+    pc = float(c_prior[-1]) if len(c_prior) >= 1 else 0.0
+    gap_pct = ((o / pc) - 1.0) * 100.0 if pc > 0.0 and o > 0.0 else 0.0
+
+    frac = 1.0
+    if is_intraday and now_et is not None:
+        import hvc_screener
+        frac = float(hvc_screener.session_volume_fraction(now_et, gap_pct=gap_pct, stock_curve=stock_curve))
+    frac = max(0.05, min(1.0, frac))
+
+    raw_rvol = round(v / vol_avg50, 2)
+    proj_vol = v / frac
+    proj_rvol = round(proj_vol / vol_avg50, 2)
+    is_hv20 = bool(proj_vol > vol_max20)
+    is_hvq = bool(proj_vol > vol_max63)
+    is_pocket_pivot = bool(c >= o and max_down_vol10 > 0.0 and proj_vol > max_down_vol10 and proj_rvol >= 1.15)
+
+    return {
+        "raw_rvol": raw_rvol,
+        "proj_rvol": proj_rvol,
+        "vol_pace_frac": round(frac, 3),
+        "is_hv20": is_hv20,
+        "is_hvq": is_hvq,
+        "is_pocket_pivot": is_pocket_pivot,
+    }

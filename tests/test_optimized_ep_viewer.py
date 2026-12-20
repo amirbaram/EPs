@@ -292,6 +292,103 @@ class TestOptimizedEPViewer(unittest.TestCase):
         self.assertIn("row_ml_stop", html)
         self.assertIn("d_ml_stop", html)
         self.assertIn("c_ml_stop_legend", html)
+        self.assertIn("sel_wl_quality", html)
+        self.assertIn("btn_wl_sort_hold", html)
+
+    def test_watchlist_inclusive_defaults_and_optional_quality_filters(self):
+        """Verifies 8787 includes neglected/shakeout/mechanical-vol EPs by default and filters them optionally."""
+        resp_all = self.client.get("/api/watchlist")
+        self.assertEqual(resp_all.status_code, 200)
+        all_items = resp_all.json["items"]
+        self.assertGreater(len(all_items), 0)
+        # Active watchlist should be deduplicated to at most 1 entry per symbol
+        syms = [it["symbol"] for it in all_items]
+        self.assertEqual(len(syms), len(set(syms)))
+
+        for it in all_items:
+            self.assertIn("passes_quality_gate", it)
+            self.assertIn("intraday_shakeout", it)
+            self.assertIn("is_mechanical_volume_date", it)
+
+        # Optional strict quality gate filter
+        resp_q = self.client.get("/api/watchlist?quality_gate=1")
+        self.assertEqual(resp_q.status_code, 200)
+        q_items = resp_q.json["items"]
+        self.assertLessEqual(len(q_items), len(all_items))
+        for it in q_items:
+            self.assertTrue(it["passes_quality_gate"])
+
+        # Optional exclude_shakeouts filter
+        resp_ns = self.client.get("/api/watchlist?exclude_shakeouts=1")
+        self.assertEqual(resp_ns.status_code, 200)
+        ns_items = resp_ns.json["items"]
+        self.assertLessEqual(len(ns_items), len(all_items))
+        for it in ns_items:
+            self.assertFalse(it["intraday_shakeout"])
+
+        # Optional exclude_mech_vol filter
+        resp_nm = self.client.get("/api/watchlist?exclude_mech_vol=1")
+        self.assertEqual(resp_nm.status_code, 200)
+        nm_items = resp_nm.json["items"]
+        self.assertLessEqual(len(nm_items), len(all_items))
+        for it in nm_items:
+            self.assertFalse(it["is_mechanical_volume_date"])
+
+        # Optional min_close_pos filter
+        resp_cp = self.client.get("/api/watchlist?min_close_pos=0.65")
+        self.assertEqual(resp_cp.status_code, 200)
+        cp_items = resp_cp.json["items"]
+        self.assertLessEqual(len(cp_items), len(all_items))
+        for it in cp_items:
+            self.assertGreaterEqual(float(it["close_pos"]), 0.65)
+
+        # Optional SPY > 50 SMA regime filter
+        resp_spy = self.client.get("/api/watchlist?spy_50=1")
+        self.assertEqual(resp_spy.status_code, 200)
+        for it in resp_spy.json["items"]:
+            self.assertTrue(it["spy_above_50_entry"])
+
+        # Calibrated EV, Runner Hold Score, and strict Tier 1 nesting inside Core
+        for it in all_items:
+            self.assertIn("entry_ev_r", it)
+            self.assertIn("hold_score", it)
+            self.assertIn("market_regime", it)
+            self.assertLessEqual(float(it["expected_value_r"]), 3.5)
+            self.assertGreaterEqual(float(it["hold_score"]), 0.0)
+            self.assertLessEqual(float(it["hold_score"]), 100.0)
+            if it["status"] == "Coiling Setup":
+                self.assertEqual(float(it["hold_score"]), 0.0)
+            if it["is_tier1"]:
+                self.assertTrue(it["is_institutional_core"])
+
+        # Hold score sort endpoint
+        resp_hold = self.client.get("/api/watchlist?sort_by=hold_score&sort_dir=desc")
+        self.assertEqual(resp_hold.status_code, 200)
+        h_scores = [float(x["hold_score"]) for x in resp_hold.json["items"]]
+        self.assertEqual(h_scores, sorted(h_scores, reverse=True))
+
+    def test_ep_event_leader_rvol_and_mechanical_date_parity(self):
+        """Verifies setups._is_ep_event matches 8780 on $1B+ leader ep9m RVOL (2.0x) and OpEx dates."""
+        import pandas as pd
+        import setups
+
+        # $1B+ liquid leader with 9M+ shares and RVOL 2.05 on a Monthly OpEx date (2026-11-20)
+        bar = pd.Series(
+            {
+                "open": 100.0,
+                "high": 106.0,
+                "low": 99.5,
+                "close": 105.5,
+                "volume": 12_000_000.0,
+                "dollar_vol": 1.5e9,
+                "gap_pct": 1.0,
+                "chg_pct": 5.5,
+                "rvol": 2.05,
+                "close_pos": 0.92,
+            },
+            name=pd.Timestamp("2026-11-20"),
+        )
+        self.assertEqual(setups._is_ep_event(bar, base_dvol=500e6), "ep9m")
 
 
 if __name__ == "__main__":

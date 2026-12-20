@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bookmap — Order-Flow, DOM &amp; IBKR Execution Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar: Symbol, Feed/Slot Telemetry, Mode & Kill Switch -->
+    <header class="topbar">
+      <div class="bar-group">
+        <span class="brand" title="Bookmap Studio Port 8798">BM 8798</span>
+        <select id="symbolSelect" aria-label="Active symbol">
+          <optgroup label="CME / COMEX / NYMEX Futures">
+            <option value="MNQ" selected>MNQ</option>
+            <option value="NQ">NQ</option>
+            <option value="MES">MES</option>
+            <option value="ES">ES</option>
+            <option value="MGC">MGC</option>
+            <option value="GC">GC</option>
+            <option value="CL">CL</option>
+            <option value="MBT">MBT</option>
+            <option value="BTC">BTC</option>
+            <option value="MET">MET</option>
+            <option value="ETH">ETH</option>
+          </optgroup>
+          <optgroup label="US Equities">
+            <option value="NVDA">NVDA</option>
+            <option value="AAPL">AAPL</option>
+            <option value="QQQ">QQQ</option>
+            <option value="SPY">SPY</option>
+          </optgroup>
+          <optgroup id="epsWatchlistGroup" label="EPs Watchlist"></optgroup>
+        </select>
+        <input id="customSymbolInput" type="text" placeholder="Ticker" aria-label="Custom ticker" style="width:46px" />
+        <button id="loadSymbolBtn" type="button">Go</button>
+        <label class="pill" id="execSymbolWrap" title="Execution contract — e.g., chart NQ liquidity while executing MNQ micro orders">
+          Exec <select id="execSymbolSelect" aria-label="Execution contract" style="padding:0 2px;border:none;background:transparent;font-weight:700"><option value="MNQ" selected>MNQ</option></select>
+        </label>
+
+        <span class="pill" id="dataSrcPill">D: SIM</span>
+        <span class="pill" id="execTargetPill">E: SIM</span>
+        <span class="pill" id="slotPill" title="IBKR Level 2 / Tick-by-Tick slot usage">L2 0/3·TBT 0/5</span>
+        <span class="pill" id="schwabPill">TOS: OFF</span>
+        <span class="pill warn" id="modePill">● PAPER</span>
+      </div>
+
+      <div class="bar-group">
+        <select id="groupTicksSelect" aria-label="Tick grouping">
+          <option value="1">1× Tk</option>
+          <option value="2">2× Tk</option>
+          <option value="4">4× Tk</option>
+          <option value="5">5× Tk</option>
+          <option value="10">10× Tk</option>
+        </select>
+        <select id="lutSelect" aria-label="Heatmap palette">
+          <option value="classic" selected>Classic</option>
+          <option value="grayscale">Gray</option>
+          <option value="inferno">Inferno</option>
+          <option value="iceberg">Iceberg</option>
+          <option value="viridis">Viridis</option>
+        </select>
+        <label class="pill" title="Heatmap Contrast Gain">
+          <input id="contrastSlider" type="range" min="0.6" max="2.2" step="0.1" value="1.1" style="width:34px" aria-label="Heatmap contrast gain" />
+        </label>
+        <select id="signalModeSelect" aria-label="Signal overlay mode" title="Filter microstructure markers on heatmap">
+          <option value="key" selected>Sig ≥80</option>
+          <option value="all">Sig All</option>
+          <option value="off">Sig Off</option>
+        </select>
+        <label class="pill" title="Minimum coalesced volume dot size">
+          Dot <input id="minDotInput" type="number" min="1" step="1" value="5" style="width:36px;padding:1px 3px" />
+        </label>
+        <label class="pill" title="Show structural level lines (VWAP, POC, PDH/PDL, EP)">
+          <input id="showLevelsChk" type="checkbox" checked /> Lvl
+        </label>
+        <button id="autoCenterBtn" type="button" class="btn-active" title="Auto-center Y-axis on BBO">Ctr</button>
+        <button id="recordBtn" type="button" title="Toggle Parquet L2+Tick Session Recording">● Rec</button>
+        <button id="replayPlayBtn" type="button" class="btn-active" title="Play / Pause replay">⏸</button>
+        <select id="replaySpeedSelect" aria-label="Replay speed">
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="5">5×</option>
+          <option value="10">10×</option>
+        </select>
+        <button id="connModalBtn" type="button" class="btn-accent" title="IBKR &amp; TOS/Schwab Connections">Connect</button>
+        <button id="armLiveBtn" type="button" class="btn-warn" title="Unlock Live IBKR Execution">Unlock Live</button>
+      </div>
+    </header>
+
+    <!-- Second Bar: Risk Sizing & One-Click BookTrader Actions -->
+    <div class="execbar">
+      <div class="bar-group">
+        <span class="pill" id="bboPill">BBO: — / —</span>
+        <select id="sizingModeSelect" aria-label="Position sizing mode" style="padding:2px 4px">
+          <option value="risk">$ Risk</option>
+          <option value="fixed">Fixed</option>
+        </select>
+        <label class="pill" title="Dollar risk per trade">$R <input id="riskDollarsInput" type="number" value="250" min="10" step="25" style="width:44px;padding:1px 3px" /></label>
+        <label class="pill" title="Fixed order quantity">Qty <input id="fixedQtyInput" type="number" value="2" min="1" step="1" style="width:38px;padding:1px 3px" /></label>
+        <label class="pill" title="Default stop distance in ticks">SL <input id="stopTicksInput" type="number" value="12" min="1" step="1" style="width:36px;padding:1px 3px" /></label>
+        <select id="adaptiveSelect" aria-label="IBKR Adaptive algo priority" title="IBKR Adaptive Algo" style="padding:2px 4px">
+          <option value="Off">Adp: Off</option>
+          <option value="Normal">Adp: Norm</option>
+          <option value="Urgent">Adp: Urg</option>
+          <option value="Patient">Adp: Pat</option>
+        </select>
+        <select id="execModeSelect" aria-label="Order transmission mode" title="2-Step previews Entry/SL/TP on chart before sending; 1-Click transmits immediately" style="padding:2px 4px">
+          <option value="2step" selected>2-Step</option>
+          <option value="1click">1-Click</option>
+        </select>
+        <label class="pill" title="Attach automatic Stop-Loss + Take-Profit bracket to DOM clicks and entry buttons">
+          <input id="autoBracketChk" type="checkbox" checked /> Bkt
+        </label>
+        <label class="pill" title="Split bracket into TP1 + TP2 runner">
+          <input id="splitBracketChk" type="checkbox" checked /> Split
+        </label>
+        <label class="pill" title="Auto-move SL2 to Breakeven when TP1 fills (uncheck for Split TP1/TP2 without auto-BE)">
+          <input id="autoBeChk" type="checkbox" checked /> BE
+        </label>
+      </div>
+
+      <div class="bar-group">
+        <button id="joinBidBtn" type="button" class="btn-buy" title="Join Best Bid (Limit BUY · Hotkey: B)">Bid [B]</button>
+        <button id="liftAskBtn" type="button" class="btn-buy" title="Lift the Ask — immediate Market BUY">Lift</button>
+        <button id="joinAskBtn" type="button" class="btn-sell" title="Join Best Ask (Limit SELL · Hotkey: S)">Ask [S]</button>
+        <button id="hitBidBtn" type="button" class="btn-sell" title="Hit the Bid — immediate Market SELL">Hit</button>
+        <button id="breakevenBtn" type="button" title="Move stops to Breakeven (Hotkey: E)">BE [E]</button>
+        <button id="scale50Btn" type="button" title="Scale out 50% (Hotkey: H)">50%</button>
+        <button id="reverseBtn" type="button" title="Locked unless unlocked in Connections">Rev</button>
+        <button id="cancelAllBtn" type="button" class="btn-warn" title="Cancel all working orders (Hotkey: Esc)">Cxl</button>
+        <button id="flattenBtn" type="button" class="btn-kill" title="Cancel all orders &amp; flatten position (Hotkey: Shift+F)">FLATTEN</button>
+      </div>
+    </div>
+
+    <!-- Main Split: Row 1 [Heatmap | Flush DOM], Row 2 [CVD/OFI | Working Orders Card] -->
+    <main class="workspace">
+      <div class="canvas-wrap">
+        <canvas id="heatmapCanvas"></canvas>
+        <div class="pos-banner" id="posBanner">
+          <span id="posText">FLAT 0</span>
+          <span id="pnlText">uPnL: $0.00 | rPnL: $0.00</span>
+          <span id="profText">POC: — | VWAP: —</span>
+        </div>
+        <div id="previewHud" class="preview-hud hidden" aria-live="polite">
+          <div class="preview-hud-hdr">
+            <span id="prevTitle">PREVIEW ORDER</span>
+            <span id="prevRR" class="pill">R:R —</span>
+          </div>
+          <div id="prevDetails" class="preview-hud-body"></div>
+          <div class="preview-hud-hint">Drag ENTRY / SL / TP on chart or DOM · or click below:</div>
+          <div style="margin-bottom:6px;">
+            <button id="pickSlBtn" type="button" style="width:100%;padding:3px 6px;" title="Click any price on the chart to place your Stop-Loss and recalculate contract qty">🎯 Set SL on Chart</button>
+          </div>
+          <label style="display:flex;align-items:center;gap:4px;font-size:10px;color:var(--text-muted);margin-bottom:5px;cursor:pointer;">
+            <input id="previewOverrideFarChk" type="checkbox" /> Allow order far from price (override fat-finger)
+          </label>
+          <div class="preview-hud-actions">
+            <button id="previewCancelBtn" type="button" class="btn-warn">✕ Cancel [Esc]</button>
+            <button id="previewSendBtn" type="button" class="btn-buy">✓ SEND [Enter]</button>
+          </div>
+        </div>
+      </div>
+      <div class="dom-wrap">
+        <canvas id="domCanvas"></canvas>
+      </div>
+      <div class="osc-wrap">
+        <canvas id="oscCanvas"></canvas>
+      </div>
+      <div class="orders-card">
+        <div class="orders-card-hdr">
+          <span>Active Working Orders</span>
+          <span id="ordersSummaryLabel">0 open · Vol 0</span>
+        </div>
+        <div id="ordersList" style="display:flex;flex-direction:column;gap:2px;"></div>
+      </div>
+    </main>
+
+    <!-- Bottom Deck: Microstructure Signal Tape | Time & Sales | Armed Bracket Staging -->
+    <section class="bottom-deck">
+      <div class="signal-feed">
+        <div class="signal-header">
+          <span>Microstructure Signal Tape (Click Stage)</span>
+          <span style="display:inline-flex;align-items:center;gap:6px;">
+            <span id="eventCountLabel">0 events</span>
+            <button id="legendModalBtn" type="button" style="padding:0 5px;font-size:9.5px;" title="Plain-English guide to all chart visuals and signals">? Guide</button>
+          </span>
+        </div>
+        <div id="signalList"></div>
+      </div>
+
+      <div class="ts-panel">
+        <div class="signal-header" style="gap:4px;">
+          <span>Time &amp; Sales</span>
+          <span class="pill" id="tapeSpeedPill" style="padding:0 4px;font-size:9px;">0p/s</span>
+          <label style="display:inline-flex;align-items:center;gap:2px;font-size:9px;text-transform:none;letter-spacing:0;">
+            Min <input id="tsMinSizeInput" type="number" min="1" step="1" value="1" style="width:36px;padding:0 3px;font-size:9.5px;" />
+          </label>
+        </div>
+        <div id="tsList" class="ts-list"></div>
+      </div>
+
+      <div class="staging-panel">
+        <div class="signal-header">
+          <span id="stagingTitle">Armed Bracket Staging (Manual Confirm Only)</span>
+          <span id="stagingRiskBadge" class="pill">$0 risk</span>
+        </div>
+        <div class="staging-grid">
+          <label>Side
+            <select id="stageAction">
+              <option value="BUY">BUY</option>
+              <option value="SELL">SELL</option>
+            </select>
+          </label>
+          <label>Qty
+            <input id="stageQty" type="number" value="2" min="1" />
+          </label>
+          <label>Entry
+            <input id="stageEntry" type="number" step="0.01" />
+          </label>
+          <label>Stop
+            <input id="stageStop" type="number" step="0.01" />
+          </label>
+          <label>TP1
+            <input id="stageTp1" type="number" step="0.01" />
+          </label>
+          <label>TP2
+            <input id="stageTp2" type="number" step="0.01" />
+          </label>
+          <label>Type
+            <select id="stageEntryType">
+              <option value="LMT">LMT</option>
+              <option value="STP">STP</option>
+              <option value="MKT">MKT</option>
+            </select>
+          </label>
+          <label>Action
+            <button id="stageSubmitBtn" type="button" class="btn-buy">ARM &amp; SEND</button>
+          </label>
+        </div>
+        <div style="font-size:10px; color:var(--text-muted); display:flex; justify-content:space-between;">
+          <span>DOM: Click Buy/Sell · Shift=STP LMT · Right-click=Cancel Row</span>
+          <span>Drag order pills on Heatmap or DOM to modify in-place</span>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Native Modal <dialog>: Broker & Hybrid TOS/Schwab Connections -->
+  <dialog id="connDialog" aria-labelledby="connDialogTitle">
+    <h1 id="connDialogTitle">IBKR Execution &amp; Hybrid Data Connections</h1>
+    <p>All executions ALWAYS route through IBKR <code>clientId=301</code> (or Sim in Replay mode). Optional TOS/Schwab Streamer offloads US Equity L2/Tape to save IBKR's 3-slot L2 limit for CME Futures.</p>
+    <div class="dialog-row">
+      <label for="connMode">App Mode</label>
+      <select id="connMode">
+        <option value="replay">Replay / Sim (Offline)</option>
+        <option value="ibkr">IBKR Dual-Client (301 Exec / 302 Data)</option>
+        <option value="hybrid">Hybrid (TOS Equities + IBKR Futures &amp; Exec)</option>
+      </select>
+    </div>
+    <div class="dialog-row">
+      <label for="ibkrTarget">IBKR Target</label>
+      <select id="ibkrTarget">
+        <option value="tws_paper" selected>TWS Paper (7497)</option>
+        <option value="gateway_paper">IB Gateway Paper (4002)</option>
+        <option value="tws_live">TWS Live (7496)</option>
+        <option value="gateway_live">IB Gateway Live (4001)</option>
+      </select>
+    </div>
+    <div class="dialog-row">
+      <label for="routingMode">Data Routing</label>
+      <select id="routingMode">
+        <option value="auto_hybrid">Auto Hybrid (Schwab Eq + IBKR Fut)</option>
+        <option value="ibkr_only">IBKR Only</option>
+        <option value="schwab_equities">Schwab Equities + IBKR Fut</option>
+        <option value="replay">Replay / Sim</option>
+      </select>
+    </div>
+    <div class="dialog-row">
+      <label for="venueOverride">Equity L2 Venue</label>
+      <select id="venueOverride">
+        <option value="">SMART (Aggregated BookTrader)</option>
+        <option value="ISLAND">ISLAND (NASDAQ TotalView)</option>
+        <option value="ARCA">ARCA</option>
+        <option value="NYSE">NYSE</option>
+      </select>
+    </div>
+    <div class="dialog-row">
+      <label><input id="extraBidAskChk" type="checkbox" /> Extra BidAsk TBT Slot (Equities)</label>
+      <label><input id="unlockReverseChk" type="checkbox" /> Unlock Reverse Button</label>
+    </div>
+    <div class="dialog-row">
+      <label for="tifSelect">Order TIF / Session</label>
+      <select id="tifSelect">
+        <option value="DAY" selected>DAY</option>
+        <option value="GTC">GTC</option>
+        <option value="ERL">ERL — Early 20:00–21:00 ET</option>
+        <option value="EPD">EPD — Early+Day 23×5</option>
+      </select>
+    </div>
+    <div class="dialog-row" style="font-size:10.5px;flex-wrap:wrap;gap:6px;">
+      <label><input id="allowOutsideRthChk" type="checkbox" checked /> Allow Outside RTH (Eq)</label>
+      <label><input id="overnightRouteChk" type="checkbox" /> Overnight ATS</label>
+      <label><input id="overrideFatFingerChk" type="checkbox" /> Allow Far Orders</label>
+    </div>
+    <div class="dialog-row" style="font-size:10.5px;gap:6px;">
+      <label style="display:flex;align-items:center;gap:3px;">Max Notional $ <input id="maxNotionalInput" type="number" value="250000" min="1000" step="5000" style="width:74px;" /></label>
+      <label style="display:flex;align-items:center;gap:3px;">Eq FF % <input id="eqFatFingerPctInput" type="number" value="5" min="0.5" step="0.5" style="width:46px;" /></label>
+      <label style="display:flex;align-items:center;gap:3px;">Fut Tks <input id="futFatFingerTicksInput" type="number" value="40" min="5" step="5" style="width:46px;" /></label>
+    </div>
+    <div class="pill" id="schwabStatusBox" style="width:100%; justify-content:space-between; margin-top:6px;">
+      <span>TOS/Schwab: checking...</span>
+      <a id="schwabAuthLink" href="#" target="_blank" rel="noopener" style="color:var(--accent);">OAuth URL</a>
+    </div>
+    <div id="ibkrDiagBox" style="margin-top:6px; padding:6px 8px; background:var(--bg-0); border:1px solid var(--border); border-radius:4px; font-family:var(--mono); font-size:10px; color:var(--text-muted); max-height:90px; overflow-y:auto; white-space:pre-wrap;">IBKR: not connected</div>
+    <div class="dialog-actions">
+      <button id="disconnectBtn" type="button" class="btn-warn">Disconnect → Sim</button>
+      <form method="dialog">
+        <button value="cancel" autofocus>Close</button>
+      </form>
+      <button id="connectApplyBtn" type="button" class="btn-accent">Connect</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal <dialog>: Live Trading Arm Confirmation -->
+  <dialog id="armLiveDialog" aria-labelledby="armLiveTitle">
+    <h1 id="armLiveTitle">⚠️ Unlock Live Trading Execution?</h1>
+    <p>Enabling Live Arm allows real-money orders to be sent through IBKR <code>clientId=301</code> on port <code>4001</code> (Gateway) or <code>7496</code> (TWS). Type <strong>LIVE</strong> below to confirm.</p>
+    <input id="liveConfirmInput" type="text" placeholder="Type LIVE" aria-label="Type LIVE to confirm" style="width:100%; margin-bottom:8px;" />
+    <div class="dialog-actions">
+      <form method="dialog">
+        <button value="cancel" autofocus>Cancel</button>
+      </form>
+      <button id="confirmArmLiveBtn" type="button" class="btn-kill">Unlock Live</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal <dialog>: Plain-English Guide to Chart Visuals & Signals -->
+  <dialog id="legendDialog" aria-labelledby="legendDialogTitle" style="max-width:620px;max-height:82vh;overflow-y:auto;">
+    <h1 id="legendDialogTitle">Plain-English Order-Flow &amp; Signal Guide</h1>
+    <p>Every marker is directional: <strong style="color:#4ade80">▲ Green = Bullish / BUY pressure</strong>, <strong style="color:#f87171">▼ Red = Bearish / SELL pressure</strong>. Badges with <strong>+1 / +2</strong> mean multiple signals occurred at the same spot — hover any diamond to read all of them.</p>
+    <div style="font-size:11px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 4px;">Chart &amp; DOM Visuals</div>
+    <div style="display:grid;grid-template-columns:135px 1fr;gap:4px 10px;font-size:11px;line-height:1.4;margin-bottom:12px;">
+      <strong>Bright Heatmap Bands</strong><span>Large resting limit orders sitting in the book (yellow/white = strongest walls).</span>
+      <strong>Gold Ring on Bubble</strong><span>Single unusually large institutional trade (block print) above instrument threshold.</span>
+      <strong>Green / Red Dots</strong><span>Actual executed trades; dot size = volume, green = hit ask (buyer), red = hit bid (seller).</span>
+      <strong>DOM Δ Column</strong><span>Orders added (cyan +) or pulled/cancelled (amber −) over the last 5 seconds.</span>
+      <strong>DOM 60sΔ Column</strong><span>Net buyer minus seller volume executed at that price over the last 60 seconds.</span>
+      <strong>CVD / OFI / Tape</strong><span>Cumulative buy−sell delta (purple), short-term book imbalance (bars), trades/sec speed (amber line).</span>
+    </div>
+    <div style="font-size:11px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 4px;">Detected Signals (All 11)</div>
+    <div id="legendBody" style="display:flex;flex-direction:column;gap:6px;font-size:11px;"></div>
+    <div class="dialog-actions" style="margin-top:12px;">
+      <form method="dialog">
+        <button value="cancel" autofocus>Close</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

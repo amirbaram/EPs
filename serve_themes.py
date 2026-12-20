@@ -36,9 +36,11 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import contraction_engine
 import custom_scanner_engine as cse
 import datastore
 import labels
+import undercut_detectors
 import universe
 
 PORT = int(os.environ.get("PORT", 8794))
@@ -91,8 +93,116 @@ _ACTIVE_SET: Optional[set[str]] = None
 _BAR_METRICS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _LEADERS_CACHE: Tuple[Optional[float], Optional[Dict[str, Any]]] = (None, None)
 _STOCKS_UNIVERSE_CACHE: Tuple[Optional[float], Optional[List[Dict[str, Any]]]] = (None, None)
+_CONTRACTION_MAP_CACHE: Tuple[Optional[float], Optional[float], Optional[Dict[str, Dict[str, Any]]]] = (None, None, None)
 _STOCK_RS_MAP: Dict[str, int] = {}
 _SORTED_IBD_RAW: List[float] = []
+
+
+def _get_contraction_map() -> Dict[str, Dict[str, Any]]:
+    """Fast cached lookup of latest contraction/accumulation metrics per symbol."""
+    global _CONTRACTION_MAP_CACHE
+    spy_p = datastore.bar_path("SPY")
+    spy_mtime = spy_p.stat().st_mtime if spy_p.exists() else None
+    snap_p = contraction_engine.SNAPSHOT_PATH
+    snap_mtime = snap_p.stat().st_mtime if snap_p.exists() else None
+
+    if (
+        _CONTRACTION_MAP_CACHE[2] is not None
+        and _CONTRACTION_MAP_CACHE[0] == spy_mtime
+        and _CONTRACTION_MAP_CACHE[1] == snap_mtime
+    ):
+        return _CONTRACTION_MAP_CACHE[2]
+
+    cmap: Dict[str, Dict[str, Any]] = {}
+    try:
+        snap = contraction_engine.build_contraction_snapshot(force_refresh=False)
+        snap_mtime = snap_p.stat().st_mtime if snap_p.exists() else snap_mtime
+        if snap is not None and not snap.empty:
+            for row in snap.itertuples(index=False):
+                sym = str(getattr(row, "symbol", "")).upper()
+                if not sym:
+                    continue
+                cs = getattr(row, "contraction_score", None)
+                acc = getattr(row, "accum_score", None)
+                sqz = getattr(row, "squeeze_bars", 0)
+                cmap[sym] = {
+                    "contraction_score": (round(float(cs), 1) if cs is not None and pd.notna(cs) else None),
+                    "contraction_tier": str(getattr(row, "contraction_tier", "Loose") or "Loose"),
+                    "squeeze_bars": int(sqz) if sqz is not None and pd.notna(sqz) else 0,
+                    "accum_score": (round(float(acc), 1) if acc is not None and pd.notna(acc) else None),
+                    "is_buyout_pin": bool(getattr(row, "is_buyout_pin", False)),
+                }
+    except Exception:
+        pass
+
+    _CONTRACTION_MAP_CACHE = (spy_mtime, snap_mtime, cmap)
+    return cmap
+
+
+def _attach_contraction_fields(row: Dict[str, Any], sym: str, cmap: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    meta = cmap.get(sym)
+    if meta:
+        row.update(meta)
+    else:
+        row.setdefault("contraction_score", None)
+        row.setdefault("contraction_tier", "Loose")
+        row.setdefault("squeeze_bars", 0)
+        row.setdefault("accum_score", None)
+        row.setdefault("is_buyout_pin", False)
+    return row
+
+
+def _passes_contraction_filters(
+    row: Dict[str, Any],
+    min_coil: Optional[float] = None,
+    coil_tier: str = "all",
+    min_accum: Optional[float] = None,
+) -> bool:
+    cs = row.get("contraction_score")
+    acc = row.get("accum_score")
+    tier_val = row.get("contraction_tier") or "Loose"
+    is_pin = bool(row.get("is_buyout_pin", False)) or (tier_val == "Pinned")
+
+    if min_coil is not None and min_coil > 0:
+        if cs is None or float(cs) < float(min_coil):
+            return False
+
+    ct = (coil_tier or "all").strip().lower()
+    if ct == "coil_a_plus":
+        if is_pin or cs is None or float(cs) < 80.0:
+            return False
+    elif ct == "coiling_plus":
+        if is_pin or cs is None or float(cs) < 65.0:
+            return False
+    elif ct == "tightening_plus":
+        if is_pin or cs is None or float(cs) < 50.0:
+            return False
+    elif ct == "in_squeeze":
+        if int(row.get("squeeze_bars") or 0) <= 0:
+            return False
+    elif ct == "exclude_pinned":
+        if is_pin:
+            return False
+
+    if min_accum is not None and min_accum > 0:
+        if acc is None or float(acc) < float(min_accum):
+            return False
+    return True
+
+
+def _passes_undercut_filter(
+    row: Dict[str, Any],
+    undercut_low_only: bool = False,
+    undercut_threshold_atr: float = 0.0,
+) -> bool:
+    if not undercut_low_only:
+        return True
+    return undercut_detectors.is_first_undercut_at_threshold(
+        row.get("uc_cur_depth_atr"),
+        row.get("uc_prev_max_depth_atr"),
+        threshold_atr=undercut_threshold_atr,
+        has_pivot_low=bool(row.get("uc_has_pivot_low", False)),
+    )
 
 
 def _clean_exchange(val: Any, sym: Any = "") -> str:
@@ -245,6 +355,7 @@ def _get_live_bar_metrics(sym: str) -> Dict[str, Any]:
                 adr_pct_val = None
 
             dvol_m = float((c * v).tail(20).mean()) / 1e6
+            uc_state = undercut_detectors.compute_latest_pivot_low_undercut_state(df)
 
             metrics = {
                 "close": round(last_c, 2),
@@ -264,6 +375,7 @@ def _get_live_bar_metrics(sym: str) -> Dict[str, Any]:
                 "stage2": stage2,
                 "dollar_vol_m": round(dvol_m, 1),
                 "as_of": pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d"),
+                **uc_state,
             }
     except Exception:
         metrics = {}
@@ -284,6 +396,7 @@ def _compute_leading_stocks_universe() -> List[Dict[str, Any]]:
     labels.load()
     active_syms = sorted(_get_active_set())
     meta = _load_ticker_meta()
+    cmap = _get_contraction_map()
 
     def _worker(sym: str) -> Optional[Dict[str, Any]]:
         live = _get_live_bar_metrics(sym)
@@ -291,7 +404,7 @@ def _compute_leading_stocks_universe() -> List[Dict[str, Any]]:
             return None
         m = meta.get(sym, {"symbol": sym, "name": "", "exchange": "NASDAQ"})
         exch = _clean_exchange(m.get("exchange"), sym)
-        return {
+        row = {
             "symbol": sym,
             "exchange": exch,
             "full_symbol": f"{exch}:{sym}",
@@ -301,6 +414,7 @@ def _compute_leading_stocks_universe() -> List[Dict[str, Any]]:
             "rs_score": None,
             **live,
         }
+        return _attach_contraction_fields(row, sym, cmap)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         rows = [r for r in pool.map(_worker, active_syms) if r is not None]
@@ -498,7 +612,8 @@ def _build_etf_row(etf_sym: str, grp_name: str, kind: str) -> Dict[str, Any]:
     key = etf_sym.strip().upper()
     exch = _clean_exchange(None, key)
     live = _get_live_bar_metrics(key)
-    return {
+    cmap = _get_contraction_map()
+    row = {
         "symbol": key,
         "exchange": exch,
         "full_symbol": f"{exch}:{key}",
@@ -522,7 +637,11 @@ def _build_etf_row(etf_sym: str, grp_name: str, kind: str) -> Dict[str, Any]:
         "group_kind": kind,
         "is_target": False,
         "is_etf": True,
+        "uc_is_undercut": False,
     }
+    for col in undercut_detectors.UNDERCUT_LOW_COLS:
+        row[col] = live.get(col)
+    return _attach_contraction_fields(row, key, cmap)
 
 
 def _compute_leaders_board() -> Dict[str, Any]:
@@ -690,7 +809,13 @@ def _build_export_payload(
     scope: str = "active",
     min_price: float = 0.0,
     min_dvol_m: float = 0.0,
+    min_coil: Optional[float] = None,
+    coil_tier: str = "all",
+    min_accum: Optional[float] = None,
+    undercut_low_only: bool = False,
+    undercut_threshold_atr: float = 0.0,
     sort_by: str = "ret_1m",
+    sort_dir: str = "",
     fmt: str = "sections",
     target_symbol: str = "",
     strict_industry: bool = False,
@@ -700,6 +825,7 @@ def _build_export_payload(
     labels.load()
     active_set = _get_active_set()
     meta = _load_ticker_meta()
+    cmap = _get_contraction_map()
     target_key = labels._key(target_symbol) if target_symbol else ""
     target_ind = labels.sector(target_key) if target_key else None
 
@@ -741,7 +867,7 @@ def _build_export_payload(
             if min_dvol_m > 0 and (dv is None or dv < min_dvol_m):
                 return None
         exch = _clean_exchange(m.get("exchange"), sym)
-        return {
+        row = {
             "symbol": sym,
             "exchange": exch,
             "full_symbol": f"{exch}:{sym}",
@@ -766,6 +892,24 @@ def _build_export_payload(
             "is_target": bool(target_key and sym == target_key),
             "is_etf": False,
         }
+        for col in undercut_detectors.UNDERCUT_LOW_COLS:
+            row[col] = live.get(col)
+        row["uc_is_undercut"] = undercut_detectors.is_first_undercut_at_threshold(
+            row.get("uc_cur_depth_atr"),
+            row.get("uc_prev_max_depth_atr"),
+            threshold_atr=undercut_threshold_atr,
+            has_pivot_low=bool(row.get("uc_has_pivot_low", False)),
+        )
+        _attach_contraction_fields(row, sym, cmap)
+        if sym != target_key and not _passes_contraction_filters(row, min_coil=min_coil, coil_tier=coil_tier, min_accum=min_accum):
+            return None
+        if sym != target_key and undercut_low_only and not row["uc_is_undercut"]:
+            return None
+        return row
+
+    effective_dir = (sort_dir or "").strip().lower()
+    if effective_dir not in ("asc", "desc"):
+        effective_dir = "asc" if sort_by in ("symbol", "dist_52w") else "desc"
 
     def sort_key(row: Dict[str, Any]):
         if pin_target and row.get("is_target"):
@@ -775,12 +919,21 @@ def _build_export_payload(
         else:
             tier = 2
         if sort_by == "symbol":
-            return (tier, 0, row["symbol"])
-        if sort_by == "dist_52w":
-            val = row.get("dist_52w")
-            return (tier, 1 if val is None else 0, val if val is not None else 1e9, row["symbol"])
-        val = row.get(sort_by)
-        return (tier, 1 if val is None else 0, -(val if val is not None else -1e9), row["symbol"])
+            sym = row["symbol"]
+            if effective_dir == "desc":
+                rev_sym = tuple(-ord(ch) for ch in sym) + (1,)
+                return (tier, 0, rev_sym)
+            return (tier, 0, sym)
+        if sort_by == "coil_accum":
+            is_pin = bool(row.get("is_buyout_pin", False)) or (row.get("contraction_tier") == "Pinned")
+            cs, acc = row.get("contraction_score"), row.get("accum_score")
+            val = None if (is_pin or cs is None or acc is None) else (0.5 * float(cs) + 0.5 * float(acc))
+        else:
+            val = row.get(sort_by)
+        if val is None:
+            return (tier, 1, 0.0, row["symbol"])
+        num_val = float(val)
+        return (tier, 0, num_val if effective_dir == "asc" else -num_val, row["symbol"])
 
     sections: List[Dict[str, Any]] = []
     all_rows_map: Dict[str, Dict[str, Any]] = {}
@@ -805,6 +958,12 @@ def _build_export_payload(
 
         if include_etf and proxy_etf:
             etf_row = _build_etf_row(proxy_etf, grp_name, kind)
+            etf_row["uc_is_undercut"] = undercut_detectors.is_first_undercut_at_threshold(
+                etf_row.get("uc_cur_depth_atr"),
+                etf_row.get("uc_prev_max_depth_atr"),
+                threshold_atr=undercut_threshold_atr,
+                has_pivot_low=bool(etf_row.get("uc_has_pivot_low", False)),
+            )
             rows.append(etf_row)
             if proxy_etf not in all_rows_map:
                 all_rows_map[proxy_etf] = etf_row
@@ -867,6 +1026,12 @@ def api_leading_stocks():
     trend = (request.args.get("trend", "all") or "all").strip().lower()
     theme_f = (request.args.get("theme", "all") or "all").strip()
     ind_f = (request.args.get("industry", "all") or "all").strip()
+    min_coil = request.args.get("min_coil", default=None, type=float)
+    coil_tier = (request.args.get("coil_tier", "all") or "all").strip().lower()
+    min_accum = request.args.get("min_accum", default=None, type=float)
+    undercut_low_only = (request.args.get("undercut_low_only", "false") or "false").strip().lower() in ("true", "1")
+    uc_thr_raw = request.args.get("undercut_threshold_atr", default=None, type=float)
+    undercut_threshold_atr = 0.0 if uc_thr_raw is None else uc_thr_raw
     sort_by = (request.args.get("sort_by", "rs_score") or "rs_score").strip()
     sort_dir = (request.args.get("sort_dir", "desc") or "desc").strip().lower()
     download = request.args.get("download", "0") == "1"
@@ -895,7 +1060,17 @@ def api_leading_stocks():
             continue
         if ind_f and ind_f.lower() != "all" and r.get("industry") != ind_f:
             continue
-        out.append(r)
+        if not _passes_contraction_filters(r, min_coil=min_coil, coil_tier=coil_tier, min_accum=min_accum):
+            continue
+        is_uc = undercut_detectors.is_first_undercut_at_threshold(
+            r.get("uc_cur_depth_atr"),
+            r.get("uc_prev_max_depth_atr"),
+            threshold_atr=undercut_threshold_atr,
+            has_pivot_low=bool(r.get("uc_has_pivot_low", False)),
+        )
+        if undercut_low_only and not is_uc:
+            continue
+        out.append({**r, "uc_is_undercut": is_uc})
 
     rev = (sort_dir != "asc")
     if sort_by == "symbol":
@@ -1006,6 +1181,9 @@ def api_chart(symbol: str):
     live = _get_live_bar_metrics(sym)
     meta = _load_ticker_meta().get(sym, {})
     exch = _clean_exchange(meta.get("exchange"), sym)
+    contraction_payload = contraction_engine.compute_latest_contraction(df_full)
+    overlays_payload = contraction_engine.compute_chart_overlays(df_full, window=len(bars))
+    undercut_payload = undercut_detectors.compute_latest_pivot_low_undercut_state(df_full)
 
     return jsonify({
         "symbol": sym,
@@ -1030,6 +1208,9 @@ def api_chart(symbol: str):
         "sma50": sma50,
         "sma200": sma200,
         "rs_line": rs_line,
+        "contraction": contraction_payload,
+        "overlays": overlays_payload,
+        "undercut": undercut_payload,
     })
 
 
@@ -1095,7 +1276,14 @@ def api_export():
     scope = request.args.get("scope", "active")
     min_price = request.args.get("min_price", default=0.0, type=float) or 0.0
     min_dvol_m = request.args.get("min_dvol_m", default=0.0, type=float) or 0.0
+    min_coil = request.args.get("min_coil", default=None, type=float)
+    coil_tier = (request.args.get("coil_tier", "all") or "all").strip().lower()
+    min_accum = request.args.get("min_accum", default=None, type=float)
+    undercut_low_only = (request.args.get("undercut_low_only", "false") or "false").strip().lower() in ("true", "1")
+    uc_thr_raw = request.args.get("undercut_threshold_atr", default=None, type=float)
+    undercut_threshold_atr = 0.0 if uc_thr_raw is None else uc_thr_raw
     sort_by = request.args.get("sort_by", "ret_1m")
+    sort_dir = request.args.get("sort_dir", "")
     fmt = request.args.get("format", "sections")
     target_symbol = request.args.get("target", "").strip().upper()
     strict_industry = request.args.get("strict_industry", "0") == "1"
@@ -1110,7 +1298,13 @@ def api_export():
         scope=scope,
         min_price=min_price,
         min_dvol_m=min_dvol_m,
+        min_coil=min_coil,
+        coil_tier=coil_tier,
+        min_accum=min_accum,
+        undercut_low_only=undercut_low_only,
+        undercut_threshold_atr=undercut_threshold_atr,
         sort_by=sort_by,
+        sort_dir=sort_dir,
         fmt=fmt,
         target_symbol=target_symbol,
         strict_industry=strict_industry,
@@ -1362,6 +1556,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .tp-ok { background: rgba(16,185,129,0.16); color: #34d399; }
   .tp-no { background: rgba(239,68,68,0.16); color: #f87171; }
   .tp-stg2 { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+  .coil-pill {
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid transparent;
+  }
+  .coil-aplus { background: rgba(234,179,8,0.16); color: #fbbf24; border-color: rgba(234,179,8,0.45); }
+  .coil-coiling { background: rgba(6,182,212,0.16); color: #22d3ee; border-color: rgba(6,182,212,0.4); }
+  .coil-tight { background: rgba(148,163,184,0.14); color: #cbd5e1; border-color: rgba(148,163,184,0.3); }
+  .coil-pinned { background: rgba(100,116,139,0.14); color: #64748b; border-color: rgba(100,116,139,0.25); }
+  .coil-loose { color: #64748b; }
+  .uc-hit { background: rgba(244,63,94,0.16); color: #fb7185; border-color: rgba(244,63,94,0.4); }
   .tag-mini {
     display: inline-block; padding: 1px 5px; margin: 1px 3px 1px 0; border-radius: 4px;
     font-size: 10px; background: rgba(56,189,248,0.12); color: #7dd3fc; cursor: pointer;
@@ -1527,6 +1731,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <option value="all" selected>All Themes</option>
               </select>
             </div>
+            <div class="ctrl-grp">
+              <span>Coil:</span>
+              <select id="ls-coil-tier" onchange="loadLeadingStocks()">
+                <option value="all" selected>All Coils</option>
+                <option value="coil_a_plus">Coil A+ (≥80)</option>
+                <option value="coiling_plus">Coiling (≥65)</option>
+                <option value="tightening_plus">Tightening (≥50)</option>
+                <option value="in_squeeze">TTM Squeeze</option>
+                <option value="exclude_pinned">Exclude Pinned</option>
+              </select>
+              <input id="ls-min-coil" type="number" min="0" max="100" step="5" placeholder="Min" title="Min Contraction Score (0-100)" onchange="loadLeadingStocks()">
+            </div>
+            <div class="ctrl-grp">
+              <span>Min Acc:</span>
+              <input id="ls-min-accum" type="number" min="0" max="100" step="5" placeholder="0" title="Min Accumulation Score (0-100)" onchange="loadLeadingStocks()">
+            </div>
+            <label class="ctrl-check" title="First undercut of recent confirmed SwingPivots daily low. Positive = below pivot low; 0 = touches/breaches; negative = approaching from above. Resets only on a new confirmed pivot low.">
+              <input id="ls-undercut-low" type="checkbox" onchange="loadLeadingStocks()"> Undercut Low
+            </label>
+            <div class="ctrl-grp">
+              <span title="ATR-fraction threshold: >0 below pivot low, 0 exact touch, <0 approaching from above">UC Thr:</span>
+              <input id="ls-undercut-thr" type="number" value="0.0" step="0.05" style="width:58px;" onchange="loadLeadingStocks()">
+            </div>
             <span id="ls-count-badge" class="mono" style="color:var(--accent); font-weight:700; font-size:11.5px;">0 stocks</span>
             <div class="spacer"></div>
             <button class="btn btn-primary" onclick="copyLeadingStocks()">📋 Copy for TV</button>
@@ -1539,6 +1766,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                   <th>#</th>
                   <th class="sortable" onclick="sortLeadingStocks('symbol')">Symbol</th>
                   <th class="sortable" onclick="sortLeadingStocks('rs_score')">RS ▾</th>
+                  <th class="sortable" onclick="sortLeadingStocks('contraction_score')" title="Long-Horizon Contraction Score (0-100)">Coil</th>
+                  <th class="sortable" onclick="sortLeadingStocks('accum_score')" title="Institutional Accumulation Score (0-100)">Accum</th>
+                  <th class="sortable" onclick="sortLeadingStocks('uc_cur_depth_atr')" title="Current bar undercut depth vs recent confirmed SwingPivots low (in ATRs)">UC Low</th>
                   <th>Price</th>
                   <th class="sortable" onclick="sortLeadingStocks('pct_change')">1D %</th>
                   <th class="sortable" onclick="sortLeadingStocks('ret_1w')">1W %</th>
@@ -1553,7 +1783,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </tr>
               </thead>
               <tbody id="leading-stocks-tbody">
-                <tr><td colspan="14" class="empty-state">Loading IBD 1-99 leading stocks...</td></tr>
+                <tr><td colspan="17" class="empty-state">Loading IBD 1-99 leading stocks...</td></tr>
               </tbody>
             </table>
           </div>
@@ -1579,13 +1809,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
             <div class="ctrl-grp">
               <span>Sort:</span>
-              <select id="sel-sort" onchange="refreshExport()">
+              <select id="sel-sort" onchange="onPeerSortDropdownChange()">
                 <option value="rs_score">RS Score</option>
+                <option value="contraction_score">Coil Score</option>
+                <option value="accum_score">Accum Score</option>
+                <option value="coil_accum">Coil + Accum</option>
+                <option value="uc_cur_depth_atr">UC Low (ATR)</option>
                 <option value="ret_1m" selected>1M %</option>
                 <option value="ret_3m">3M %</option>
                 <option value="ret_1w">1W %</option>
                 <option value="pct_change">1D %</option>
                 <option value="dist_52w">% off 52W</option>
+                <option value="close">Price</option>
+                <option value="adr_pct">ADR %</option>
                 <option value="dollar_vol_m">$Vol (20D)</option>
                 <option value="symbol">Symbol (A-Z)</option>
               </select>
@@ -1593,6 +1829,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <label class="ctrl-check" title="Include the group's proxy ETF at the top of the list and TradingView export">
               <input id="chk-etf" type="checkbox" checked onchange="refreshExport()"> Include Proxy ETF
             </label>
+            <label class="ctrl-check" title="First undercut of recent confirmed SwingPivots daily low. Positive = below pivot low; 0 = touches/breaches; negative = approaching from above. Resets only on a new confirmed pivot low.">
+              <input id="chk-peer-undercut-low" type="checkbox" onchange="refreshExport()"> Undercut Low
+            </label>
+            <div class="ctrl-grp">
+              <span title="ATR-fraction threshold: >0 below pivot low, 0 exact touch, <0 approaching from above">UC Thr:</span>
+              <input id="inp-peer-undercut-thr" type="number" value="0.0" step="0.05" style="width:56px;" onchange="refreshExport()">
+            </div>
             <label id="lbl-strict" class="ctrl-check" style="display:none;" title="Restrict selected theme to peers in the exact same Industry as your searched stock">
               <input id="chk-strict" type="checkbox" onchange="refreshExport()"> Strict Peers
             </label>
@@ -1613,23 +1856,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <table>
               <thead>
                 <tr>
-                  <th>Symbol</th>
-                  <th>RS</th>
-                  <th>Price</th>
-                  <th>1D %</th>
-                  <th>1W %</th>
-                  <th>1M %</th>
-                  <th>3M %</th>
-                  <th>% off 52W</th>
-                  <th>ADR %</th>
+                  <th class="sortable" onclick="sortPeers('symbol')">Symbol</th>
+                  <th class="sortable" onclick="sortPeers('rs_score')">RS</th>
+                  <th class="sortable" onclick="sortPeers('contraction_score')" title="Long-Horizon Contraction Score (0-100)">Coil</th>
+                  <th class="sortable" onclick="sortPeers('accum_score')" title="Institutional Accumulation Score (0-100)">Accum</th>
+                  <th class="sortable" onclick="sortPeers('uc_cur_depth_atr')" title="Current bar undercut depth vs recent confirmed SwingPivots low (in ATRs)">UC Low</th>
+                  <th class="sortable" onclick="sortPeers('close')">Price</th>
+                  <th class="sortable" onclick="sortPeers('pct_change')">1D %</th>
+                  <th class="sortable" onclick="sortPeers('ret_1w')">1W %</th>
+                  <th class="sortable" onclick="sortPeers('ret_1m')">1M %</th>
+                  <th class="sortable" onclick="sortPeers('ret_3m')">3M %</th>
+                  <th class="sortable" onclick="sortPeers('dist_52w')">% off 52W</th>
+                  <th class="sortable" onclick="sortPeers('adr_pct')">ADR %</th>
                   <th>Trend</th>
-                  <th>$Vol</th>
+                  <th class="sortable" onclick="sortPeers('dollar_vol_m')">$Vol</th>
                   <th>Industry</th>
                   <th>Themes</th>
                 </tr>
               </thead>
               <tbody id="stocks-tbody">
-                <tr><td colspan="13" class="empty-state">Select a group from the left sidebar or from the <b>🏆 Leading Sectors &amp; Themes</b> board.</td></tr>
+                <tr><td colspan="16" class="empty-state">Select a group from the left sidebar or from the <b>🏆 Leading Sectors &amp; Themes</b> board.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1648,6 +1894,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <span><span class="leg-dot" style="background:#64748b;"></span>SMA200</span>
             <span><span class="leg-dot" style="background:#a855f7;"></span>RS vs SPY</span>
             <span><span class="leg-dot" style="background:#fbbf24;"></span>RS 21E</span>
+            <label class="ctrl-check" style="font-size:10.5px;" title="Overlay BB(20,2σ) & KC(20,1.5 ATR20)"><input type="checkbox" id="ch-ov-sqz" onchange="toggleChartOverlays()"> BB/KC Squeeze</label>
+            <label class="ctrl-check" style="font-size:10.5px;" title="Overlay causal 35-bar TrendLab OLS envelope"><input type="checkbox" id="ch-ov-ols" onchange="toggleChartOverlays()"> OLS Envelope</label>
             <button class="btn" style="padding:2px 7px; font-size:10.5px;" onclick="resetChartZoom()">Reset Zoom</button>
           </div>
         </div>
@@ -1692,6 +1940,8 @@ let displayedPeerRows = [];
 let activeLeaderIdx = -1;
 let activeStockIdx = -1;
 let activePeerIdx = -1;
+let peerSortBy = 'ret_1m';
+let peerSortDir = 'desc';
 
 // 8786-style LightweightCharts state
 let chart = null;
@@ -1702,8 +1952,16 @@ let ema10Series = null;
 let ema20Series = null;
 let sma50Series = null;
 let sma200Series = null;
+let bbUpperSeries = null;
+let bbLowerSeries = null;
+let kcUpperSeries = null;
+let kcLowerSeries = null;
+let olsUpperSeries = null;
+let olsLowerSeries = null;
 let rsLineSeries = null;
 let rsMaSeries = null;
+let pivotLowLine = null;
+let lastChartUndercut = null;
 let hasLoadedChart = false;
 let prevChartBarCount = 0;
 let chartLoadSeq = 0;
@@ -1731,6 +1989,65 @@ function rsPillHtml(rs) {
   if (rs === null || rs === undefined) return '<span style="color:var(--dim);">--</span>';
   const cls = rs >= 80 ? 'rs-hi' : (rs >= 65 ? 'rs-midhi' : (rs >= 40 ? 'rs-mid' : 'rs-lo'));
   return `<span class="rs-pill ${cls}">${rs}</span>`;
+}
+
+function coilPillHtml(r) {
+  if (!r) return '<span class="coil-loose">--</span>';
+  if (r.contraction_tier === 'Pinned' || r.is_buyout_pin) {
+    return '<span class="coil-pill coil-pinned" title="Buyout / deal pin vetoed">Pinned</span>';
+  }
+  if (r.contraction_score === null || r.contraction_score === undefined) {
+    return '<span class="coil-loose">--</span>';
+  }
+  const sc = Math.round(Number(r.contraction_score));
+  const sqz = (r.squeeze_bars && r.squeeze_bars > 0) ? `·${r.squeeze_bars}b` : '';
+  const cls = sc >= 80 ? 'coil-pill coil-aplus' : (sc >= 65 ? 'coil-pill coil-coiling' : (sc >= 50 ? 'coil-pill coil-tight' : 'coil-loose mono'));
+  return `<span class="${cls}" title="${r.contraction_tier || ''}">${sc}${sqz}</span>`;
+}
+
+function accumCellHtml(val) {
+  if (val === null || val === undefined) return '<span class="mono" style="color:var(--dim);">--</span>';
+  const acc = Math.round(Number(val));
+  const cls = acc >= 65 ? 'pos' : (acc < 40 ? 'neg' : '');
+  const wt = acc >= 65 ? 'font-weight:700;' : '';
+  const col = cls ? '' : 'color:var(--muted);';
+  return `<span class="mono ${cls}" style="${wt}${col}">${acc}</span>`;
+}
+
+function ucCellHtml(r) {
+  if (!r || !r.uc_has_pivot_low || r.uc_cur_depth_atr === null || r.uc_cur_depth_atr === undefined) {
+    return '<span class="mono" style="color:var(--dim);">--</span>';
+  }
+  const depth = Number(r.uc_cur_depth_atr);
+  const sign = depth > 0 ? '+' : '';
+  const pPrice = r.uc_pivot_low_price != null ? `$${Number(r.uc_pivot_low_price).toFixed(2)}` : '--';
+  const tip = `Pivot Low ${pPrice} (${r.uc_pivot_low_date || '--'}, ${r.uc_pivot_low_tag || '--'})`;
+  if (r.uc_is_undercut) {
+    return `<span class="coil-pill uc-hit" title="${tip}">${sign}${depth.toFixed(2)} ATR</span>`;
+  }
+  return `<span class="mono" style="color:var(--muted);" title="${tip}">${sign}${depth.toFixed(2)}</span>`;
+}
+
+function updatePivotLowLine() {
+  if (!candleSeries) return;
+  if (pivotLowLine) {
+    candleSeries.removePriceLine(pivotLowLine);
+    pivotLowLine = null;
+  }
+  const ucOn = (mainView === 'stocks' && Boolean(document.getElementById('ls-undercut-low')?.checked))
+    || (mainView === 'peers' && Boolean(document.getElementById('chk-peer-undercut-low')?.checked));
+  if (ucOn && lastChartUndercut && lastChartUndercut.uc_has_pivot_low && lastChartUndercut.uc_pivot_low_price > 0) {
+    const pPrice = Number(lastChartUndercut.uc_pivot_low_price);
+    const pDate = lastChartUndercut.uc_pivot_low_date || '';
+    pivotLowLine = candleSeries.createPriceLine({
+      price: pPrice,
+      color: '#f43f5e',
+      lineWidth: 1.5,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: `Pivot Low $${pPrice.toFixed(2)}${pDate ? ' (' + pDate + ')' : ''}`,
+    });
+  }
 }
 
 // ============================================================================
@@ -1813,6 +2130,31 @@ function initChart() {
   sma50Series = chart.addLineSeries({ color: '#ef4444', lineWidth: 1.5, title: 'SMA50' });
   sma200Series = chart.addLineSeries({ color: '#64748b', lineWidth: 1.5, title: 'SMA200' });
 
+  bbUpperSeries = chart.addLineSeries({
+    color: '#22d3ee', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  bbLowerSeries = chart.addLineSeries({
+    color: '#22d3ee', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  kcUpperSeries = chart.addLineSeries({
+    color: '#fb923c', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  kcLowerSeries = chart.addLineSeries({
+    color: '#fb923c', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  olsUpperSeries = chart.addLineSeries({
+    color: '#a855f7', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+  olsLowerSeries = chart.addLineSeries({
+    color: '#a855f7', lineWidth: 1.5, lineStyle: LightweightCharts.LineStyle.Solid,
+    visible: false, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false
+  });
+
   chart.subscribeCrosshairMove(param => {
     const hud = document.getElementById('chart_hud');
     if (!param || !param.time || !param.seriesData || !param.seriesData.get(candleSeries)) {
@@ -1846,6 +2188,18 @@ function initChart() {
     }
   });
   ro.observe(container);
+}
+
+function toggleChartOverlays() {
+  if (!chart) return;
+  const showSqz = Boolean(document.getElementById('ch-ov-sqz')?.checked);
+  const showOls = Boolean(document.getElementById('ch-ov-ols')?.checked);
+  if (bbUpperSeries) bbUpperSeries.applyOptions({ visible: showSqz });
+  if (bbLowerSeries) bbLowerSeries.applyOptions({ visible: showSqz });
+  if (kcUpperSeries) kcUpperSeries.applyOptions({ visible: showSqz });
+  if (kcLowerSeries) kcLowerSeries.applyOptions({ visible: showSqz });
+  if (olsUpperSeries) olsUpperSeries.applyOptions({ visible: showOls });
+  if (olsLowerSeries) olsLowerSeries.applyOptions({ visible: showOls });
 }
 
 function resetChartZoom() {
@@ -1884,6 +2238,15 @@ async function loadChartForSymbol(sym, contextLabel = '', fallbackSym = '') {
     sma50Series.setData(data.sma50 || []);
     sma200Series.setData(data.sma200 || []);
 
+    const ov = data.overlays || {};
+    if (bbUpperSeries) bbUpperSeries.setData(ov.bb_upper || []);
+    if (bbLowerSeries) bbLowerSeries.setData(ov.bb_lower || []);
+    if (kcUpperSeries) kcUpperSeries.setData(ov.kc_upper || []);
+    if (kcLowerSeries) kcLowerSeries.setData(ov.kc_lower || []);
+    if (olsUpperSeries) olsUpperSeries.setData(ov.ols_upper || []);
+    if (olsLowerSeries) olsLowerSeries.setData(ov.ols_lower || []);
+    toggleChartOverlays();
+
     if (data.rs_line && data.rs_line.length) {
       rsLineSeries.setData(data.rs_line.map(x => ({ time: x.time, value: x.value })));
       rsMaSeries.setData(data.rs_line.map(x => ({ time: x.time, value: x.ma })));
@@ -1896,6 +2259,9 @@ async function loadChartForSymbol(sym, contextLabel = '', fallbackSym = '') {
     chart.priceScale('right').applyOptions({ autoScale: true, scaleMargins: { top: 0.08, bottom: 0.28 } });
     chart.priceScale('volume').applyOptions({ autoScale: true, scaleMargins: { top: 0.82, bottom: 0.0 } });
     chart.priceScale('rs_scale').applyOptions({ autoScale: true, scaleMargins: { top: 0.70, bottom: 0.16 } });
+
+    lastChartUndercut = data.undercut || null;
+    updatePivotLowLine();
 
     const n = data.bars.length;
     prevChartBarCount = n;
@@ -1916,9 +2282,17 @@ async function loadChartForSymbol(sym, contextLabel = '', fallbackSym = '') {
     const rsTxt = data.rs_score != null ? ` · RS ${data.rs_score}` : '';
     const adrTxt = data.adr_pct != null ? ` · ADR ${data.adr_pct.toFixed(1)}%` : '';
     const dvTxt = data.dollar_vol_m != null ? ` · $Vol $${data.dollar_vol_m.toFixed(1)}M` : '';
+    const co = data.contraction || {};
+    let coilTxt = '';
+    if (co.contraction_tier === 'Pinned') coilTxt = ' · Coil Pinned';
+    else if (co.contraction_score != null) {
+      const sqz = co.squeeze_bars > 0 ? `/${co.squeeze_bars}b` : '';
+      const acc = co.accum_score != null ? ` · Acc ${Math.round(co.accum_score)}` : '';
+      coilTxt = ` · Coil ${Math.round(co.contraction_score)}${sqz}${acc}`;
+    }
     const pxTxt = data.close != null ? `$${data.close.toFixed(2)} (${fmtPct(data.pct_change)})` : '';
     document.getElementById('ch-sym').textContent = data.full_symbol || data.symbol;
-    document.getElementById('ch-meta').innerHTML = `${ctxNote}<b>${data.name || ''}</b> ${pxTxt}${rsTxt}${adrTxt}${dvTxt}${fbNote}`;
+    document.getElementById('ch-meta').innerHTML = `${ctxNote}<b>${data.name || ''}</b> ${pxTxt}${rsTxt}${coilTxt}${adrTxt}${dvTxt}${fbNote}`;
   } catch (err) {
     console.error('Chart load error:', err);
   }
@@ -1938,6 +2312,7 @@ function setMainView(view) {
   if (view === 'stocks' && !lsLoadedOnce) {
     loadLeadingStocks();
   }
+  updatePivotLowLine();
 }
 
 async function init() {
@@ -2113,6 +2488,13 @@ function buildLeadingStocksParams() {
   p.set('min_adr_pct', document.getElementById('ls-min-adr').value || '0');
   p.set('trend', document.getElementById('ls-trend').value || 'all');
   p.set('theme', document.getElementById('ls-theme').value || 'all');
+  p.set('coil_tier', document.getElementById('ls-coil-tier')?.value || 'all');
+  const minCoilVal = document.getElementById('ls-min-coil')?.value || '';
+  if (minCoilVal) p.set('min_coil', minCoilVal);
+  const minAccVal = document.getElementById('ls-min-accum')?.value || '';
+  if (minAccVal) p.set('min_accum', minAccVal);
+  p.set('undercut_low_only', document.getElementById('ls-undercut-low')?.checked ? 'true' : 'false');
+  p.set('undercut_threshold_atr', document.getElementById('ls-undercut-thr')?.value || '0.0');
   p.set('sort_by', lsSortBy);
   p.set('sort_dir', lsSortDir);
   return p;
@@ -2121,7 +2503,7 @@ function buildLeadingStocksParams() {
 async function loadLeadingStocks() {
   lsLoadedOnce = true;
   const tbody = document.getElementById('leading-stocks-tbody');
-  tbody.innerHTML = '<tr><td colspan="14" class="empty-state">Scanning active universe for IBD RS leaders...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="17" class="empty-state">Scanning active universe for IBD RS leaders...</td></tr>';
   try {
     const p = buildLeadingStocksParams();
     const res = await fetch('/api/leading_stocks?' + p.toString());
@@ -2133,9 +2515,11 @@ async function loadLeadingStocks() {
     renderLeadingStocksTable();
     if (lsRows.length > 0 && mainView === 'stocks') {
       selectLeadingStockRow(0, false);
+    } else {
+      updatePivotLowLine();
     }
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="14" class="empty-state">Error: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="17" class="empty-state">Error: ${err.message}</td></tr>`;
   }
 }
 
@@ -2153,7 +2537,7 @@ function renderLeadingStocksTable() {
   const tbody = document.getElementById('leading-stocks-tbody');
   tbody.innerHTML = '';
   if (!lsRows.length) {
-    tbody.innerHTML = '<tr><td colspan="14" class="empty-state">No stocks match the current RS / Liquidity / ADR / Trend filters.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="17" class="empty-state">No stocks match the current RS / Liquidity / ADR / Trend / Coil / Undercut filters.</td></tr>';
     return;
   }
   lsRows.forEach((r, idx) => {
@@ -2173,6 +2557,9 @@ function renderLeadingStocksTable() {
       <td class="mono" style="color:var(--dim);">${idx + 1}</td>
       <td class="mono" style="font-weight:700; color:#fff;">${r.symbol} <span style="font-size:10px; color:var(--dim); font-weight:400;">${r.exchange}</span></td>
       <td>${rsPillHtml(r.rs_score)}</td>
+      <td>${coilPillHtml(r)}</td>
+      <td>${accumCellHtml(r.accum_score)}</td>
+      <td>${ucCellHtml(r)}</td>
       <td class="mono">${px}</td>
       <td class="mono ${pctCls(r.pct_change)}">${fmtPct(r.pct_change)}</td>
       <td class="mono ${pctCls(r.ret_1w)}">${fmtPct(r.ret_1w)}</td>
@@ -2346,6 +2733,28 @@ function renderSelectedBar(breadth) {
   }
 }
 
+function sortPeers(col) {
+  if (peerSortBy === col) {
+    peerSortDir = (peerSortDir === 'desc') ? 'asc' : 'desc';
+  } else {
+    peerSortBy = col;
+    peerSortDir = (col === 'symbol' || col === 'dist_52w') ? 'asc' : 'desc';
+  }
+  const sel = document.getElementById('sel-sort');
+  if (sel) {
+    const hasOpt = Array.from(sel.options).some(o => o.value === col);
+    if (hasOpt) sel.value = col;
+  }
+  refreshExport();
+}
+
+function onPeerSortDropdownChange() {
+  const sel = document.getElementById('sel-sort');
+  peerSortBy = sel ? sel.value : 'ret_1m';
+  peerSortDir = (peerSortBy === 'symbol' || peerSortBy === 'dist_52w') ? 'asc' : 'desc';
+  refreshExport();
+}
+
 function buildQueryParams() {
   const p = new URLSearchParams();
   if (selectedThemes.size) p.set('themes', Array.from(selectedThemes).join('||'));
@@ -2354,9 +2763,12 @@ function buildQueryParams() {
   p.set('scope', document.getElementById('sel-scope').value);
   p.set('min_price', document.getElementById('inp-min-price').value || '0');
   p.set('min_dvol_m', document.getElementById('inp-min-dvol').value || '0');
-  p.set('sort_by', document.getElementById('sel-sort').value);
+  p.set('sort_by', peerSortBy);
+  p.set('sort_dir', peerSortDir);
   p.set('format', 'sections');
   p.set('include_etf', document.getElementById('chk-etf').checked ? '1' : '0');
+  p.set('undercut_low_only', document.getElementById('chk-peer-undercut-low')?.checked ? 'true' : 'false');
+  p.set('undercut_threshold_atr', document.getElementById('inp-peer-undercut-thr')?.value || '0.0');
   if (targetStock && targetStock.symbol) {
     p.set('target', targetStock.symbol);
     p.set('strict_industry', document.getElementById('chk-strict').checked ? '1' : '0');
@@ -2384,7 +2796,7 @@ async function refreshExport() {
     displayedPeerRows = [];
     activePeerIdx = -1;
     document.getElementById('export-count').textContent = '0 symbols';
-    document.getElementById('stocks-tbody').innerHTML = '<tr><td colspan="13" class="empty-state">Pick any Theme, Industry, or Sector on the left, or use the Leaders Board.</td></tr>';
+    document.getElementById('stocks-tbody').innerHTML = '<tr><td colspan="16" class="empty-state">Pick any Theme, Industry, or Sector on the left, or use the Leaders Board.</td></tr>';
     return;
   }
   try {
@@ -2401,7 +2813,8 @@ async function refreshExport() {
     const tbody = document.getElementById('stocks-tbody');
     tbody.innerHTML = '';
     if (!displayedPeerRows.length) {
-      tbody.innerHTML = '<tr><td colspan="13" class="empty-state">No peers match the current filters.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="16" class="empty-state">No peers match the current filters.</td></tr>';
+      updatePivotLowLine();
       return;
     }
     displayedPeerRows.forEach((r, idx) => {
@@ -2419,6 +2832,9 @@ async function refreshExport() {
       tr.innerHTML = `
         <td class="mono" style="font-weight:700; color:#fff;">${prefix}${r.symbol} <span style="font-size:10px; color:var(--dim); font-weight:400;">${r.exchange}</span></td>
         <td>${rsPillHtml(r.rs_score)}</td>
+        <td>${coilPillHtml(r)}</td>
+        <td>${accumCellHtml(r.accum_score)}</td>
+        <td>${ucCellHtml(r)}</td>
         <td class="mono">${px}</td>
         <td class="mono ${pctCls(r.pct_change)}">${fmtPct(r.pct_change)}</td>
         <td class="mono ${pctCls(r.ret_1w)}">${fmtPct(r.ret_1w)}</td>
@@ -2444,6 +2860,8 @@ async function refreshExport() {
 
     if (displayedPeerRows.length > 0 && mainView === 'peers') {
       selectPeerRow(0, false);
+    } else {
+      updatePivotLowLine();
     }
   } catch (err) {
     console.error('Export fetch error:', err);

@@ -1,0 +1,559 @@
+//@version=6
+// =============================================================================
+// Undercut MA & Gap Alerts (8796 Parity)
+// Implements exact 8796 rules for:
+//   1. `undercut_ma` (undercut_detectors.py): 10 EMA, 20 EMA, 50 SMA undercut
+//      after >= N consecutive confirmed closes strictly above the MA, with
+//      strict close-above-MA reclaim gating before re-triggering on that MA.
+//   2. `undercut_gap` / Drendel Gaps (drendel_gaps.py): 3-state gap tracking
+//      (Untested, Support, Resistance) with Rules A/B/C/D and Support Gap
+//      undercut from above (requires prior close > top before arming/re-arming).
+// Intraday Behavior on Daily Chart:
+//   - All historical state updates (MA streaks, reclaim latches, Drendel Gap
+//     Rules A/B/C/D) commit ONLY inside `if barstate.isconfirmed` so intraday
+//     ticks never mutate prior state.
+//   - On the developing Daily bar, `low` and `atrVal` are evaluated on every
+//     realtime tick against the prior-bar-settled MA/Gap state and gated by
+//     distance from 50 SMA < maxExt50Atr * ATR(14).
+// =============================================================================
+indicator(
+  title="Undercut MA & Gap Alerts (8796)",
+  shorttitle="UC MA+Gap",
+  overlay=true,
+  max_boxes_count=250,
+  max_labels_count=200
+)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpMA = "1. MA Undercut (undercut_ma)"
+enableMA       = input.bool(true,  "Enable MA Undercut Alerts", group=grpMA)
+useEma10       = input.bool(true,  "Watch 10 EMA", group=grpMA)
+useEma20       = input.bool(true,  "Watch 20 EMA", group=grpMA)
+useSma50       = input.bool(true,  "Watch 50 SMA", group=grpMA)
+maMinBarsAbove = input.int(5,      "Min Prior Closes Above MA", minval=1, group=grpMA)
+maThrAtr       = input.float(0.0,  "MA Threshold (ATR)", step=0.05, group=grpMA,
+  tooltip="0.0 = low touches or breaches MA; >0 = deeper breach below MA; <0 = approaches MA within |thr|*ATR.")
+
+grpGap = "2. Gap Undercut (Drendel Gaps)"
+enableGap     = input.bool(true, "Enable Gap Undercut Alerts", group=grpGap)
+gapScope      = input.string("Support Only", "Gap Scope",
+  options=["Support Only", "Untested Only", "Support + Untested"], group=grpGap)
+gapThrAtr     = input.float(0.0, "Gap Threshold (ATR)", step=0.05, group=grpGap,
+  tooltip="0.0 = low touches or enters top of gap; >0 = deeper into gap; <0 = approaches gap top within |thr|*ATR.")
+maxActiveGaps = input.int(60,    "Max Tracked Active Gaps", minval=10, maxval=200, group=grpGap)
+
+grpConf = "3. Intraday 5m Confirmation & RTH"
+rthOnly     = input.bool(true,  "RTH Only (09:30-16:00 ET)", group=grpConf,
+  tooltip="Only evaluate 5m bars and fire intraday alerts during Regular Trading Hours.")
+rthSession  = input.session("0930-1600", "RTH Session Window", group=grpConf)
+rthTz       = input.string("America/New_York", "RTH Timezone", group=grpConf)
+confirmMode = input.string("None (Immediate on Undercut)", "Post-Undercut 5m Confirmation",
+  options=["None (Immediate on Undercut)", "5m MACD (6,20,9) Bullish Flip", "5m Above / Reclaim VWAP", "5m MACD Flip OR Above VWAP", "5m MACD Flip AND Above VWAP"],
+  group=grpConf)
+ltfTf       = input.timeframe("5", "Confirmation Lower Timeframe", group=grpConf)
+reqClosed5m = input.bool(true,  "Require Closed 5m Bar", group=grpConf,
+  tooltip="When enabled, waits for the 5m bar to close before confirming MACD flip or VWAP. Applies when a 5m confirmation mode is selected.")
+macdFast    = input.int(6,  "Gil Morales MACD Fast", minval=1, group=grpConf)
+macdSlow    = input.int(20, "Gil Morales MACD Slow", minval=2, group=grpConf)
+macdSig     = input.int(9,  "Gil Morales MACD Signal", minval=1, group=grpConf)
+
+grpExt = "4. Extension & ATR Gate"
+atrLen       = input.int(14,    "ATR Length (Wilder)", minval=1, group=grpExt)
+useExtFilter = input.bool(true, "Require Distance from 50 SMA < Max ATR", group=grpExt)
+maxExt50Atr  = input.float(4.0, "Max Distance from 50 SMA (ATR)", minval=0.1, step=0.25, group=grpExt)
+
+grpVis = "5. Visuals & HUD"
+showMAs     = input.bool(true,  "Plot 10 EMA / 20 EMA / 50 SMA", group=grpVis)
+showGaps    = input.bool(true,  "Draw Drendel Gap Zones", group=grpVis)
+showResGaps = input.bool(false, "Also Draw Resistance Gaps", group=grpVis)
+showMarkers = input.bool(true,  "Plot Undercut Markers", group=grpVis)
+showHud     = input.bool(true,  "Show Status HUD Table", group=grpVis)
+
+// ── Unconditional Series & Extension Gate ────────────────────────────────────
+float ema10  = ta.ema(close, 10)
+float ema20  = ta.ema(close, 20)
+float sma50  = ta.sma(close, 50)
+float atrVal = ta.atr(atrLen)
+float prevClose = close[1]
+bool validAtr = not na(atrVal) and atrVal > 0.0
+
+float signedDist50Atr = (validAtr and not na(sma50)) ? (close - sma50) / atrVal : na
+float dist50Atr       = not na(signedDist50Atr) ? math.abs(signedDist50Atr) : na
+bool extOk            = not useExtFilter or (not na(dist50Atr) and dist50Atr < maxExt50Atr)
+
+// ── Unconditional Lower-Timeframe (5m) Payload for MACD(6,20,9), VWAP & RTH ──
+f_ltfPayload(int fastLen, int slowLen, int sigLen, bool rthMode, string rthSess, string rthZone) =>
+    [mLine, sLine, hist] = ta.macd(close, fastLen, slowLen, sigLen)
+    bool inRth = not na(time(timeframe.period, rthSess, rthZone))
+    bool newDay = timeframe.change("1D")
+    bool vwapAnchor = rthMode ? ((inRth and not inRth[1]) or (inRth and newDay)) : newDay
+    float vwapVal = ta.vwap(hlc3, vwapAnchor)
+    bool macdFlip = not na(hist) and not na(hist[1]) and hist[1] <= 0.0 and hist > 0.0
+    [low, close, vwapVal, macdFlip, hist, inRth]
+
+[ltfLow, ltfClose, ltfVwap, ltfMacdFlip, ltfHist, ltfInRth] = request.security_lower_tf(
+  syminfo.tickerid, ltfTf, f_ltfPayload(macdFast, macdSlow, macdSig, rthOnly, rthSession, rthTz)
+)
+
+// ── Algo 1: undercut_ma (10 EMA / 20 EMA / 50 SMA) ───────────────────────────
+// Pure evaluation against settled prior-bar state (safe on every realtime tick).
+f_maEval(int consec, bool waiting, float maVal, float atrV, int minReq, float thr) =>
+    bool ok = not na(maVal) and maVal > 0.0 and not na(atrV) and atrV > 0.0
+    float depth = ok ? (maVal - low) / atrV : na
+    bool trig = ok and (not waiting) and (consec >= minReq) and (not na(depth)) and (depth >= thr)
+    [trig, depth]
+
+// Confirmed-bar state transition matching `undercut_detectors.py` lines 694-699.
+f_maUpdate(int consec, bool waiting, float maVal, float atrV, bool trig) =>
+    int nextConsec = consec
+    bool nextWaiting = waiting
+    bool ok = not na(maVal) and maVal > 0.0 and not na(atrV) and atrV > 0.0
+    if not ok
+        nextConsec := 0
+        nextWaiting := false
+    else if close > maVal
+        nextConsec := consec + 1
+        nextWaiting := trig ? true : false
+    else
+        nextConsec := 0
+        nextWaiting := trig ? true : waiting
+    [nextConsec, nextWaiting]
+
+var int  c10 = 0
+var bool w10 = false
+var int  c20 = 0
+var bool w20 = false
+var int  c50 = 0
+var bool w50 = false
+
+[rawTrig10, depth10] = f_maEval(c10, w10, ema10, atrVal, maMinBarsAbove, maThrAtr)
+[rawTrig20, depth20] = f_maEval(c20, w20, ema20, atrVal, maMinBarsAbove, maThrAtr)
+[rawTrig50, depth50] = f_maEval(c50, w50, sma50, atrVal, maMinBarsAbove, maThrAtr)
+
+bool trig10 = useEma10 and rawTrig10
+bool trig20 = useEma20 and rawTrig20
+bool trig50 = useSma50 and rawTrig50
+bool maRawTrig = trig10 or trig20 or trig50
+
+// Armed MA undercut trigger price thresholds (from settled prior-bar state)
+bool armed10 = enableMA and useEma10 and validAtr and not na(ema10) and ema10 > 0.0 and not w10 and c10 >= maMinBarsAbove
+bool armed20 = enableMA and useEma20 and validAtr and not na(ema20) and ema20 > 0.0 and not w20 and c20 >= maMinBarsAbove
+bool armed50 = enableMA and useSma50 and validAtr and not na(sma50) and sma50 > 0.0 and not w50 and c50 >= maMinBarsAbove
+float trigPx10 = armed10 ? (ema10 - maThrAtr * atrVal) : na
+float trigPx20 = armed20 ? (ema20 - maThrAtr * atrVal) : na
+float trigPx50 = armed50 ? (sma50 - maThrAtr * atrVal) : na
+float maMaxTrigPx = na
+if not na(trigPx10)
+    maMaxTrigPx := na(maMaxTrigPx) ? trigPx10 : math.max(maMaxTrigPx, trigPx10)
+if not na(trigPx20)
+    maMaxTrigPx := na(maMaxTrigPx) ? trigPx20 : math.max(maMaxTrigPx, trigPx20)
+if not na(trigPx50)
+    maMaxTrigPx := na(maMaxTrigPx) ? trigPx50 : math.max(maMaxTrigPx, trigPx50)
+
+// Mutate MA streak & reclaim state ONLY on bar close so intraday ticks never corrupt it.
+if barstate.isconfirmed
+    [nc10, nw10] = f_maUpdate(c10, w10, ema10, atrVal, rawTrig10)
+    c10 := nc10
+    w10 := nw10
+    [nc20, nw20] = f_maUpdate(c20, w20, ema20, atrVal, rawTrig20)
+    c20 := nc20
+    w20 := nw20
+    [nc50, nw50] = f_maUpdate(c50, w50, sma50, atrVal, rawTrig50)
+    c50 := nc50
+    w50 := nw50
+
+// ── Algo 2: Drendel Gaps & undercut_gap ──────────────────────────────────────
+int STATE_UNTESTED   = 0
+int STATE_SUPPORT    = 1
+int STATE_RESISTANCE = 2
+
+type DrendelGap
+    int direction    // 1 = Gap Up, -1 = Gap Down
+    int state        // 0 = untested, 1 = support, 2 = resistance
+    int day1Bar
+    int day2Bar
+    float bottom
+    float top
+    float origTop
+    float origBottom
+    int touchCount
+    bool shrunk
+    bool supArmed
+    bool untArmed
+    box boxId
+
+var array<DrendelGap> gaps = array.new<DrendelGap>()
+
+bool allowSup = gapScope != "Untested Only"
+bool allowUnt = gapScope != "Support Only"
+
+// Step 1: Read-only evaluation over settled gaps (runs on historical + intraday ticks).
+int   gapTrigCount    = 0
+bool  gapHasPrim      = false
+int   gapPrimState    = -1
+float gapPrimTop      = na
+float gapPrimBot      = na
+float gapPrimDepth    = na
+int   activeSupCount    = 0
+int   activeUntCount    = 0
+float bestArmedSupTop   = na
+float bestArmedGapTop   = na
+
+for g in gaps
+    if g.direction == 1
+        if g.state == STATE_SUPPORT
+            activeSupCount += 1
+            if g.supArmed and (na(bestArmedSupTop) or g.top > bestArmedSupTop)
+                bestArmedSupTop := g.top
+        else if g.state == STATE_UNTESTED
+            activeUntCount += 1
+
+        bool isArmedGap = (allowSup and g.state == STATE_SUPPORT and g.supArmed) or (allowUnt and g.state == STATE_UNTESTED and g.untArmed)
+        if isArmedGap and (na(bestArmedGapTop) or g.top > bestArmedGapTop)
+            bestArmedGapTop := g.top
+
+        float curDepth = validAtr ? (g.top - low) / atrVal : na
+        bool hitSup = allowSup and (g.state == STATE_SUPPORT) and g.supArmed and not na(curDepth) and curDepth >= gapThrAtr
+        bool hitUnt = allowUnt and (g.state == STATE_UNTESTED) and g.untArmed and not na(curDepth) and curDepth >= gapThrAtr
+        if hitSup or hitUnt
+            gapTrigCount += 1
+            // Priority matches drendel_gaps.py: confirmed Support Gap first, then highest gap_top.
+            bool better = not gapHasPrim or ((g.state == STATE_SUPPORT) and (gapPrimState != STATE_SUPPORT)) or ((g.state == gapPrimState) and (g.top > gapPrimTop))
+            if better
+                gapHasPrim   := true
+                gapPrimState := g.state
+                gapPrimTop   := g.top
+                gapPrimBot   := g.bottom
+                gapPrimDepth := curDepth
+
+bool gapRawTrig = gapTrigCount > 0
+float gapMaxTrigPx = (enableGap and validAtr and not na(bestArmedGapTop)) ? (bestArmedGapTop - gapThrAtr * atrVal) : na
+
+// Visual colors for Drendel Gap zones
+color colUntUpFill   = color.new(#cbd5e1, 84)
+color colUntUpBorder = color.new(#cbd5e1, 35)
+color colSupFill     = color.new(#22c55e, 80)
+color colSupBorder   = color.new(#22c55e, 25)
+color colUntDnFill   = color.new(#94a3b8, 88)
+color colUntDnBorder = color.new(#94a3b8, 50)
+color colResFill     = color.new(#ef4444, 82)
+color colResBorder   = color.new(#ef4444, 30)
+
+// Step 2: Mutate Drendel Gap state machine ONLY inside `barstate.isconfirmed`
+if barstate.isconfirmed
+    if array.size(gaps) > 0
+        for idx = array.size(gaps) - 1 to 0
+            DrendelGap g = array.get(gaps, idx)
+            if g.direction == 1
+                int prevState = g.state
+                float dNow = validAtr ? (g.top - low) / atrVal : na
+                bool tSup = (g.state == STATE_SUPPORT) and g.supArmed and not na(dNow) and dNow >= gapThrAtr
+                bool tUnt = allowUnt and (g.state == STATE_UNTESTED) and g.untArmed and not na(dNow) and dNow >= gapThrAtr
+
+                // Rule D: Elimination (Close <= Day 1 Close deletes Gap Up)
+                if close <= g.bottom
+                    if not na(g.boxId)
+                        box.delete(g.boxId)
+                    array.remove(gaps, idx)
+                    continue
+
+                // Rule B: Intraday test transitions untested -> support
+                if low <= g.top
+                    g.touchCount += 1
+                    if g.state == STATE_UNTESTED
+                        g.state := STATE_SUPPORT
+
+                // Rule C: Only lower closes inside the gap shrink top (never wicks)
+                if close < g.top
+                    g.top := close
+                    g.shrunk := true
+
+                // Arm / re-arm tracking post Rule B/C (matches drendel_gaps.py lines 310-333)
+                if g.state == STATE_SUPPORT
+                    g.untArmed := false
+                    if close > g.top
+                        g.supArmed := (prevState == STATE_UNTESTED) ? true : (not tSup)
+                    else
+                        g.supArmed := false
+                else
+                    if close > g.top
+                        g.untArmed := not tUnt
+                    else
+                        g.untArmed := false
+
+                // Sync box geometry & state styling
+                if not na(g.boxId)
+                    box.set_top(g.boxId, g.top)
+                    if g.state == STATE_SUPPORT
+                        box.set_bgcolor(g.boxId, colSupFill)
+                        box.set_border_color(g.boxId, colSupBorder)
+            else
+                // Gap Down: Rule D Elimination (Close >= Day 1 Close)
+                if close >= g.top
+                    if not na(g.boxId)
+                        box.delete(g.boxId)
+                    array.remove(gaps, idx)
+                    continue
+
+                // Rule B: Intraday test transitions untested -> resistance
+                if high >= g.bottom
+                    g.touchCount += 1
+                    if g.state == STATE_UNTESTED
+                        g.state := STATE_RESISTANCE
+
+                // Rule C: Higher close inside gap raises bottom
+                if close > g.bottom
+                    g.bottom := close
+                    g.shrunk := true
+
+                if not na(g.boxId)
+                    box.set_bottom(g.boxId, g.bottom)
+                    if g.state == STATE_RESISTANCE
+                        box.set_bgcolor(g.boxId, colResFill)
+                        box.set_border_color(g.boxId, colResBorder)
+
+    // Rule A: Initial Zone Creation using Day 1 Close and Day 2 Extreme Wick
+    if bar_index >= 1 and not na(prevClose) and prevClose > 0.0
+        float cPrev = prevClose
+        if low > cPrev
+            bool armedDay2 = close > low
+            box bUp = na
+            if showGaps
+                bUp := box.new(
+                  left=bar_index - 1, top=low, right=bar_index + 1, bottom=cPrev,
+                  bgcolor=colUntUpFill, border_color=colUntUpBorder, border_width=1
+                )
+            DrendelGap gUp = DrendelGap.new(
+              direction=1, state=STATE_UNTESTED, day1Bar=bar_index - 1, day2Bar=bar_index,
+              bottom=cPrev, top=low, origTop=low, origBottom=cPrev,
+              touchCount=0, shrunk=false, supArmed=false, untArmed=armedDay2, boxId=bUp
+            )
+            array.push(gaps, gUp)
+        else if high < cPrev
+            box bDn = na
+            if showGaps and showResGaps
+                bDn := box.new(
+                  left=bar_index - 1, top=cPrev, right=bar_index + 1, bottom=high,
+                  bgcolor=colUntDnFill, border_color=colUntDnBorder, border_width=1
+                )
+            DrendelGap gDn = DrendelGap.new(
+              direction=-1, state=STATE_UNTESTED, day1Bar=bar_index - 1, day2Bar=bar_index,
+              bottom=high, top=cPrev, origTop=cPrev, origBottom=high,
+              touchCount=0, shrunk=false, supArmed=false, untArmed=false, boxId=bDn
+            )
+            array.push(gaps, gDn)
+
+    while array.size(gaps) > maxActiveGaps
+        DrendelGap oldest = array.shift(gaps)
+        if not na(oldest.boxId)
+            box.delete(oldest.boxId)
+
+// Keep active gap boxes extended to current developing bar
+if showGaps and barstate.islast and array.size(gaps) > 0
+    for g in gaps
+        if not na(g.boxId)
+            box.set_right(g.boxId, bar_index + 2)
+
+// ── Chronological 5m Confirmation & Alert Conditions ────────────────────────
+string CONF_NONE = "None (Immediate on Undercut)"
+string CONF_MACD = "5m MACD (6,20,9) Bullish Flip"
+string CONF_VWAP = "5m Above / Reclaim VWAP"
+string CONF_OR   = "5m MACD Flip OR Above VWAP"
+string CONF_AND  = "5m MACD Flip AND Above VWAP"
+
+// Walk today's 5m bars chronologically: find first undercut (low <= trigPx),
+// then verify selected 5m confirmation at or after that undercut bar.
+f_evalLtfConfirm(
+  float trigPx, bool dailyFallbackHit, string mode, bool onlyRth, bool closedOnly,
+  array<float> aLow, array<float> aClose, array<float> aVwap,
+  array<bool> aMacdFlip, array<float> aHist, array<bool> aInRth
+) =>
+    bool confirmed = false
+    bool hitSeen = false
+    bool seenMacdFlip = false
+    string reason = ""
+    float minEvalLow = na
+    if not na(trigPx)
+        int nLtf = array.size(aLow)
+        if nLtf == 0
+            if mode == CONF_NONE and dailyFallbackHit
+                confirmed := true
+                hitSeen := true
+                reason := "Daily"
+                minEvalLow := low
+        else
+            int lastIdx = (mode != CONF_NONE and closedOnly and barstate.isrealtime and not barstate.isconfirmed) ? (nLtf - 2) : (nLtf - 1)
+            if lastIdx >= 0
+                for k = 0 to lastIdx
+                    if onlyRth and not array.get(aInRth, k)
+                        continue
+                    float loK = array.get(aLow, k)
+                    if not na(loK) and (na(minEvalLow) or loK < minEvalLow)
+                        minEvalLow := loK
+                    if not hitSeen and not na(loK) and loK <= trigPx
+                        hitSeen := true
+                    if hitSeen
+                        if mode == CONF_NONE
+                            confirmed := true
+                            reason := "Immediate"
+                            break
+                        else
+                            float clK = array.get(aClose, k)
+                            float vwK = array.get(aVwap, k)
+                            bool mfK  = array.get(aMacdFlip, k)
+                            float hK  = array.get(aHist, k)
+                            if mfK
+                                seenMacdFlip := true
+                            bool vwapOkK = not na(clK) and not na(vwK) and clK > vwK
+                            bool macdBullNow = seenMacdFlip and not na(hK) and hK > 0.0
+                            if mode == CONF_MACD and mfK
+                                confirmed := true
+                                reason := "5m MACD Flip"
+                                break
+                            else if mode == CONF_VWAP and vwapOkK
+                                confirmed := true
+                                reason := "5m >VWAP"
+                                break
+                            else if mode == CONF_OR
+                                if mfK and vwapOkK
+                                    confirmed := true
+                                    reason := "5m MACD+VWAP"
+                                    break
+                                else if mfK
+                                    confirmed := true
+                                    reason := "5m MACD Flip"
+                                    break
+                                else if vwapOkK
+                                    confirmed := true
+                                    reason := "5m >VWAP"
+                                    break
+                            else if mode == CONF_AND and macdBullNow and vwapOkK
+                                confirmed := true
+                                reason := "5m MACD+VWAP"
+                                break
+    [confirmed, hitSeen, reason, minEvalLow]
+
+[maConfOk, maHitSeen, maConfReason, maMinLow] = f_evalLtfConfirm(
+  maMaxTrigPx, maRawTrig, confirmMode, rthOnly, reqClosed5m,
+  ltfLow, ltfClose, ltfVwap, ltfMacdFlip, ltfHist, ltfInRth
+)
+[gapConfOk, gapHitSeen, gapConfReason, gapMinLow] = f_evalLtfConfirm(
+  gapMaxTrigPx, gapRawTrig, confirmMode, rthOnly, reqClosed5m,
+  ltfLow, ltfClose, ltfVwap, ltfMacdFlip, ltfHist, ltfInRth
+)
+
+bool inRthNow  = (not barstate.isrealtime) or (array.size(ltfInRth) > 0 ? array.get(ltfInRth, array.size(ltfInRth) - 1) : true)
+bool rthGateOk = (not rthOnly) or inRthNow
+
+bool maAlert  = enableMA and maConfOk and extOk and rthGateOk
+bool gapAlert = enableGap and gapConfOk and extOk and rthGateOk
+bool anyAlert = maAlert or gapAlert
+
+// Dynamic `alert()` for TradingView watchlist / Any alert() function call
+if anyAlert
+    string maPart = ""
+    if maAlert
+        string maTags = ""
+        bool hit10 = armed10 and (not na(maMinLow) ? maMinLow <= trigPx10 : trig10)
+        bool hit20 = armed20 and (not na(maMinLow) ? maMinLow <= trigPx20 : trig20)
+        bool hit50 = armed50 and (not na(maMinLow) ? maMinLow <= trigPx50 : trig50)
+        if hit10
+            maTags += "10 EMA @" + str.tostring(ema10, format.mintick)
+        if hit20
+            maTags += (maTags != "" ? ", " : "") + "20 EMA @" + str.tostring(ema20, format.mintick)
+        if hit50
+            maTags += (maTags != "" ? ", " : "") + "50 SMA @" + str.tostring(sma50, format.mintick)
+        maPart := "MA Undercut [" + (maTags != "" ? maTags : "MA") + (maConfReason != "" and confirmMode != CONF_NONE ? (" | " + maConfReason) : "") + "]"
+
+    string gapPart = ""
+    if gapAlert
+        string stLbl = gapPrimState == STATE_SUPPORT ? "Support Gap" : "Untested Gap"
+        string extra = gapTrigCount > 1 ? (" (+" + str.tostring(gapTrigCount - 1) + " more)") : ""
+        string gRange = gapHasPrim ? (stLbl + " " + str.tostring(gapPrimBot, format.mintick) + "-" + str.tostring(gapPrimTop, format.mintick) + ", depth=" + str.tostring(gapPrimDepth, "#.##") + " ATR" + extra) : ("Gap @" + str.tostring(bestArmedGapTop, format.mintick))
+        string gConf = gapConfReason != "" and confirmMode != CONF_NONE ? (" | " + gapConfReason) : ""
+        gapPart := "Gap Undercut [" + gRange + gConf + "]"
+
+    string bodyPart = maPart != "" and gapPart != "" ? (maPart + " + " + gapPart) : (maPart != "" ? maPart : gapPart)
+    string distStr  = not na(signedDist50Atr) ? (str.tostring(signedDist50Atr, "#.##") + " ATR") : "na"
+    string atrStr   = validAtr ? str.tostring(atrVal, "#.##") : "na"
+    string alertMsg = syminfo.ticker + " (" + timeframe.period + "): " + bodyPart + " | Low=" + str.tostring(low, format.mintick) + " Px=" + str.tostring(close, format.mintick) + " | 50SMA Dist=" + distStr + " | ATR14=" + atrStr
+    alert(alertMsg, alert.freq_once_per_bar)
+
+// Condition-based alert hooks
+alertcondition(anyAlert, title="Any Undercut (MA or Gap)",
+  message="{{ticker}} ({{interval}}): Undercut MA or Gap triggered! Low={{low}}, Close={{close}}")
+alertcondition(maAlert, title="MA Undercut (10E / 20E / 50S)",
+  message="{{ticker}} ({{interval}}): MA Undercut triggered! Low={{low}}, Close={{close}}")
+alertcondition(gapAlert, title="Gap Undercut (Drendel Support Gap)",
+  message="{{ticker}} ({{interval}}): Support Gap Undercut triggered! Low={{low}}, Close={{close}}")
+
+// ── Chart Plots & Undercut Markers ───────────────────────────────────────────
+plot(showMAs ? ema10 : na, "10 EMA", color=color.new(#38bdf8, 15), linewidth=1)
+plot(showMAs ? ema20 : na, "20 EMA", color=color.new(#f59e0b, 10), linewidth=2)
+plot(showMAs ? sma50 : na, "50 SMA", color=color.new(#a855f7, 10), linewidth=2)
+
+bool bothAlert    = maAlert and gapAlert
+bool maOnlyAlert  = maAlert and not gapAlert
+bool gapOnlyAlert = gapAlert and not maAlert
+
+plotshape(showMarkers and bothAlert,    title="MA + Gap Undercut", style=shape.triangleup, location=location.belowbar,
+  color=color.new(#facc15, 0), textcolor=color.new(#facc15, 0), text="MA+GAP", size=size.small)
+plotshape(showMarkers and maOnlyAlert,  title="MA Undercut",       style=shape.triangleup, location=location.belowbar,
+  color=color.new(#38bdf8, 0), textcolor=color.new(#38bdf8, 0), text="MA", size=size.small)
+plotshape(showMarkers and gapOnlyAlert, title="Gap Undercut",      style=shape.triangleup, location=location.belowbar,
+  color=color.new(#22c55e, 0), textcolor=color.new(#22c55e, 0), text="GAP", size=size.small)
+
+// ── Status HUD Table ─────────────────────────────────────────────────────────
+f_maStatusStr(bool enabled, int consec, bool waiting, int minReq, float maVal, bool hit) =>
+    if not enabled
+        "OFF"
+    else if hit
+        "TRIGGERED @" + str.tostring(maVal, format.mintick)
+    else if waiting
+        "Wait Reclaim (" + str.tostring(maVal, format.mintick) + ")"
+    else if consec >= minReq
+        "ARMED (" + str.tostring(consec) + "d) @" + str.tostring(maVal, format.mintick)
+    else
+        "Need " + str.tostring(consec) + "/" + str.tostring(minReq) + "d"
+
+if showHud and barstate.islast
+    var table hud = table.new(position.top_right, 2, 7,
+      bgcolor=color.new(#0f172a, 15), border_color=color.new(#334155, 40), border_width=1,
+      frame_color=color.new(#475569, 30), frame_width=1)
+
+    color hdrBg = color.new(#1e293b, 10)
+    bool waitingAny5m = (maHitSeen or gapHitSeen) and not anyAlert and confirmMode != CONF_NONE
+    string topStatus = anyAlert ? "ALERT ACTIVE" : (not rthGateOk ? "OUTSIDE RTH" : (not extOk ? "EXTENDED" : (waitingAny5m ? "HIT - WAIT 5m" : "WATCHING")))
+    color topCol = anyAlert ? #facc15 : ((not rthGateOk or not extOk) ? #ef4444 : (waitingAny5m ? #38bdf8 : #22c55e))
+    table.cell(hud, 0, 0, "UC MA+Gap (8796)", text_color=color.white, bgcolor=hdrBg, text_size=size.small)
+    table.cell(hud, 1, 0, topStatus, text_color=topCol, bgcolor=hdrBg, text_size=size.small)
+
+    string extValStr = (not na(dist50Atr) ? str.tostring(dist50Atr, "#.##") : "na") + " / " + str.tostring(maxExt50Atr, "#.##") + " ATR" + (extOk ? " (OK)" : " (BLOCKED)")
+    table.cell(hud, 0, 1, "50SMA Dist", text_color=#94a3b8, text_size=size.tiny)
+    table.cell(hud, 1, 1, extValStr, text_color=extOk ? #22c55e : #ef4444, text_size=size.tiny)
+
+    table.cell(hud, 0, 2, "10 EMA", text_color=#38bdf8, text_size=size.tiny)
+    table.cell(hud, 1, 2, f_maStatusStr(useEma10 and enableMA, c10, w10, maMinBarsAbove, ema10, trig10),
+      text_color=trig10 ? #facc15 : ((not w10 and c10 >= maMinBarsAbove) ? #e2e8f0 : #64748b), text_size=size.tiny)
+
+    table.cell(hud, 0, 3, "20 EMA", text_color=#f59e0b, text_size=size.tiny)
+    table.cell(hud, 1, 3, f_maStatusStr(useEma20 and enableMA, c20, w20, maMinBarsAbove, ema20, trig20),
+      text_color=trig20 ? #facc15 : ((not w20 and c20 >= maMinBarsAbove) ? #e2e8f0 : #64748b), text_size=size.tiny)
+
+    table.cell(hud, 0, 4, "50 SMA", text_color=#a855f7, text_size=size.tiny)
+    table.cell(hud, 1, 4, f_maStatusStr(useSma50 and enableMA, c50, w50, maMinBarsAbove, sma50, trig50),
+      text_color=trig50 ? #facc15 : ((not w50 and c50 >= maMinBarsAbove) ? #e2e8f0 : #64748b), text_size=size.tiny)
+
+    string gapStr = "Sup:" + str.tostring(activeSupCount) + " Unt:" + str.tostring(activeUntCount)
+    if gapRawTrig
+        gapStr := "TRIGGERED (" + str.tostring(gapPrimTop, format.mintick) + ")"
+    else if not na(bestArmedSupTop)
+        gapStr += " | Arm @" + str.tostring(bestArmedSupTop, format.mintick)
+    table.cell(hud, 0, 5, "Drendel Gaps", text_color=#22c55e, text_size=size.tiny)
+    table.cell(hud, 1, 5, enableGap ? gapStr : "OFF",
+      text_color=gapRawTrig ? #facc15 : (not na(bestArmedSupTop) ? #e2e8f0 : #64748b), text_size=size.tiny)
+
+    string confLabel = confirmMode == CONF_NONE ? "Immediate" : (confirmMode == CONF_MACD ? "MACD(6,20,9)" : (confirmMode == CONF_VWAP ? ">VWAP" : (confirmMode == CONF_OR ? "MACD or VWAP" : "MACD & VWAP")))
+    string confState = anyAlert ? (confLabel + " [CONFIRMED]") : (waitingAny5m ? (confLabel + " [WAITING 5m]") : (confLabel + (rthOnly ? " | RTH" : " | 24h")))
+    table.cell(hud, 0, 6, "5m Confirm", text_color=#38bdf8, text_size=size.tiny)
+    table.cell(hud, 1, 6, confState, text_color=anyAlert ? #facc15 : (waitingAny5m ? #38bdf8 : #94a3b8), text_size=size.tiny)
