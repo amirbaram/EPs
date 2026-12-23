@@ -8,9 +8,29 @@ import logging
 import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from bookmap.config import IBKRConfig, InstrumentSpec, canonical_symbol_from_ib_contract, resolve_instrument
 from .bar_cache import normalize_tf, save_bars_parquet
+
+ET_TZ = ZoneInfo("America/New_York")
+
+
+def is_overnight_session_et(now_et: Optional[dt.datetime] = None) -> bool:
+    """True only during Blue Ocean ATS Overnight window (Sun–Thu 20:00–23:59 & Mon–Fri 00:00–03:49 ET)."""
+    now = now_et.astimezone(ET_TZ) if (now_et is not None and now_et.tzinfo is not None) else (now_et or dt.datetime.now(ET_TZ))
+    wd = now.weekday()  # Mon=0 .. Sun=6
+    hhmm = now.hour * 100 + now.minute
+    if wd in (0, 1, 2, 3, 4) and hhmm < 350:
+        return True
+    if wd in (6, 0, 1, 2, 3) and hhmm >= 2000:
+        return True
+    return False
+
+
+def resolve_equity_exchange(use_overnight: bool, now_et: Optional[dt.datetime] = None) -> str:
+    """Route equities to OVERNIGHT only during Blue Ocean ATS hours; SMART for Pre-Market/RTH/After-Hours."""
+    return "OVERNIGHT" if (use_overnight and is_overnight_session_et(now_et)) else "SMART"
 
 logger = logging.getLogger("live_charts.ib_data")
 
@@ -192,7 +212,7 @@ class IBWatchlistClient:
                 pass
 
     async def qualify_contract(self, spec: InstrumentSpec, use_overnight: bool = False) -> Any:
-        eff_exch = "OVERNIGHT" if (not spec.is_future and use_overnight) else spec.exchange
+        eff_exch = resolve_equity_exchange(use_overnight) if not spec.is_future else spec.exchange
         key = f"{spec.symbol}:{spec.sec_type}:{eff_exch}"
         if key in self._contract_cache:
             return self._contract_cache[key]
@@ -249,15 +269,17 @@ class IBWatchlistClient:
             vol_delta = max(0.0, vol - prev_v) if (prev_v is not None and vol >= prev_v) else 0.0
             if vol > 0:
                 self._last_vol[_sym] = vol
-            ref = last if last > 0 else (0.5 * (bid + ask) if (bid > 0 and ask > 0) else close)
-            pct_chg = ((ref - close) / close * 100.0) if (close > 0 and ref > 0) else 0.0
+            ref = last if last > 0 else (0.5 * (bid + ask) if (bid > 0 and ask > 0) else 0.0)
+            pct_ref = ref if ref > 0 else close
+            pct_chg = ((pct_ref - close) / close * 100.0) if (close > 0 and pct_ref > 0) else 0.0
             q = {
                 "symbol": _sym,
                 "bid": bid,
                 "ask": ask,
                 "bid_size": _safe_float(getattr(t, "bidSize", 0.0)),
                 "ask_size": _safe_float(getattr(t, "askSize", 0.0)),
-                "last": last,
+                "last": round(ref, 4) if ref > 0 else 0.0,
+                "has_trade": bool(last > 0),
                 "close": close,
                 "high": _safe_float(getattr(t, "high", 0.0)),
                 "low": _safe_float(getattr(t, "low", 0.0)),
@@ -292,7 +314,7 @@ class IBWatchlistClient:
                 if len(clean) >= cap:
                     break
             target_set = set(clean)
-            venue_tag = "OVERNIGHT" if use_overnight else "SMART"
+            venue_tag = resolve_equity_exchange(use_overnight)
 
             # Cancel removed symbols OR symbols whose equity venue toggled
             for old_sym in list(self._tickers.keys()):
@@ -312,7 +334,7 @@ class IBWatchlistClient:
                     subscribed.append(sym)
                     continue
                 spec = resolve_instrument(sym)
-                eff_exch = "OVERNIGHT" if (not spec.is_future and use_overnight) else spec.exchange
+                eff_exch = resolve_equity_exchange(use_overnight) if not spec.is_future else spec.exchange
                 key = f"{spec.symbol}:{spec.sec_type}:{eff_exch}"
                 if key in self._contract_cache:
                     self._attach_mkt_data(sym, self._contract_cache[key], eff_exch)

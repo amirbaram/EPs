@@ -69,6 +69,7 @@ export class LiveChartEngine {
     this.priceLines = [];
     this.bidLine = null;
     this.askLine = null;
+    this.extPriceLine = null;
     this._fallbackRange = { min: 0, max: 100 };
 
     this._dirty = true;
@@ -282,6 +283,41 @@ export class LiveChartEngine {
     if (this.askLine) {
       try { this.candleSeries.removePriceLine(this.askLine); } catch { /* ignore */ }
       this.askLine = null;
+    }
+    if (this.extPriceLine) {
+      try { this.candleSeries.removePriceLine(this.extPriceLine); } catch { /* ignore */ }
+      this.extPriceLine = null;
+    }
+  }
+
+  updateExtPriceLine(price, prevClose = 0, sessionTag = 'PRE') {
+    if (!this.candleSeries) return;
+    const isDaily = this.tf === '1D' || this.tf === '1W';
+    const px = Number(price || 0);
+    const pc = Number(prevClose || 0) || (this.bars.length ? Number(this.bars[this.bars.length - 1].close || 0) : 0);
+    const sane = px > 0 && (pc <= 0 || (px >= pc * 0.2 && px <= pc * 5.0));
+    if (!isDaily || !sane) {
+      if (this.extPriceLine) {
+        try { this.candleSeries.removePriceLine(this.extPriceLine); } catch { /* ignore */ }
+        this.extPriceLine = null;
+      }
+      return;
+    }
+    const chgPct = pc > 0 ? ((px - pc) / pc) * 100 : 0;
+    const sign = chgPct >= 0 ? '+' : '';
+    const title = pc > 0 ? `${sessionTag} ${sign}${chgPct.toFixed(2)}%` : `${sessionTag}`;
+    const color = px >= pc ? '#22d3ee' : '#fb7185';
+    if (!this.extPriceLine) {
+      this.extPriceLine = this.candleSeries.createPriceLine({
+        price: px,
+        color,
+        lineWidth: 1.5,
+        lineStyle: 2,
+        axisLabelVisible: true,
+        title,
+      });
+    } else {
+      this.extPriceLine.applyOptions({ price: px, color, title });
     }
   }
 

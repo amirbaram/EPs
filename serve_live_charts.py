@@ -58,7 +58,12 @@ from live_charts.bar_cache import (
     normalize_tf,
 )
 from live_charts.focus_plan_store import build_focus_prep_board, save_focus_note
-from live_charts.ib_watchlist_client import DEFAULT_L1_LINES, IBWatchlistClient, MAX_IBKR_L1_LINES
+from live_charts.ib_watchlist_client import (
+    DEFAULT_L1_LINES,
+    IBWatchlistClient,
+    MAX_IBKR_L1_LINES,
+    resolve_equity_exchange,
+)
 from live_charts.indicator_store import IndicatorStore
 from live_charts.morales_context import compute_morales_setup_context
 from live_charts.pine_indicators import (
@@ -903,15 +908,18 @@ class LiveChartsRuntime:
                         q["pct_chg"] = round(pct, 2)
                         q["ts_ns"] = time.time_ns()
                         try:
-                            pine_by_tf = self._eval_pine_signals_by_tf(sym, q)
-                            for ev in self.alerts.evaluate_quote(
-                                q,
-                                active_watchlist_syms=active_syms,
-                                watchlist_map=wl_map,
-                                series_lookup=self._series_lookup,
-                                pine_signals_by_tf=pine_by_tf,
-                            ):
-                                self._enqueue_immediate({"type": "alert_triggered", "alert": ev})
+                            # Skip synthetic alerts during startup window while TWS Live auto-connects
+                            in_startup = self.auto_connect_ibkr and (time.time() - self.started_ts) < 12.0
+                            if not in_startup:
+                                pine_by_tf = self._eval_pine_signals_by_tf(sym, q)
+                                for ev in self.alerts.evaluate_quote(
+                                    q,
+                                    active_watchlist_syms=active_syms,
+                                    watchlist_map=wl_map,
+                                    series_lookup=self._series_lookup,
+                                    pine_signals_by_tf=pine_by_tf,
+                                ):
+                                    self._enqueue_immediate({"type": "alert_triggered", "alert": ev})
                         except Exception:
                             pass
                         self.sim_exec.update_market(sym, new_last, bid, ask)
@@ -934,8 +942,19 @@ class LiveChartsRuntime:
 
     async def _tws_sync_loop(self) -> None:
         last_sig: Optional[tuple] = None
+        last_eq_venue: Optional[str] = None
         while True:
             try:
+                # Auto-switch equity L1 routing across Blue Ocean ATS <-> SMART transitions (03:50 / 20:00 ET)
+                if self.app_mode == "ibkr" and self.ib_data.connected:
+                    want_venue = resolve_equity_exchange(self.use_overnight)
+                    if last_eq_venue is not None and want_venue != last_eq_venue:
+                        logger.info("Equity session transition %s -> %s; re-syncing streams", last_eq_venue, want_venue)
+                        self.schedule_stream_sync()
+                    last_eq_venue = want_venue
+                else:
+                    last_eq_venue = None
+
                 if self.ib_exec.connected:
                     orders = await self.ib_exec.sync_open_orders(self.active_symbol)
                     positions = self.ib_exec.get_all_positions()
@@ -1039,6 +1058,9 @@ async def _auto_connect_tws_live() -> None:
         if ok_d:
             runtime.quotes.clear()
             runtime.series_map.clear()
+            runtime.alerts.clear_events()
+            runtime.alerts._prev_price.clear()
+            runtime.alerts._prev_vwap.clear()
             plan = runtime.current_stream_plan()
             await runtime.ib_data.subscribe_watchlist(plan["active_symbols"], use_overnight=runtime.use_overnight)
             bars = await runtime.ib_data.fetch_bars(runtime.active_symbol, runtime.active_tf, runtime.use_rth, runtime.use_overnight)
@@ -1253,6 +1275,9 @@ async def api_connect(body: ConnectRequest) -> JSONResponse:
         if ok_d:
             runtime.quotes.clear()
             runtime.series_map.clear()
+            runtime.alerts.clear_events()
+            runtime.alerts._prev_price.clear()
+            runtime.alerts._prev_vwap.clear()
             plan = runtime.current_stream_plan()
             await runtime.ib_data.subscribe_watchlist(plan["active_symbols"], use_overnight=runtime.use_overnight)
             bars = await runtime.ib_data.fetch_bars(runtime.active_symbol, runtime.active_tf, runtime.use_rth, runtime.use_overnight)

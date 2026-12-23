@@ -197,8 +197,8 @@ def test_das_entry_uc_low_stop_floor_and_cap() -> None:
             "volume": 50000.0,
         }
         slc.runtime._ensure_series("TESTUC", "5m")
-        # Make bar series tight too so floor triggers
-        for b in slc.runtime.series_map["TESTUC:5m"].bars[-30:]:
+        # Make all bars in the synthetic series tight so 1.0% floor triggers regardless of time of day
+        for b in slc.runtime.series_map["TESTUC:5m"].bars:
             b["low"] = 99.85
             b["high"] = 100.5
         req_flr = slc.DasEntryRequest(

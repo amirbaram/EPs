@@ -254,6 +254,31 @@ class TestExecutionGuardsAndAlerts(unittest.TestCase):
             self.assertIn("above VWAP", evs[0]["message"])
             self.assertIn("0.18 ADR from high", evs[0]["message"])
 
+    def test_auto_overnight_vs_smart_session_routing(self):
+        from live_charts.ib_watchlist_client import is_overnight_session_et, resolve_equity_exchange
+
+        # Pre-Market Wed 08:10 ET -> SMART (NOT OVERNIGHT)
+        wed_pre = dt.datetime(2026, 12, 23, 8, 10, tzinfo=ET)
+        self.assertFalse(is_overnight_session_et(wed_pre))
+        self.assertEqual(resolve_equity_exchange(True, wed_pre), "SMART")
+        # RTH Wed 10:30 ET -> SMART
+        wed_rth = dt.datetime(2026, 12, 23, 10, 30, tzinfo=ET)
+        self.assertEqual(resolve_equity_exchange(True, wed_rth), "SMART")
+        # After-Hours Wed 17:00 ET -> SMART
+        wed_ah = dt.datetime(2026, 12, 23, 17, 0, tzinfo=ET)
+        self.assertEqual(resolve_equity_exchange(True, wed_ah), "SMART")
+        # Blue Ocean Overnight Sun 21:00 ET & Wed 02:30 ET -> OVERNIGHT
+        sun_ovn = dt.datetime(2026, 12, 20, 21, 0, tzinfo=ET)
+        wed_ovn = dt.datetime(2026, 12, 23, 2, 30, tzinfo=ET)
+        self.assertTrue(is_overnight_session_et(sun_ovn))
+        self.assertEqual(resolve_equity_exchange(True, sun_ovn), "OVERNIGHT")
+        self.assertTrue(is_overnight_session_et(wed_ovn))
+        self.assertEqual(resolve_equity_exchange(True, wed_ovn), "OVERNIGHT")
+        # Saturday -> SMART (Blue Ocean closed)
+        sat = dt.datetime(2026, 12, 26, 14, 0, tzinfo=ET)
+        self.assertFalse(is_overnight_session_et(sat))
+        self.assertEqual(resolve_equity_exchange(True, sat), "SMART")
+
     def test_apply_focus_default_rules_idempotent_and_regime_aware(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "alerts.json"

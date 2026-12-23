@@ -1,4 +1,4 @@
-import { LiveChartEngine } from './chart_engine.js?v=8';
+import { LiveChartEngine } from './chart_engine.js?v=9';
 
 const el = (id) => document.getElementById(id);
 
@@ -103,24 +103,75 @@ function flashPulseDot() {
   pulseTimer = setTimeout(() => dot.classList.remove('flash'), 240);
 }
 
-function playAlertChime() {
-  if (!el('alertSoundChk') || !el('alertSoundChk').checked) return;
+let _audioCtx = null;
+function _unlockAudioCtx() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(1175, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.26);
+    if (!AudioCtx) return null;
+    if (!_audioCtx) _audioCtx = new AudioCtx();
+    if (_audioCtx.state === 'suspended') _audioCtx.resume().catch(() => {});
+    return _audioCtx;
+  } catch {
+    return null;
+  }
+}
+['pointerdown', 'keydown'].forEach((ev) => {
+  window.addEventListener(ev, _unlockAudioCtx, { once: true, passive: true });
+});
+
+async function playAlertChime() {
+  if (!el('alertSoundChk') || !el('alertSoundChk').checked) return;
+  try {
+    const ctx = _unlockAudioCtx();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') await ctx.resume();
+    const t0 = ctx.currentTime;
+    const playTone = (freq, start, dur) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.11, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + dur + 0.02);
+    };
+    playTone(880, t0, 0.14);
+    playTone(1175, t0 + 0.13, 0.22);
   } catch { /* ignore autoplay restrictions */ }
+}
+
+function currentEtSessionTag() {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(new Date());
+    const get = (k) => (parts.find((p) => p.type === k) || {}).value || '';
+    const wd = get('weekday');
+    const hhmm = Number(get('hour')) * 100 + Number(get('minute'));
+    const isWknd = wd === 'Sat' || (wd === 'Fri' && hhmm >= 2000) || (wd === 'Sun' && hhmm < 2000);
+    if (isWknd) return 'OVN';
+    if (hhmm >= 2000 || hhmm < 350) return 'OVN';
+    if (hhmm < 930) return 'PRE';
+    if (hhmm < 1600) return 'LIVE';
+    return 'AH';
+  } catch {
+    return 'LIVE';
+  }
+}
+
+function syncExtPriceLine(sym) {
+  if (!chart || (activeTf !== '1D' && activeTf !== '1W')) {
+    if (chart) chart.updateExtPriceLine(0, 0, '');
+    return;
+  }
+  const q = quotesMap.get(sym) || {};
+  const px = Number(q.last || 0) || ((Number(q.bid || 0) > 0 && Number(q.ask || 0) > 0) ? 0.5 * (Number(q.bid) + Number(q.ask)) : 0);
+  const pc = Number(q.close || 0);
+  chart.updateExtPriceLine(px, pc, currentEtSessionTag());
 }
 
 let indConfig = {
@@ -1636,6 +1687,7 @@ function hydrateChartPayload(payload) {
   syncMacdUiAndChart();
   const qNow = quotesMap.get(activeSymbol);
   if (qNow) chart.updateQuoteLines(Number(qNow.bid || 0), Number(qNow.ask || 0));
+  syncExtPriceLine(activeSymbol);
   renderHudLegend();
   if (indicatorsDialog && indicatorsDialog.open) renderIndicatorsDialog();
   renderMontageQuote();
@@ -1896,6 +1948,7 @@ function connectWs() {
       const aq = quotesMap.get(activeSymbol);
       if (aq) {
         chart.updateQuoteLines(Number(aq.bid || 0), Number(aq.ask || 0));
+        syncExtPriceLine(activeSymbol);
         flashPulseDot();
       }
       renderMontageQuote();
