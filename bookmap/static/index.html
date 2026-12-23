@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Bookmap — Order-Flow, DOM &amp; IBKR Execution Studio</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,10 +16,16 @@
           <optgroup label="CME / COMEX / NYMEX Futures">
             <option value="MNQ" selected>MNQ</option>
             <option value="NQ">NQ</option>
+            <option value="NNQ">NNQ</option>
             <option value="MES">MES</option>
             <option value="ES">ES</option>
+            <option value="NES">NES</option>
             <option value="MGC">MGC</option>
             <option value="GC">GC</option>
+            <option value="1OZ">1OZ</option>
+            <option value="SI">SI</option>
+            <option value="SIL">SIL</option>
+            <option value="SIC">SIC</option>
             <option value="CL">CL</option>
             <option value="MBT">MBT</option>
             <option value="BTC">BTC</option>
@@ -36,7 +42,10 @@
         </select>
         <input id="customSymbolInput" type="text" placeholder="Ticker" aria-label="Custom ticker" style="width:46px" />
         <button id="loadSymbolBtn" type="button">Go</button>
-        <label class="pill" id="execSymbolWrap" title="Execution contract — e.g., chart NQ liquidity while executing MNQ micro orders">
+        <button id="favPinBtn" type="button" title="Pin/unpin current ticker to Bookmap Favorites" style="padding:2px 5px">☆</button>
+        <button id="watchlistModalBtn" type="button" title="Manage Watchlists (synced with Live Charts 8799)" style="padding:2px 6px">WL</button>
+        <button id="newTabBtn" type="button" title="Open an independent Bookmap tab to view another ticker without disturbing this tab or active recording" style="padding:2px 6px">+ Tab</button>
+        <label class="pill" id="execSymbolWrap" title="Execution contract — e.g., chart NQ/ES/GC/SI liquidity while executing MNQ/NNQ/MES/NES/MGC/1OZ/SIL/SIC orders">
           Exec <select id="execSymbolSelect" aria-label="Execution contract" style="padding:0 2px;border:none;background:transparent;font-weight:700"><option value="MNQ" selected>MNQ</option></select>
         </label>
 
@@ -66,7 +75,8 @@
           <input id="contrastSlider" type="range" min="0.6" max="2.2" step="0.1" value="1.1" style="width:34px" aria-label="Heatmap contrast gain" />
         </label>
         <select id="signalModeSelect" aria-label="Signal overlay mode" title="Filter microstructure markers on heatmap">
-          <option value="key" selected>Sig ≥80</option>
+          <option value="edge" selected>Sig: Edge</option>
+          <option value="key">Sig ≥80</option>
           <option value="all">Sig All</option>
           <option value="off">Sig Off</option>
         </select>
@@ -76,6 +86,8 @@
         <label class="pill" title="Show structural level lines (VWAP, POC, PDH/PDL, EP)">
           <input id="showLevelsChk" type="checkbox" checked /> Lvl
         </label>
+        <button id="zonesModalBtn" type="button" class="pill" style="cursor:pointer;" title="Custom Zones, Daily/1H MA Zones, Drendel Gaps &amp; Live Reaction Monitor">🎯 Zones</button>
+        <button id="soundToggleBtn" type="button" class="pill btn-active" style="cursor:pointer;" title="Toggle audio chimes for Zone Entry &amp; Zone Reaction alerts">🔔</button>
         <button id="autoCenterBtn" type="button" class="btn-active" title="Auto-center Y-axis on BBO">Ctr</button>
         <button id="recordBtn" type="button" title="Toggle Parquet L2+Tick Session Recording">● Rec</button>
         <button id="replayPlayBtn" type="button" class="btn-active" title="Play / Pause replay">⏸</button>
@@ -101,7 +113,7 @@
         </select>
         <label class="pill" title="Dollar risk per trade">$R <input id="riskDollarsInput" type="number" value="250" min="10" step="25" style="width:44px;padding:1px 3px" /></label>
         <label class="pill" title="Fixed order quantity">Qty <input id="fixedQtyInput" type="number" value="2" min="1" step="1" style="width:38px;padding:1px 3px" /></label>
-        <label class="pill" title="Default stop distance in ticks">SL <input id="stopTicksInput" type="number" value="12" min="1" step="1" style="width:36px;padding:1px 3px" /></label>
+        <label class="pill" title="Stop-Loss distance in points / dollars (same whether charting NQ and trading NNQ or trading directly)">SL <input id="stopPtsInput" type="number" value="25" min="0.01" step="any" style="width:46px;padding:1px 3px" /> pts</label>
         <select id="adaptiveSelect" aria-label="IBKR Adaptive algo priority" title="IBKR Adaptive Algo" style="padding:2px 4px">
           <option value="Off">Adp: Off</option>
           <option value="Normal">Adp: Norm</option>
@@ -129,8 +141,15 @@
         <button id="joinAskBtn" type="button" class="btn-sell" title="Join Best Ask (Limit SELL · Hotkey: S)">Ask [S]</button>
         <button id="hitBidBtn" type="button" class="btn-sell" title="Hit the Bid — immediate Market SELL">Hit</button>
         <button id="breakevenBtn" type="button" title="Move stops to Breakeven (Hotkey: E)">BE [E]</button>
-        <button id="scale50Btn" type="button" title="Scale out 50% (Hotkey: H)">50%</button>
+        <button id="scale25Btn" type="button" title="Scale out 25% of position (trims SL/TP)">25%</button>
+        <button id="scale50Btn" type="button" title="Scale out 50% of position (Hotkey: H · trims SL/TP)">50%</button>
+        <button id="scale75Btn" type="button" title="Scale out 75% of position (trims SL/TP)">75%</button>
+        <span class="scale-custom-wrap" title="Close custom % (1–100%) of open position (trims SL/TP)">
+          <input id="customScalePctInput" type="number" min="1" max="100" step="5" value="33" aria-label="Custom close percent" style="width:36px;padding:1px 3px" />
+          <button id="scaleCustomBtn" type="button" title="Close custom % of position">Cls%</button>
+        </span>
         <button id="reverseBtn" type="button" title="Locked unless unlocked in Connections">Rev</button>
+        <button id="undoOrderBtn" type="button" class="btn-undo" disabled title="Undo last stop/target/order move (Cmd/Ctrl+Z)">↶ Undo</button>
         <button id="cancelAllBtn" type="button" class="btn-warn" title="Cancel all working orders (Hotkey: Esc)">Cxl</button>
         <button id="flattenBtn" type="button" class="btn-kill" title="Cancel all orders &amp; flatten position (Hotkey: Shift+F)">FLATTEN</button>
       </div>
@@ -144,12 +163,31 @@
           <span id="posText">FLAT 0</span>
           <span id="pnlText">uPnL: $0.00 | rPnL: $0.00</span>
           <span id="profText">POC: — | VWAP: —</span>
+          <span id="tapeRegimePill" class="tape-regime hidden" title="Scenario C Tape Regime Guard"></span>
+        </div>
+        <div id="zoneReactionHud" class="zone-hud hidden" aria-live="polite"></div>
+        <div id="zoomBar" class="zoom-bar" role="group" aria-label="Chart zoom controls">
+          <button id="zoomXOutBtn" type="button" title="Zoom out X-axis (Ctrl+Scroll down)">X−</button>
+          <button id="zoomXInBtn" type="button" title="Zoom in X-axis (Ctrl+Scroll up)">X+</button>
+          <button id="zoomYOutBtn" type="button" title="Zoom out Y-axis (Shift+Scroll down)">Y−</button>
+          <button id="zoomYInBtn" type="button" title="Zoom in Y-axis (Shift+Scroll up)">Y+</button>
+          <button id="zoomResetBtn" type="button" title="Reset X/Y zoom &amp; center">1:1</button>
+          <span id="zoomDeltaBadge" class="pill hidden" style="padding:1px 5px;font-size:9px;color:#7dd3fc;" title="Current Y-axis price delta per DOM row">Δ 0.25</span>
+          <button id="jumpLiveBtn" type="button" class="hidden btn-accent" title="Return to live right edge">Live ▶</button>
         </div>
         <div id="previewHud" class="preview-hud hidden" aria-live="polite">
           <div class="preview-hud-hdr">
             <span id="prevTitle">PREVIEW ORDER</span>
             <span id="prevRR" class="pill">R:R —</span>
           </div>
+          <label class="preview-type-row">Order Type
+            <select id="prevOrderTypeSelect" aria-label="Preview order type">
+              <option value="LMT">Limit (LMT)</option>
+              <option value="MKT">Market (Lift)</option>
+              <option value="STP">Stop (STP)</option>
+              <option value="STP LMT">Stop Limit (STP LMT)</option>
+            </select>
+          </label>
           <div id="prevDetails" class="preview-hud-body"></div>
           <div class="preview-hud-hint">Drag ENTRY / SL / TP on chart or DOM · or click below:</div>
           <div style="margin-bottom:6px;">
@@ -183,10 +221,15 @@
     <section class="bottom-deck">
       <div class="signal-feed">
         <div class="signal-header">
-          <span>Microstructure Signal Tape (Click Stage)</span>
+          <div class="sig-tabs" role="tablist" aria-label="Signal tape views">
+            <button id="sigTabEdge" type="button" class="sig-tab active" role="tab" aria-selected="true" title="Only signals &amp; warnings that showed edge in our tests">★ Key Edge <span id="edgeAlertBadge" class="sig-tab-badge">0</span></button>
+            <button id="sigTabZones" type="button" class="sig-tab" role="tab" aria-selected="false" title="All zone entry &amp; reaction log">🎯 Zone Log <span id="zoneAlertBadge" class="sig-tab-badge">0</span></button>
+            <button id="sigTabAll" type="button" class="sig-tab" role="tab" aria-selected="false" title="All raw order-flow events (sweeps, icebergs, pulls, etc.)">All Flow</button>
+          </div>
           <span style="display:inline-flex;align-items:center;gap:6px;">
             <span id="eventCountLabel">0 events</span>
-            <button id="legendModalBtn" type="button" style="padding:0 5px;font-size:9.5px;" title="Plain-English guide to all chart visuals and signals">? Guide</button>
+            <button id="clearZoneAlertsBtn" type="button" class="hidden" style="padding:0 5px;font-size:9.5px;" title="Clear Zone Alerts history for current symbol">Clear</button>
+            <button id="legendModalBtn" type="button" style="padding:0 5px;font-size:9.5px;" title="Plain-English Cheat Sheet of edge signals, stops &amp; chart visuals">? Cheat Sheet</button>
           </span>
         </div>
         <div id="signalList"></div>
@@ -259,17 +302,17 @@
       <label for="connMode">App Mode</label>
       <select id="connMode">
         <option value="replay">Replay / Sim (Offline)</option>
-        <option value="ibkr">IBKR Dual-Client (301 Exec / 302 Data)</option>
+        <option value="ibkr" selected>IBKR Dual-Client (301 Exec / 302 Data)</option>
         <option value="hybrid">Hybrid (TOS Equities + IBKR Futures &amp; Exec)</option>
       </select>
     </div>
     <div class="dialog-row">
       <label for="ibkrTarget">IBKR Target</label>
       <select id="ibkrTarget">
-        <option value="tws_paper" selected>TWS Paper (7497)</option>
-        <option value="gateway_paper">IB Gateway Paper (4002)</option>
-        <option value="tws_live">TWS Live (7496)</option>
+        <option value="tws_live" selected>TWS Live (7496)</option>
+        <option value="tws_paper">TWS Paper (7497)</option>
         <option value="gateway_live">IB Gateway Live (4001)</option>
+        <option value="gateway_paper">IB Gateway Paper (4002)</option>
       </select>
     </div>
     <div class="dialog-row">
@@ -290,6 +333,16 @@
         <option value="NYSE">NYSE</option>
       </select>
     </div>
+    <div class="dialog-row">
+      <label for="equityDepthSelect">Equity L2 Depth</label>
+      <select id="equityDepthSelect" title="CME futures are hard-capped at 10 rows/side by IBKR">
+        <option value="20" selected>20 rows / side (Default)</option>
+        <option value="30">30 rows / side</option>
+        <option value="40">40 rows / side</option>
+        <option value="50">50 rows / side (Deep)</option>
+      </select>
+    </div>
+    <div style="font-size:9.5px;color:var(--text-muted);margin:-4px 0 6px;">Note: CME/COMEX/NYMEX futures are capped at <strong>10 rows/side</strong> by IBKR. Equities support deeper SMART depth with Level 2 subscriptions.</div>
     <div class="dialog-row">
       <label><input id="extraBidAskChk" type="checkbox" /> Extra BidAsk TBT Slot (Equities)</label>
       <label><input id="unlockReverseChk" type="checkbox" /> Unlock Reverse Button</label>
@@ -344,6 +397,17 @@
   <dialog id="legendDialog" aria-labelledby="legendDialogTitle" style="max-width:620px;max-height:82vh;overflow-y:auto;">
     <h1 id="legendDialogTitle">Plain-English Order-Flow &amp; Signal Guide</h1>
     <p>Every marker is directional: <strong style="color:#4ade80">▲ Green = Bullish / BUY pressure</strong>, <strong style="color:#f87171">▼ Red = Bearish / SELL pressure</strong>. Badges with <strong>+1 / +2</strong> mean multiple signals occurred at the same spot — hover any diamond to read all of them.</p>
+    <div style="font-size:11px;font-weight:700;color:#38bdf8;text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 5px;">★ Quick Edge Cheat Sheet — NQ Regular Hours (9:30–16:00 ET)</div>
+    <div class="cheat-table">
+      <div class="cheat-hdr"><span>What You See</span><span>Simple Meaning</span><span>What To Do &amp; Stop</span></div>
+      <div class="cheat-row"><span class="edge-hint-pill edge">TURNING UP / DOWN</span><span>Heavy 1-min rush exhausted; other side took over (chime).</span><span>Trade reversal · <strong>20–25pt SL</strong></span></div>
+      <div class="cheat-row"><span class="edge-hint-pill edge">STRONG / WEAK TAPE</span><span>Fast one-sided burst with stacked orders behind price.</span><span>Go with it (<strong>10–15pt SL</strong>) · Don't fade</span></div>
+      <div class="cheat-row"><span class="edge-hint-pill warn">⚠ BOOK THIN</span><span>Defending orders at a zone thinned out vs. attackers.</span><span><strong>Skip fading</strong> — level likely breaks</span></div>
+      <div class="cheat-row"><span class="edge-hint-pill edge">BUY / SELL IMBAL</span><span>3+ levels stacked ≥3:1 aggressive buying or selling.</span><span>Momentum · <strong>10–15pt SL</strong></span></div>
+      <div class="cheat-row"><span class="edge-hint-pill edge">BUY / SELL ABSORB</span><span>Big orders absorbed volume without price moving through.</span><span>Wall holding · <strong>20–25pt SL</strong></span></div>
+      <div class="cheat-row"><span class="edge-hint-pill watch">SURGE · WATCH</span><span>Heavy 1-min push just started (silent 45s watch).</span><span><strong>Wait</strong> — don't jump in early</span></div>
+    </div>
+    <p style="font-size:10.5px;color:#fde68a;margin:6px 0 10px;">Note on stocks (e.g. ANT, NVDA): Most volume prints off-exchange, so Bookmap signals on individual stocks did <strong>not</strong> hold up out-of-sample yet. Treat stock signals as context only.</p>
     <div style="font-size:11px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 4px;">Chart &amp; DOM Visuals</div>
     <div style="display:grid;grid-template-columns:135px 1fr;gap:4px 10px;font-size:11px;line-height:1.4;margin-bottom:12px;">
       <strong>Bright Heatmap Bands</strong><span>Large resting limit orders sitting in the book (yellow/white = strongest walls).</span>
@@ -353,15 +417,75 @@
       <strong>DOM 60sΔ Column</strong><span>Net buyer minus seller volume executed at that price over the last 60 seconds.</span>
       <strong>CVD / OFI / Tape</strong><span>Cumulative buy−sell delta (purple), short-term book imbalance (bars), trades/sec speed (amber line).</span>
     </div>
-    <div style="font-size:11px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 4px;">Detected Signals (All 11)</div>
+    <div style="font-size:11px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:0.05em;margin:8px 0 4px;">Detected Signals &amp; Alerts</div>
     <div id="legendBody" style="display:flex;flex-direction:column;gap:6px;font-size:11px;"></div>
     <div class="dialog-actions" style="margin-top:12px;">
+      <form method="dialog">
+        <button value="cancel">Close</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Native Modal <dialog>: Per-Ticker Zones & Reaction Monitor -->
+  <dialog id="zonesDialog" aria-labelledby="zonesDialogTitle" style="max-width:560px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <h1 id="zonesDialogTitle" style="margin:0;">🎯 Price Zones &amp; Reactions (<span id="zonesSymTitle">MNQ</span>)</h1>
+      <span id="zonesCountPill" class="pill">0 zones</span>
+    </div>
+    <p style="font-size:11px;margin-bottom:8px;">Monitors live absorption, icebergs, sweeps &amp; L2 book defense whenever price enters a zone (auto Daily/1H MAs, Drendel Gaps, or your custom levels). Saved <strong>per ticker</strong>.</p>
+    <div class="zone-toggles">
+      <label><input id="zDailyMaChk" type="checkbox" checked /> Daily MAs (10/20/50/200)</label>
+      <label><input id="zHourlyMaChk" type="checkbox" checked /> 1H MAs (10/20/50)</label>
+      <label><input id="z4hMaChk" type="checkbox" checked /> 4H MAs (10/20/50)</label>
+      <label title="Intraday 5m & 15m EMA20 dynamic support/resistance zones"><input id="zIntradayMaChk" type="checkbox" checked /> 5m/15m EMA20</label>
+      <label><input id="zDrendelChk" type="checkbox" checked /> Drendel Gaps</label>
+      <label title="Higher-TF causal TrendLab 1H & Daily swing pivots (excludes noisy 5m pivots)"><input id="zTrendlabPivotsChk" type="checkbox" checked /> TrendLab 1H/1D Pivots</label>
+      <label style="display:inline-flex;align-items:center;gap:3px;">Tol <input id="zTolTicksInput" type="number" min="1" max="40" value="4" style="width:42px;padding:1px 3px;" /> tks</label>
+    </div>
+    <div class="zone-add-form">
+      <input id="zLabelInput" type="text" placeholder="Label (e.g. Weekly Demand)" />
+      <input id="zLowInput" type="number" step="0.01" placeholder="Low / Price" />
+      <input id="zHighInput" type="number" step="0.01" placeholder="High (opt)" />
+      <input id="zColorInput" type="color" value="#38bdf8" style="width:32px;height:24px;padding:1px;" />
+      <button id="zAddBtn" type="button" class="btn-buy">+ Add</button>
+      <button id="zPickChartBtn" type="button" class="btn-accent" title="Click any price on the Heatmap to prefill">📌 Pick</button>
+    </div>
+    <div id="zonesList" class="zones-list"></div>
+    <div class="dialog-actions" style="margin-top:10px;">
       <form method="dialog">
         <button value="cancel" autofocus>Close</button>
       </form>
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js"></script>
+  <!-- Native Modal <dialog>: Watchlist Manager (Synced with Live Charts 8799) -->
+  <dialog id="watchlistDialog" aria-labelledby="wlDialogTitle" style="max-width:520px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+      <h1 id="wlDialogTitle" style="margin:0;">Watchlists (Synced with Live Charts 8799)</h1>
+      <span id="wlCountPill" class="pill">0</span>
+    </div>
+    <div class="wl-row">
+      <select id="wlSelect" aria-label="Select watchlist" style="flex:1;"></select>
+      <span id="wlSourcePill" class="pill">Custom</span>
+      <button id="wlDeleteBtn" type="button" class="btn-kill" title="Delete custom watchlist">Del</button>
+    </div>
+    <div class="wl-row">
+      <input id="wlNewNameInput" type="text" placeholder="New watchlist name..." style="flex:1;" />
+      <button id="wlCreateBtn" type="button" class="btn-buy">+ Create</button>
+    </div>
+    <div class="wl-row" id="wlEditRow">
+      <input id="wlAddSymInput" type="text" placeholder="Add ticker(s), e.g. NVDA, TSLA, 1OZ" style="flex:1;" />
+      <button id="wlAddSymBtn" type="button" class="btn-accent">+ Add</button>
+      <button id="wlAddCurrentBtn" type="button" title="Add currently charted ticker">+ Active</button>
+    </div>
+    <div id="wlChips" class="wl-chips"></div>
+    <div class="dialog-actions" style="margin-top:10px;">
+      <form method="dialog">
+        <button value="cancel" autofocus>Close</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v=22"></script>
 </body>
 </html>

@@ -16,15 +16,23 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import IBKRConfig, InstrumentSpec, RiskConfig, quantize_price, resolve_instrument
+from .config import IBKRConfig, InstrumentSpec, RiskConfig, canonical_symbol_from_ib_contract, quantize_price, resolve_instrument
 from .protocol import BracketRequest, OrderModifyRequest, OrderState, PositionState
 from .replay_engine import PreTradeRiskGuard
 
 logger = logging.getLogger("bookmap.ib_exec")
+
+DEFAULT_PEER_EXEC_URLS: Dict[int, str] = {
+    301: "http://127.0.0.1:8798",  # Bookmap Studio
+    321: "http://127.0.0.1:8799",  # Live Charts & DAS Studio
+}
 
 
 def build_single_order_spec(
@@ -41,14 +49,28 @@ def build_single_order_spec(
     order_id: Optional[int] = None,
     parent_id: int = 0,
     oca_group: str = "",
+    is_take_profit: bool = False,
 ) -> Dict[str, Any]:
     """Pure builder producing quantized IBKR order parameters."""
     act = action.upper()
     otype = order_type.upper()
     eff_tif = str(tif or "DAY").upper()
-    # CME/COMEX/NYMEX Futures natively trade ~23h and emit Warning 2109 on outsideRth=True.
-    # IBKR ERL (Early 20:00–21:00 ET) orders should not stack outsideRth=True.
-    eff_outside_rth = False if (spec.is_future or eff_tif == "ERL") else bool(outside_rth)
+    is_stop_order = otype in ("STP", "STP LMT")
+    is_tp_limit = (otype == "LMT") and (bool(is_take_profit) or int(parent_id) != 0)
+    # Futures stop orders (entry or SL) and all take-profit LMT orders (except equity ERL)
+    # must always allow outside RTH so protection/exits stay active across all sessions.
+    if spec.is_future:
+        if is_stop_order or is_tp_limit:
+            eff_outside_rth = True
+        else:
+            eff_outside_rth = False if eff_tif == "ERL" else bool(outside_rth)
+    else:
+        if eff_tif == "ERL":
+            eff_outside_rth = False
+        elif is_tp_limit:
+            eff_outside_rth = True
+        else:
+            eff_outside_rth = bool(outside_rth)
     d: Dict[str, Any] = {
         "orderId": order_id,
         "parentId": int(parent_id),
@@ -123,6 +145,7 @@ def build_bracket_order_specs(
             order_id=tp_id,
             parent_id=parent_id,
             oca_group="",
+            is_take_profit=True,
         )
         legs.append(tp)
 
@@ -187,6 +210,25 @@ def build_split_bracket_order_specs(
     return [g1, g2]
 
 
+def _normalize_ibkr_avg_cost(contract: Any, spec: InstrumentSpec, raw_avg_cost: float) -> Tuple[float, float]:
+    """Normalize IBKR avgCost to unit price and return (unit_avg_cost, multiplier).
+
+    For futures, IBKR reports avgCost = entry_price * multiplier (e.g. NNQ mult=0.2
+    reports 5653.66 for 28268.30; MNQ mult=2.0 reports 56536.60). Equities report unit price.
+    """
+    is_fut = spec.is_future or str(getattr(contract, "secType", "")).upper() == "FUT"
+    if is_fut:
+        raw_mult = getattr(contract, "multiplier", None)
+        try:
+            mult = float(raw_mult) if raw_mult not in (None, "") else float(spec.multiplier or 1.0)
+        except (TypeError, ValueError):
+            mult = float(spec.multiplier or 1.0)
+        if mult <= 0:
+            mult = 1.0
+        return (float(raw_avg_cost) / mult, mult)
+    return (float(raw_avg_cost), 1.0)
+
+
 def _dict_to_ib_order(d: Dict[str, Any]) -> Any:
     from ib_async import Order, TagValue
 
@@ -241,6 +283,8 @@ class IBExecClient:
         self._trades_by_order_id: Dict[int, Any] = {}
         self._last_prices: Dict[str, float] = {}
         self._last_bbo: Dict[str, Tuple[float, float]] = {}
+        self._portfolio_pnl: Dict[str, Tuple[float, float, float]] = {}  # sym -> (upnl, rpnl, mkt_px)
+        self.peer_exec_urls: Dict[int, str] = dict(DEFAULT_PEER_EXEC_URLS)
 
     def update_market_ref(self, symbol: str, last_price: float, bid: float = 0.0, ask: float = 0.0) -> None:
         if last_price > 0:
@@ -264,6 +308,7 @@ class IBExecClient:
         self.ib.cancelOrderEvent += self._on_order_status
         self.ib.execDetailsEvent += self._on_exec_details
         self.ib.positionEvent += self._on_position
+        self.ib.updatePortfolioEvent += self._on_portfolio_item
         self.ib.errorEvent += self._on_ib_error
         self.ib.disconnectedEvent += self._on_disconnected
         try:
@@ -296,7 +341,7 @@ class IBExecClient:
                     self.ib.reqAutoOpenOrders(True)
                 except Exception:
                     pass
-            await self.ib.reqOpenOrdersAsync()
+            await self.ib.reqAllOpenOrdersAsync()
             return True, f"connected:{port}:{self.account_id}"
         except Exception as exc:
             self.connected = False
@@ -307,7 +352,7 @@ class IBExecClient:
         # Ignore benign informational farm notices (>= 2100)
         if 2100 <= errorCode < 2200:
             return
-        sym = getattr(contract, "symbol", "") if contract else ""
+        sym = canonical_symbol_from_ib_contract(contract) if contract else ""
         # IBKR code 202 ("Order Canceled") is informational confirmation, not an error
         if errorCode == 202:
             level = "info"
@@ -347,11 +392,31 @@ class IBExecClient:
     def _trade_to_state(self, trade: Any) -> OrderState:
         o = trade.order
         st = trade.orderStatus
-        sym = str(getattr(trade.contract, "symbol", "")).upper()
-        oid = int(o.orderId)
+        sym = canonical_symbol_from_ib_contract(trade.contract)
+        raw_oid = int(getattr(o, "orderId", 0) or 0)
+        perm_id = int(getattr(o, "permId", 0) or 0)
+        oid = raw_oid if raw_oid != 0 else perm_id
+        parent_id = int(getattr(o, "parentId", 0) or 0)
+        otype = str(o.orderType).upper()
+        role = self._role_by_order_id.get(oid)
+        if not role:
+            if otype in ("STP", "STP LMT"):
+                is_exit = parent_id != 0
+                if not is_exit and self.ib and self.connected:
+                    for p in self.ib.positions():
+                        psym = canonical_symbol_from_ib_contract(p.contract)
+                        pq = int(getattr(p, "position", 0) or 0)
+                        if psym == sym and ((pq > 0 and str(o.action).upper() == "SELL") or (pq < 0 and str(o.action).upper() == "BUY")):
+                            is_exit = True
+                            break
+                role = "SL" if is_exit else "ENTRY"
+            elif otype == "LMT" and parent_id != 0:
+                role = "TP"
+            else:
+                role = "ENTRY"
         return OrderState(
             order_id=oid,
-            parent_id=int(getattr(o, "parentId", 0) or 0),
+            parent_id=parent_id,
             symbol=sym,
             action=str(o.action),
             order_type=str(o.orderType),
@@ -363,35 +428,62 @@ class IBExecClient:
             status=str(getattr(st, "status", "PendingSubmit")),
             tif=str(getattr(o, "tif", "DAY")),
             oca_group=str(getattr(o, "ocaGroup", "") or ""),
-            role=self._role_by_order_id.get(oid, "ENTRY"),
+            role=role,
             adaptive=str(getattr(o, "algoStrategy", "Off") or "Off"),
             transmit=bool(getattr(o, "transmit", True)),
             broker="IBKR",
+            client_id=int(getattr(o, "clientId", 0) or 0),
             updated_ts_ns=time.time_ns(),
         )
 
     def _on_order_status(self, trade: Any) -> None:
-        oid = int(trade.order.orderId)
-        self._trades_by_order_id[oid] = trade
+        oid = int(getattr(trade.order, "orderId", 0) or 0)
+        cid = int(getattr(trade.order, "clientId", 0) or 0)
+        if cid == int(self.config.exec_client_id) and oid > 0:
+            self._trades_by_order_id[oid] = trade
         if self.on_order_event:
             self.on_order_event(self._trade_to_state(trade))
 
     def _on_exec_details(self, trade: Any, fill: Any) -> None:
         oid = int(trade.order.orderId)
         role = self._role_by_order_id.get(oid, "")
-        sym = str(getattr(trade.contract, "symbol", "")).upper()
+        sym = canonical_symbol_from_ib_contract(trade.contract)
         if role == "TP1" and self.risk.auto_breakeven_on_tp1:
             asyncio.create_task(self.move_stops_to_breakeven(sym))
 
-    def _on_position(self, pos: Any) -> None:
-        sym = str(getattr(pos.contract, "symbol", "")).upper()
-        ps = PositionState(
+    def _build_position_state(self, contract: Any, qty_val: Any, raw_avg_cost: Any) -> PositionState:
+        sym = canonical_symbol_from_ib_contract(contract)
+        spec = resolve_instrument(sym)
+        qty = int(qty_val)
+        unit_avg, mult = _normalize_ibkr_avg_cost(contract, spec, float(raw_avg_cost or 0.0))
+        pf_upnl, pf_rpnl, pf_mkt = self._portfolio_pnl.get(sym, (0.0, 0.0, 0.0))
+        mkt_px = float(self._last_prices.get(sym, 0.0) or pf_mkt or 0.0)
+        if qty != 0 and unit_avg > 0 and mkt_px > 0:
+            upnl = round((mkt_px - unit_avg) * qty * mult, 2)
+        else:
+            upnl = round(float(pf_upnl or 0.0), 2)
+        return PositionState(
             symbol=sym,
-            qty=int(pos.position),
-            avg_cost=float(pos.avgCost),
-            market_price=self._last_prices.get(sym, 0.0),
+            qty=qty,
+            avg_cost=round(unit_avg, 6),
+            unrealized_pnl=upnl,
+            realized_pnl=round(float(pf_rpnl or 0.0), 2),
+            market_price=mkt_px,
             broker="IBKR",
         )
+
+    def _on_portfolio_item(self, item: Any) -> None:
+        sym = canonical_symbol_from_ib_contract(item.contract)
+        upnl = float(getattr(item, "unrealizedPNL", 0.0) or 0.0)
+        rpnl = float(getattr(item, "realizedPNL", 0.0) or 0.0)
+        mkt_px = float(getattr(item, "marketPrice", 0.0) or 0.0)
+        self._portfolio_pnl[sym] = (upnl, rpnl, mkt_px)
+        ps = self._build_position_state(item.contract, item.position, item.averageCost)
+        if self.on_position_event:
+            self.on_position_event(ps)
+
+    def _on_position(self, pos: Any) -> None:
+        ps = self._build_position_state(pos.contract, pos.position, pos.avgCost)
         if self.on_position_event:
             self.on_position_event(ps)
 
@@ -407,8 +499,26 @@ class IBExecClient:
         from ib_async import Future, Stock
 
         if spec.is_future:
-            probe = Future(symbol=spec.symbol, exchange=spec.exchange, currency=spec.currency)
+            kwargs: Dict[str, Any] = {
+                "symbol": spec.ib_query_symbol,
+                "exchange": spec.exchange,
+                "currency": spec.currency,
+            }
+            if spec.trading_class:
+                kwargs["tradingClass"] = spec.trading_class
+            probe = Future(**kwargs)
             details = await self.ib.reqContractDetailsAsync(probe)
+            if not details:
+                raise RuntimeError(f"No IBKR contract details for future {spec.symbol} on {spec.exchange}")
+            # Prefer contracts matching expected multiplier so symbols never pick an alternate contract size
+            tol = max(1e-6, spec.multiplier * 0.01)
+            mult_matches = [
+                d for d in details
+                if getattr(d.contract, "multiplier", None) not in (None, "")
+                and abs(float(d.contract.multiplier) - spec.multiplier) <= tol
+            ]
+            if mult_matches:
+                details = mult_matches
             today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
             active = [
                 d for d in details
@@ -440,16 +550,127 @@ class IBExecClient:
             st = str(getattr(t.orderStatus, "status", ""))
             if st in inactive:
                 continue
-            sym = str(getattr(t.contract, "symbol", "")).upper()
+            sym = canonical_symbol_from_ib_contract(t.contract)
             if symbol is None or sym == symbol.upper():
                 out.append(self._trade_to_state(t))
         return out
 
+    @staticmethod
+    def _trade_key(trade: Any) -> Tuple[int, int, int]:
+        o = trade.order
+        perm_id = int(getattr(o, "permId", 0) or 0)
+        if perm_id != 0:
+            return (1, perm_id, 0)
+        return (0, int(getattr(o, "clientId", 0) or 0), int(getattr(o, "orderId", 0) or 0))
+
+    def _find_open_trade(self, order_id: int, client_id: Optional[int] = None) -> Optional[Any]:
+        inactive = {"PendingCancel", "Cancelled", "Filled", "Inactive", "ApiCancelled"}
+        own_cid = int(self.config.exec_client_id)
+        oid_int = int(order_id)
+        if client_id is None or int(client_id) == own_cid:
+            cached = self._trades_by_order_id.get(oid_int)
+            if cached is not None:
+                c_st = str(getattr(cached.orderStatus, "status", ""))
+                c_cid = int(getattr(cached.order, "clientId", 0) or 0)
+                if c_st not in inactive and c_cid == own_cid:
+                    return cached
+        fallback = None
+        for t in self.ib.openTrades():
+            st = str(getattr(t.orderStatus, "status", ""))
+            if st in inactive:
+                continue
+            o = t.order
+            raw_oid = int(getattr(o, "orderId", 0) or 0)
+            perm_id = int(getattr(o, "permId", 0) or 0)
+            t_cid = int(getattr(o, "clientId", 0) or 0)
+            matches_id = (raw_oid == oid_int) or (raw_oid == 0 and perm_id == oid_int)
+            if not matches_id:
+                continue
+            if client_id is not None:
+                if t_cid == int(client_id):
+                    return t
+                continue
+            if t_cid == own_cid:
+                return t
+            if fallback is None:
+                fallback = t
+        return fallback
+
+    async def _proxy_peer_post(
+        self, owner_cid: int, path: str, payload: Dict[str, Any]
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        base = self.peer_exec_urls.get(int(owner_cid))
+        if not base or int(owner_cid) == int(self.config.exec_client_id):
+            return (
+                False,
+                f"Order is owned by IBKR clientId={owner_cid}; TWS API only allows the owning client (or Master API Client ID) to modify/cancel it.",
+                {},
+            )
+
+        def _do_post() -> Tuple[bool, str, Dict[str, Any]]:
+            url = f"{base.rstrip('/')}{path}"
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    ok = bool(parsed.get("ok", resp.status == 200))
+                    msg = str(parsed.get("error") or parsed.get("message") or "")
+                    return ok, msg, parsed
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="ignore")
+                try:
+                    parsed = json.loads(raw)
+                    msg = str(parsed.get("error") or parsed.get("detail") or f"HTTP {exc.code}")
+                except Exception:
+                    msg = raw or f"HTTP {exc.code}"
+                return False, f"Peer clientId={owner_cid} rejected: {msg}", {}
+            except Exception as exc:
+                return False, f"Could not reach owning app for clientId={owner_cid} ({base}): {exc}", {}
+
+        return await asyncio.to_thread(_do_post)
+
     async def sync_open_orders(self, symbol: Optional[str] = None) -> List[OrderState]:
-        """Force re-sync open orders from TWS so UI never loses a live order."""
+        """Force re-sync open orders across ALL IBKR clients/TWS and prune stale cross-client ghosts."""
         if not self.ib or not self.connected:
             return []
-        await self.ib.reqOpenOrdersAsync()
+        inactive = {"PendingCancel", "Cancelled", "Filled", "Inactive", "ApiCancelled"}
+        live_trades = await self.ib.reqAllOpenOrdersAsync()
+        if live_trades is None:
+            live_trades = []
+        live_keys = {self._trade_key(t) for t in live_trades}
+        own_cid = int(self.config.exec_client_id)
+
+        # TWS does not push Filled/Cancelled callbacks to non-owning clients, so prune any
+        # cached trade absent from the authoritative reqAllOpenOrdersAsync snapshot.
+        for t in list(self.ib.openTrades()):
+            if self._trade_key(t) not in live_keys:
+                cur_st = str(getattr(t.orderStatus, "status", ""))
+                if cur_st not in inactive:
+                    filled_qty = float(getattr(t.orderStatus, "filled", 0) or 0)
+                    t.orderStatus.status = "Filled" if filled_qty > 0 else "Cancelled"
+                t_oid = int(getattr(t.order, "orderId", 0) or 0)
+                t_cid = int(getattr(t.order, "clientId", 0) or 0)
+                if t_cid == own_cid and self._trades_by_order_id.get(t_oid) is t:
+                    self._trades_by_order_id.pop(t_oid, None)
+                if self.on_order_event:
+                    self.on_order_event(self._trade_to_state(t))
+
+        # Rebuild local own-client trade cache strictly from live authoritative orders
+        refreshed_own: Dict[int, Any] = {}
+        for t in live_trades:
+            t_oid = int(getattr(t.order, "orderId", 0) or 0)
+            t_cid = int(getattr(t.order, "clientId", 0) or 0)
+            t_st = str(getattr(t.orderStatus, "status", ""))
+            if t_cid == own_cid and t_oid > 0 and t_st not in inactive:
+                refreshed_own[t_oid] = t
+        self._trades_by_order_id = refreshed_own
+
         orders = self.get_open_orders(symbol)
         if self.on_order_event:
             for o in orders:
@@ -459,19 +680,17 @@ class IBExecClient:
     def get_all_positions(self) -> List[PositionState]:
         if not self.ib or not self.connected:
             return []
-        out: List[PositionState] = []
-        for p in self.ib.positions():
-            sym = str(getattr(p.contract, "symbol", "")).upper()
-            out.append(
-                PositionState(
-                    symbol=sym,
-                    qty=int(p.position),
-                    avg_cost=float(p.avgCost),
-                    market_price=self._last_prices.get(sym, 0.0),
-                    broker="IBKR",
+        try:
+            for item in self.ib.portfolio():
+                sym = canonical_symbol_from_ib_contract(item.contract)
+                self._portfolio_pnl[sym] = (
+                    float(getattr(item, "unrealizedPNL", 0.0) or 0.0),
+                    float(getattr(item, "realizedPNL", 0.0) or 0.0),
+                    float(getattr(item, "marketPrice", 0.0) or 0.0),
                 )
-            )
-        return out
+        except Exception:
+            pass
+        return [self._build_position_state(p.contract, p.position, p.avgCost) for p in self.ib.positions()]
 
     async def place_order(
         self,
@@ -508,6 +727,13 @@ class IBExecClient:
         if not ok:
             return False, omsg, None
 
+        # Treat standalone position-reducing LMT orders as take-profit orders (always allow outside RTH)
+        is_tp = False
+        if order_type.upper() == "LMT":
+            pos = next((p for p in self.get_all_positions() if p.symbol == spec.symbol), None)
+            if pos and ((pos.qty > 0 and action.upper() == "SELL") or (pos.qty < 0 and action.upper() == "BUY")):
+                is_tp = True
+
         d = build_single_order_spec(
             spec=spec,
             action=action,
@@ -520,6 +746,7 @@ class IBExecClient:
             adaptive=adaptive,
             transmit=True,
             order_id=self.ib.client.getReqId(),
+            is_take_profit=is_tp,
         )
         order = _dict_to_ib_order(d)
         trade = self.ib.placeOrder(contract, order)
@@ -596,18 +823,48 @@ class IBExecClient:
     async def modify_order(self, req: OrderModifyRequest) -> Tuple[bool, str, Optional[OrderState]]:
         if not self.connected:
             return False, "IBKR EXEC not connected.", None
-        trade = self._trades_by_order_id.get(int(req.order_id))
+        trade = self._find_open_trade(int(req.order_id), client_id=req.client_id)
         if trade is None:
-            for t in self.ib.openTrades():
-                if int(t.order.orderId) == int(req.order_id):
-                    trade = t
-                    break
+            await self.sync_open_orders(req.symbol)
+            trade = self._find_open_trade(int(req.order_id), client_id=req.client_id)
         if trade is None:
             return False, f"Order {req.order_id} not found.", None
 
         cur_st = str(getattr(trade.orderStatus, "status", ""))
         if cur_st in ("Filled", "Cancelled", "ApiCancelled", "Inactive"):
             return False, f"Order {req.order_id} is {cur_st} and cannot be modified.", None
+
+        owner_cid = int(getattr(trade.order, "clientId", 0) or 0)
+        own_cid = int(self.config.exec_client_id)
+        if owner_cid != own_cid:
+            item = {
+                "order_id": int(getattr(trade.order, "orderId", 0) or req.order_id),
+                "symbol": str(req.symbol or canonical_symbol_from_ib_contract(trade.contract)).upper(),
+                "new_price": req.new_price,
+                "new_stop_price": req.new_stop_price,
+                "new_qty": req.new_qty,
+                "new_order_type": req.new_order_type,
+                "override_fat_finger": bool(req.override_fat_finger),
+                "client_id": owner_cid,
+            }
+            ok_p, msg_p, data_p = await self._proxy_peer_post(
+                owner_cid, "/api/order/modify-batch", {"modifications": [item]}
+            )
+            if not ok_p:
+                return False, msg_p or f"Peer clientId={owner_cid} modify failed.", None
+            await self.sync_open_orders(item["symbol"])
+            updated_st = next(
+                (o for o in self.get_open_orders(item["symbol"]) if o.order_id == item["order_id"] and o.client_id == owner_cid),
+                None,
+            )
+            if updated_st is None and isinstance(data_p.get("orders"), list) and data_p["orders"]:
+                raw_o = data_p["orders"][0]
+                if isinstance(raw_o, dict):
+                    raw_o.pop("type", None)
+                    updated_st = OrderState(**raw_o)
+            if updated_st and self.on_order_event:
+                self.on_order_event(updated_st)
+            return True, f"proxied_to_client_{owner_cid}", updated_st
 
         spec = resolve_instrument(req.symbol)
         contract, spec = await self.qualify_contract(spec)
@@ -616,11 +873,44 @@ class IBExecClient:
         o = trade.order
         otype = str(o.orderType).upper()
         o.transmit = True
-        o.outsideRth = False if spec.is_future else bool(getattr(o, "outsideRth", True))
         if req.new_qty is not None:
             o.totalQuantity = int(req.new_qty)
 
-        if otype == "STP":
+        def _valid_px(val: Any) -> Optional[float]:
+            if val in (None, 0, 0.0, 1.7976931348623157e308):
+                return None
+            return float(val)
+
+        if req.new_order_type is not None and str(req.new_order_type).strip():
+            new_ot = str(req.new_order_type).strip().upper()
+            if new_ot not in ("LMT", "MKT", "STP", "STP LMT"):
+                return False, f"Unsupported order type '{req.new_order_type}'.", None
+            ref_px = (
+                req.new_price
+                if req.new_price is not None
+                else (
+                    req.new_stop_price
+                    if req.new_stop_price is not None
+                    else (_valid_px(getattr(o, "lmtPrice", None)) or _valid_px(getattr(o, "auxPrice", None)) or self._last_prices.get(spec.symbol, spec.base_price))
+                )
+            )
+            o.orderType = new_ot
+            otype = new_ot
+            if new_ot == "MKT":
+                o.lmtPrice = 0.0
+                o.auxPrice = 0.0
+            elif new_ot == "LMT":
+                o.lmtPrice = quantize_price(float(ref_px), spec.min_tick) if ref_px else 0.0
+                o.auxPrice = 0.0
+            elif new_ot == "STP":
+                o.auxPrice = quantize_price(float(ref_px), spec.min_tick) if ref_px else 0.0
+                o.lmtPrice = 0.0
+            else:  # STP LMT
+                stp_val = req.new_stop_price if req.new_stop_price is not None else ref_px
+                lmt_val = req.new_price if req.new_price is not None else ref_px
+                o.auxPrice = quantize_price(float(stp_val), spec.min_tick) if stp_val else 0.0
+                o.lmtPrice = quantize_price(float(lmt_val), spec.min_tick) if lmt_val else 0.0
+        elif otype == "STP":
             raw_stp = req.new_stop_price if req.new_stop_price is not None else (
                 req.new_price if req.new_price is not None else getattr(o, "auxPrice", None)
             )
@@ -628,7 +918,9 @@ class IBExecClient:
                 o.auxPrice = quantize_price(float(raw_stp), spec.min_tick)
         elif otype == "STP LMT":
             raw_lmt = req.new_price if req.new_price is not None else getattr(o, "lmtPrice", None)
-            raw_stp = req.new_stop_price if req.new_stop_price is not None else getattr(o, "auxPrice", None)
+            raw_stp = req.new_stop_price if req.new_stop_price is not None else (
+                req.new_price if req.new_price is not None else getattr(o, "auxPrice", None)
+            )
             if raw_lmt is not None:
                 o.lmtPrice = quantize_price(float(raw_lmt), spec.min_tick)
             if raw_stp is not None:
@@ -637,6 +929,23 @@ class IBExecClient:
             raw_lmt = req.new_price if req.new_price is not None else getattr(o, "lmtPrice", None)
             if raw_lmt is not None:
                 o.lmtPrice = quantize_price(float(raw_lmt), spec.min_tick)
+
+        # Re-evaluate outsideRth AFTER any new_order_type change so futures stops & TP limits
+        # are ALWAYS allowed outside RTH (e.g., when converting LMT -> STP or modifying SL/TP).
+        eff_tif = str(getattr(o, "tif", "DAY") or "DAY").upper()
+        is_stop_order = otype in ("STP", "STP LMT")
+        is_tp_limit = (otype == "LMT") and (
+            int(getattr(o, "parentId", 0) or 0) != 0
+            or self._role_by_order_id.get(int(o.orderId), "").startswith("TP")
+        )
+        if spec.is_future and (is_stop_order or is_tp_limit):
+            o.outsideRth = True
+        elif (not spec.is_future) and is_tp_limit and eff_tif != "ERL":
+            o.outsideRth = True
+        elif eff_tif == "ERL":
+            o.outsideRth = False
+        else:
+            o.outsideRth = bool(getattr(o, "outsideRth", self.risk.allow_outside_rth))
 
         err_count_before = len(self.errors)
         updated = self.ib.placeOrder(contract, o)
@@ -662,17 +971,26 @@ class IBExecClient:
             self.on_order_event(st_final)
         return True, "modified_in_place", st_final
 
-    async def cancel_order(self, order_id: int) -> Tuple[bool, str]:
+    async def cancel_order(self, order_id: int, client_id: Optional[int] = None) -> Tuple[bool, str]:
         if not self.connected:
             return False, "IBKR EXEC not connected."
-        trade = self._trades_by_order_id.get(int(order_id))
+        trade = self._find_open_trade(int(order_id), client_id=client_id)
         if trade is None:
-            for t in self.ib.openTrades():
-                if int(t.order.orderId) == int(order_id):
-                    trade = t
-                    break
+            await self.sync_open_orders()
+            trade = self._find_open_trade(int(order_id), client_id=client_id)
         if trade is None:
             return False, f"Order {order_id} not found."
+        owner_cid = int(getattr(trade.order, "clientId", 0) or 0)
+        own_cid = int(self.config.exec_client_id)
+        if owner_cid != own_cid:
+            raw_oid = int(getattr(trade.order, "orderId", 0) or order_id)
+            ok_p, msg_p, _ = await self._proxy_peer_post(
+                owner_cid, "/api/order/cancel", {"order_id": raw_oid, "client_id": owner_cid}
+            )
+            if not ok_p:
+                return False, msg_p or f"Peer clientId={owner_cid} cancel failed."
+            await self.sync_open_orders()
+            return True, f"cancel_proxied_to_client_{owner_cid}"
         self.ib.cancelOrder(trade.order)
         return True, "cancel_sent"
 
@@ -681,12 +999,15 @@ class IBExecClient:
         qp = quantize_price(price, spec.min_tick)
         count = 0
         for t in list(self.ib.openTrades()):
-            if str(getattr(t.contract, "symbol", "")).upper() != spec.symbol:
+            if canonical_symbol_from_ib_contract(t.contract) != spec.symbol:
                 continue
             opx = t.order.auxPrice if t.order.orderType == "STP" else t.order.lmtPrice
             if opx is not None and abs(float(opx) - qp) < spec.min_tick * 0.5:
-                self.ib.cancelOrder(t.order)
-                count += 1
+                oid = int(getattr(t.order, "orderId", 0) or getattr(t.order, "permId", 0) or 0)
+                cid = int(getattr(t.order, "clientId", 0) or 0)
+                ok, _ = await self.cancel_order(oid, client_id=cid)
+                if ok:
+                    count += 1
         return count
 
     async def cancel_all(self, symbol: Optional[str] = None) -> int:
@@ -697,9 +1018,12 @@ class IBExecClient:
             return len(self.ib.openTrades())
         count = 0
         for t in list(self.ib.openTrades()):
-            if str(getattr(t.contract, "symbol", "")).upper() == symbol.upper():
-                self.ib.cancelOrder(t.order)
-                count += 1
+            if canonical_symbol_from_ib_contract(t.contract) == symbol.upper():
+                oid = int(getattr(t.order, "orderId", 0) or getattr(t.order, "permId", 0) or 0)
+                cid = int(getattr(t.order, "clientId", 0) or 0)
+                ok, _ = await self.cancel_order(oid, client_id=cid)
+                if ok:
+                    count += 1
         return count
 
     async def trim_exit_orders_to_qty(self, symbol: str, target_qty: int, exit_action: str) -> Dict[str, int]:
@@ -725,11 +1049,13 @@ class IBExecClient:
             # Keep orders in orderId sequence; cancel or shrink excess legs from the end
             for o in sorted(group, key=lambda x: x.order_id):
                 if rem <= 0:
-                    ok, _ = await self.cancel_order(o.order_id)
+                    ok, _ = await self.cancel_order(o.order_id, client_id=o.client_id)
                     if ok:
                         cancelled += 1
                 elif o.qty > rem:
-                    ok, _, _ = await self.modify_order(OrderModifyRequest(order_id=o.order_id, symbol=sym, new_qty=rem))
+                    ok, _, _ = await self.modify_order(
+                        OrderModifyRequest(order_id=o.order_id, symbol=sym, new_qty=rem, client_id=o.client_id)
+                    )
                     if ok:
                         resized += 1
                     rem = 0
@@ -747,14 +1073,20 @@ class IBExecClient:
             return 0
         spec = resolve_instrument(symbol)
         exit_action = "SELL" if pos.qty > 0 else "BUY"
-        be = quantize_price(pos.avg_cost / (spec.multiplier if spec.is_future and pos.avg_cost > 100000 else 1.0), spec.min_tick)
+        be = quantize_price(pos.avg_cost, spec.min_tick)
         moved = 0
         abs_qty = abs(int(pos.qty))
         for o in self.get_open_orders(sym):
             if o.order_type in ("STP", "STP LMT") and o.action.upper() == exit_action:
                 safe_qty = min(int(o.qty), abs_qty) if o.qty > abs_qty else None
                 ok, _, _ = await self.modify_order(
-                    OrderModifyRequest(order_id=o.order_id, symbol=sym, new_stop_price=be, new_qty=safe_qty)
+                    OrderModifyRequest(
+                        order_id=o.order_id,
+                        symbol=sym,
+                        new_stop_price=be,
+                        new_qty=safe_qty,
+                        client_id=o.client_id,
+                    )
                 )
                 if ok:
                     moved += 1

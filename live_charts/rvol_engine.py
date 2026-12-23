@@ -105,6 +105,8 @@ def classify_owl_bar(
     vdu_below_avg_pct: float = 35.0,
     pp_require_upper_half: bool = False,
     hve_min_bars: int = 20,
+    avg_dollar_vol: float = 0.0,
+    bigcap_dollar_vol: float = 500_000_000.0,
 ) -> Dict[str, Any]:
     """Classify a daily bar (or developing daily bar) with OWL signal colors & HV milestones."""
     bar_range = high - low
@@ -113,19 +115,36 @@ def classify_owl_bar(
     is_up = prev_close > 0 and close > prev_close
     is_dn = prev_close > 0 and close < prev_close
 
+    is_pp_stalled = bool(is_up and bar_range > 0 and close_pos < 0.45 and max_down_10 > 0 and eff_vol > max_down_10)
     is_pp10 = is_up and pp_close_ok and max_down_10 > 0 and eff_vol > max_down_10
     is_pp5 = is_up and pp_close_ok and max_down_5 > 0 and eff_vol > max_down_5
-    vdu_thr = vol_avg_50d * (1.0 - vdu_below_avg_pct / 100.0) if vol_avg_50d > 0 else 0.0
-    is_vdu = vol_avg_50d > 0 and eff_vol <= vdu_thr
+
+    # Mega-cap VDU relaxation (Gil Morales Dec 22 ORCL -32.7% rule: >= $500M avg $Vol relaxes -35% -> -30%)
+    is_bigcap = avg_dollar_vol >= bigcap_dollar_vol and bigcap_dollar_vol > 0
+    eff_vdu_pct = min(vdu_below_avg_pct, 30.0) if is_bigcap else vdu_below_avg_pct
+    strict_vdu_thr = vol_avg_50d * (1.0 - vdu_below_avg_pct / 100.0) if vol_avg_50d > 0 else 0.0
+    eff_vdu_thr = vol_avg_50d * (1.0 - eff_vdu_pct / 100.0) if vol_avg_50d > 0 else 0.0
+    is_strict_vdu = vol_avg_50d > 0 and eff_vol <= strict_vdu_thr
+    is_bigcap_vdu = bool(is_bigcap and vol_avg_50d > 0 and eff_vol <= eff_vdu_thr and not is_strict_vdu)
+    is_vdu = is_strict_vdu or is_bigcap_vdu
+    is_light_vol = bool(vol_avg_50d > 0 and not is_vdu and eff_vol <= vol_avg_50d * 0.80)
+    vol_vs_avg_pct = round((eff_vol / vol_avg_50d - 1.0) * 100.0, 1) if vol_avg_50d > 0 else 0.0
+
     is_dn_hi = is_dn and vol_avg_50d > 0 and eff_vol > vol_avg_50d
     is_up_hi = is_up and vol_avg_50d > 0 and eff_vol > vol_avg_50d
 
-    if is_pp10:
+    if is_pp10 and not is_pp_stalled:
         color, sig = COL_PP10, "10D PP"
+    elif is_pp_stalled:
+        color, sig = COL_GREY, "PP Stall"
     elif is_pp5:
         color, sig = COL_PP5, "5D PP"
-    elif is_vdu:
+    elif is_strict_vdu:
         color, sig = COL_VDU, "VDU"
+    elif is_bigcap_vdu:
+        color, sig = COL_VDU, "Big-Cap VDU"
+    elif is_light_vol:
+        color, sig = COL_GREY, "Light-Vol"
     elif is_dn_hi:
         color, sig = COL_DN_HI, ">50d DN"
     elif is_up_hi:
@@ -141,9 +160,13 @@ def classify_owl_bar(
     return {
         "color": color,
         "signal": sig,
-        "is_pp10": is_pp10,
-        "is_pp5": is_pp5,
+        "is_pp10": is_pp10 and not is_pp_stalled,
+        "is_pp5": is_pp5 and not is_pp_stalled,
+        "is_pp_stalled": is_pp_stalled,
         "is_vdu": is_vdu,
+        "is_bigcap_vdu": is_bigcap_vdu,
+        "is_light_vol": is_light_vol,
+        "vol_vs_avg_pct": vol_vs_avg_pct,
         "is_hve": is_hve,
         "is_hvy": is_hvy,
         "is_hvq": is_hvq,
@@ -295,7 +318,11 @@ class TimeMatchedRvolEngine:
                 "hv_tag": "",
                 "is_pp10": False,
                 "is_pp5": False,
+                "is_pp_stalled": False,
                 "is_vdu": False,
+                "is_bigcap_vdu": False,
+                "is_light_vol": False,
+                "vol_vs_avg_pct": 0.0,
                 "is_hve": False,
                 "is_hvy": False,
                 "is_hvq": False,
@@ -390,6 +417,7 @@ class TimeMatchedRvolEngine:
             prev_year_max=float(stats.get("prev_year_max", 0.0) or 0.0),
             prev_all_max=float(stats.get("prev_all_max", 0.0) or 0.0),
             bar_count=int(stats.get("bar_count", 100) or 100),
+            avg_dollar_vol=avg_dollar_vol,
         )
 
         return {
@@ -406,7 +434,11 @@ class TimeMatchedRvolEngine:
             "hv_tag": owl["hv_tag"],
             "is_pp10": owl["is_pp10"],
             "is_pp5": owl["is_pp5"],
+            "is_pp_stalled": owl["is_pp_stalled"],
             "is_vdu": owl["is_vdu"],
+            "is_bigcap_vdu": owl["is_bigcap_vdu"],
+            "is_light_vol": owl["is_light_vol"],
+            "vol_vs_avg_pct": owl["vol_vs_avg_pct"],
             "is_hve": owl["is_hve"],
             "is_hvy": owl["is_hvy"],
             "is_hvq": owl["is_hvq"],

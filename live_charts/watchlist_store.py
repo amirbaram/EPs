@@ -18,7 +18,7 @@ DEFAULT_MAX_L1_LINES = 60
 
 BUILTIN_PRESETS: Dict[str, List[str]] = {
     "Weekend / Overnight": ["MBT", "MET", "SPY", "NVDA", "AAPL", "TSLA", "QQQ", "AMD", "META", "MSFT"],
-    "Futures Core": ["MNQ", "NQ", "MES", "ES", "MGC", "GC", "CL", "MBT", "MET"],
+    "Futures Core": ["MNQ", "NQ", "NNQ", "MES", "ES", "NES", "MGC", "GC", "1OZ", "SI", "SIL", "SIC", "CL", "MBT", "MET"],
     "US Leaders": [
         "NVDA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "TSLA",
         "AVGO", "AMD", "PLTR", "SPY", "QQQ", "SMH", "IWM",
@@ -81,6 +81,7 @@ class WatchlistStore:
         self.custom: Dict[str, List[str]] = {}
         self.streamed_watchlists: List[str] = list(DEFAULT_STREAMED_WATCHLISTS)
         self.max_l1_lines: int = DEFAULT_MAX_L1_LINES
+        self._last_mtime_ns: int = 0
         self._load()
         self._load_stream_config()
 
@@ -206,14 +207,28 @@ class WatchlistStore:
             "watchlist_summary": summary,
         }
 
+    def _reload_if_changed(self) -> None:
+        try:
+            if self.path.exists():
+                mtime = self.path.stat().st_mtime_ns
+                if mtime != self._last_mtime_ns:
+                    self._load()
+            elif self._last_mtime_ns != 0:
+                self.custom = {}
+                self._last_mtime_ns = 0
+        except Exception:
+            pass
+
     def _load(self) -> None:
         if not self.path.exists():
             self.custom = {}
+            self._last_mtime_ns = 0
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 self.custom = {str(k): _dedupe(list(v)) for k, v in raw.items() if isinstance(v, list)}
+            self._last_mtime_ns = self.path.stat().st_mtime_ns
         except Exception:
             self.custom = {}
 
@@ -221,6 +236,7 @@ class WatchlistStore:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps(self.custom, indent=2), encoding="utf-8")
+            self._last_mtime_ns = self.path.stat().st_mtime_ns
         except Exception:
             pass
 
@@ -243,12 +259,28 @@ class WatchlistStore:
         return out
 
     def list_watchlists(self) -> Dict[str, Dict]:
+        self._reload_if_changed()
         result: Dict[str, Dict] = {}
         for name, syms in BUILTIN_PRESETS.items():
-            result[name] = {"symbols": list(syms), "source": "preset", "editable": False}
+            if name in self.custom:
+                result[name] = {
+                    "symbols": list(self.custom[name]),
+                    "source": "preset",
+                    "editable": True,
+                    "customized": True,
+                }
+            else:
+                result[name] = {
+                    "symbols": list(syms),
+                    "source": "preset",
+                    "editable": True,
+                    "customized": False,
+                }
         for name, syms in self._eps_imports().items():
             result[name] = {"symbols": syms, "source": "eps", "editable": False}
         for name, syms in self.custom.items():
+            if name in BUILTIN_PRESETS:
+                continue
             result[name] = {"symbols": list(syms), "source": "custom", "editable": True}
         return result
 
@@ -260,6 +292,7 @@ class WatchlistStore:
         return list(BUILTIN_PRESETS["Weekend / Overnight"])
 
     def create_watchlist(self, name: str, symbols: List[str] | None = None) -> List[str]:
+        self._reload_if_changed()
         clean_name = str(name or "").strip()[:48]
         if not clean_name:
             raise ValueError("Watchlist name is required.")
@@ -271,6 +304,13 @@ class WatchlistStore:
         return syms
 
     def delete_watchlist(self, name: str) -> bool:
+        self._reload_if_changed()
+        if name in BUILTIN_PRESETS:
+            if name in self.custom:
+                self.custom.pop(name, None)
+                self._save()
+                return True
+            return False
         if name in self.custom:
             self.custom.pop(name, None)
             self._save()
@@ -282,13 +322,17 @@ class WatchlistStore:
 
     def _ensure_editable_copy(self, name: str) -> List[str]:
         if name not in self.custom:
-            all_wl = self.list_watchlists()
-            if name in all_wl:
-                raise ValueError(f"'{name}' is read-only. Create a custom watchlist to edit tickers.")
-            self.custom[name] = []
+            if name in BUILTIN_PRESETS:
+                self.custom[name] = list(BUILTIN_PRESETS[name])
+            else:
+                all_wl = self.list_watchlists()
+                if name in all_wl:
+                    raise ValueError(f"'{name}' is read-only. Create a custom watchlist to edit tickers.")
+                self.custom[name] = []
         return self.custom[name]
 
     def add_symbol(self, name: str, symbol: str) -> List[str]:
+        self._reload_if_changed()
         sym = _clean_symbol(symbol)
         if not sym:
             raise ValueError("Valid symbol is required.")
@@ -301,6 +345,7 @@ class WatchlistStore:
         return list(syms)
 
     def remove_symbol(self, name: str, symbol: str) -> List[str]:
+        self._reload_if_changed()
         sym = _clean_symbol(symbol)
         syms = self._ensure_editable_copy(name)
         self.custom[name] = [s for s in syms if s != sym]

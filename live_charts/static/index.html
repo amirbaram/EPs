@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Live Charts — Multi-TF Watchlist &amp; DAS Execution Studio</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js" defer></script>
 </head>
 <body>
@@ -33,12 +33,14 @@
         <label class="pill" title="Show ET session-anchored VWAP (intraday only: 18:00 ET futures / 04:00 ET equities)"><input id="vwapChk" type="checkbox" checked /> VWAP</label>
         <label class="pill" title="Show key levels: PDH, PDL, PDC, HOD, LOD, 52WH, EP_D1H/L"><input id="lvlChk" type="checkbox" checked /> Lvl</label>
         <label class="pill" title="Show live Bid (green) &amp; Ask (red) dotted lines on chart"><input id="bidAskChk" type="checkbox" checked /> B/A</label>
+        <label class="pill" title="Show MACD Histogram + Signal lines pane at the bottom of the chart (auto-uses 6,20,9 when 620 Setup is enabled; customizable in Ind)"><input id="macdChk" type="checkbox" /> MACD</label>
       </div>
 
       <div class="bar-group">
         <span class="pill" id="dataSrcPill">D: REPLAY</span>
         <span class="pill" id="execTargetPill">E: SIM</span>
         <button id="l1CountPill" type="button" class="pill alerts-btn" title="Click to choose which watchlists stream concurrently (up to 100 unique tickers)">L1 0/60</button>
+        <button id="focusPrepBtn" type="button" class="pill alerts-btn" title="Action Focus List 360° Prep Board (Themes, Peer Dedup, Long/Short Flip Lines &amp; Luk Lists)">🎯 Focus</button>
         <button id="alertsBtn" type="button" class="pill alerts-btn" title="Watchlist Real-Time Alerts (RVOL, EMA Pullback, PDH/PDL)">🔔 Alerts <span id="alertBadge" class="alert-badge hidden">0</span></button>
         <span class="pill" id="tosPill" title="Charles Schwab / TOS API requires US phone on developer.schwab.com">TOS: OFF</span>
         <span class="pill warn" id="modePill">● REPLAY</span>
@@ -78,21 +80,32 @@
         <div id="wlBody" class="wl-body"></div>
       </aside>
 
-      <!-- Center Pane: Multi-Timeframe Chart + Interactive Order Overlay -->
+      <!-- Center Pane: Multi-Timeframe Chart + Interactive Order Overlay + Optional MACD Pane -->
       <section class="pane chart-pane">
-        <div class="chart-hud" id="chartHud">
-          <div class="hud-row">
-            <span id="livePulseDot" class="pulse-dot" title="Live tick pulse"></span>
-            <strong id="hudSym">NVDA</strong>
-            <span id="hudTf" class="pill">5m</span>
-            <span id="hudOhlc">—</span>
-            <span id="hudVenue" class="pill">SIM</span>
-            <button id="autoScaleBtn" type="button" class="hud-btn" title="Reset Y-axis auto-scale">Auto</button>
+        <div class="main-chart-stage">
+          <div class="chart-hud" id="chartHud">
+            <div class="hud-row">
+              <span id="livePulseDot" class="pulse-dot" title="Live tick pulse"></span>
+              <strong id="hudSym">NVDA</strong>
+              <span id="hudTf" class="pill">5m</span>
+              <span id="hudOhlc">—</span>
+              <span id="hudVenue" class="pill">SIM</span>
+              <button id="autoScaleBtn" type="button" class="hud-btn" title="Reset Y-axis auto-scale">Auto</button>
+            </div>
+            <div class="hud-legend" id="hudLegend"></div>
           </div>
-          <div class="hud-legend" id="hudLegend"></div>
+          <div id="chartContainer" class="chart-container"></div>
+          <canvas id="orderOverlayCanvas" class="order-overlay"></canvas>
+          <div id="pineRightDock" class="pine-right-dock"></div>
+          <div id="pineTickerInfoCard" class="pine-info-card hidden"></div>
         </div>
-        <div id="chartContainer" class="chart-container"></div>
-        <canvas id="orderOverlayCanvas" class="order-overlay"></canvas>
+        <div id="macdPaneWrap" class="macd-pane hidden">
+          <div class="macd-hud" id="macdHud">
+            <span id="macdTitle" class="macd-title">MACD (12, 26, 9)</span>
+            <span id="macdVals" class="macd-vals"></span>
+          </div>
+          <div id="macdContainer" class="macd-container"></div>
+        </div>
       </section>
 
       <!-- Right Pane: DAS Trader-Style Montage & Execution Deck -->
@@ -141,19 +154,31 @@
               <option value="fixed">Fixed Qty</option>
             </select>
           </label>
-          <label>$ Risk / Trade
-            <input id="riskDollarsInput" type="number" value="250" min="10" step="25" />
+          <label title="Enter any custom dollar risk per trade (e.g. 175)">$ Risk / Trade
+            <input id="riskDollarsInput" type="number" value="250" min="1" step="any" />
           </label>
           <label>Fixed Qty
             <input id="fixedQtyInput" type="number" value="100" min="1" step="1" />
           </label>
-          <label>SL Ticks
-            <input id="stopTicksInput" type="number" value="100" min="1" step="1" />
+          <label title="Stop-Loss mode: UC Low (Session Undercut Low − Buf%, 1.0% floor / 5.0% OWL cap for stocks), ATR× (current chart TF ATR-14), % Price distance, or Points/$ Distance">Stop Mode
+            <select id="stopModeSelect">
+              <option value="uc_low">UC Low (1–5%)</option>
+              <option value="atr" selected>ATR× (TF)</option>
+              <option value="pct">% Price</option>
+              <option value="usd">Pts / $</option>
+            </select>
           </label>
-          <label>Offset ($)
+          <label id="stopValLabel" title="Stop-Loss value in the selected mode"><span id="stopValLabelText">ATR Mult</span>
+            <input id="stopValInput" type="number" value="1.0" min="0.01" step="any" />
+          </label>
+          <label title="Marketable limit offset: BUY Ask+Offset / SELL Bid−Offset. Acts like a fast market fill while capping slippage and working in extended/overnight sessions (where MKT orders are rejected).">Offset ($)
             <input id="offsetInput" type="number" value="0.05" min="0" step="0.01" />
           </label>
-          <label>TIF / Sess
+        </div>
+
+        <div class="sl-hint-row">
+          <span id="stopDistHint" class="sl-dist-hint" title="Live computed stop-loss distance for current chart timeframe and price">SL: —</span>
+          <label class="tif-inline" title="Time-in-force / session routing">TIF
             <select id="tifSelect">
               <option value="DAY" selected>DAY</option>
               <option value="GTC">GTC</option>
@@ -162,6 +187,23 @@
             </select>
           </label>
         </div>
+        <div class="adr-gauge-row" id="adrGaugeRow" title="Martin Luk ADR Guardrails: 87% longs enter ≤0.5 ADR from LOD, 93% shorts ≤0.5 ADR from HOD, stops capped <0.5 ADR">
+          <span id="adrLodTxt">LOD —</span>
+          <span id="adrHodTxt">HOD —</span>
+          <span id="adrSlTxt">SL —</span>
+        </div>
+        <div class="maxpos-row" title="Martin Luk 2026 Max Position % of Equity Cap: prevents ultra-tight stops from causing oversized overnight gap exposure">
+          <label><input id="maxPosCapChk" type="checkbox" checked /> Max %</label>
+          <input id="maxPosPctInput" type="number" value="25" min="1" max="100" step="1" aria-label="Max position percent of equity" />
+          <label title="Account Equity USD for Max % position cap">Eq $
+            <input id="acctEqInput" type="number" value="100000" min="1000" step="5000" aria-label="Account equity USD" />
+          </label>
+        </div>
+        <div id="canaryBanner" class="canary-banner hidden" role="status">
+          <span id="canaryText">⚠ 0 stops today</span>
+          <button type="button" id="canaryResetBtn" class="btn-subtle" style="font-size:8.5px;padding:0 4px;">Reset</button>
+        </div>
+        <div id="shortHoldBanner" class="short-hold-banner hidden" role="status">SHORT: Cover fast into weakness (Luk median 3d, 100% ≤ 7d)</div>
 
         <div class="preset-row" id="presetRow">
           <button type="button" data-risk="100">$100</button>
@@ -174,6 +216,33 @@
           </select>
         </div>
 
+        <div class="algo-row">
+          <label class="algo-label" title="IBKR Adaptive Algo (US SMART equities, LMT/MKT): works inside the bid-ask spread to seek price improvement without crossing your limit. Hover '?' for when to use each mode.">
+            <span>IBKR Algo</span>
+            <select id="adaptiveSelect" aria-label="IBKR Adaptive algo priority">
+              <option value="Off" selected>Adp: Off</option>
+              <option value="Normal">Adp: Normal</option>
+              <option value="Urgent">Adp: Urgent</option>
+              <option value="Patient">Adp: Patient</option>
+            </select>
+          </label>
+          <div class="adp-tip-wrap">
+            <button type="button" class="adp-tip-btn" aria-label="About IBKR Adaptive Orders">?</button>
+            <div class="adp-tip-pop" role="tooltip">
+              <div class="adp-tip-title">IBKR Adaptive Algo (US SMART Equities)</div>
+              <p>Works your LMT/MKT order inside the bid–ask spread to seek price improvement without exceeding your limit price.</p>
+              <ul>
+                <li><b>Off:</b> Direct routing. Use for futures, pre/post-market, overnight, or instant breakouts.</li>
+                <li><b>Urgent:</b> Scans spread quickly before crossing. Use on fast momentum breakouts where fill speed matters most.</li>
+                <li><b>Normal:</b> Balanced speed &amp; mid-spread improvement. Best default for regular RTH stock entries.</li>
+                <li><b>Patient:</b> Works slowly inside the spread for best price (may miss fast moves). Use on wide spreads or calm pullbacks.</li>
+              </ul>
+              <div class="adp-tip-note">Note: Automatically bypassed on futures &amp; overnight ATS orders.</div>
+            </div>
+          </div>
+          <span id="adaptiveScopeHint" class="algo-scope">US SMART Eq</span>
+        </div>
+
         <div class="toggle-row">
           <label><input id="autoBracketChk" type="checkbox" checked /> Bkt</label>
           <label><input id="splitBracketChk" type="checkbox" checked /> Split</label>
@@ -182,9 +251,19 @@
         </div>
 
         <!-- DAS Hotkey Execution Buttons -->
+        <div class="entry-type-row">
+          <label class="entry-type-label" title="Default order type for BUY/SELL entry buttons">Order Type
+            <select id="entryOrderTypeSelect" aria-label="Entry order type">
+              <option value="LMT" selected>Limit (Ask+Off / Bid−Off)</option>
+              <option value="MKT">Market (Lift / Hit)</option>
+              <option value="STP">Stop (STP)</option>
+              <option value="STP LMT">Stop Limit (STP LMT)</option>
+            </select>
+          </label>
+        </div>
         <div class="das-btn-grid">
-          <button id="buyAskBtn" type="button" class="btn-buy">BUY Ask+Off</button>
-          <button id="sellBidBtn" type="button" class="btn-sell">SELL Bid−Off</button>
+          <button id="buyAskBtn" type="button" class="btn-buy">BUY Ask+Off (LMT)</button>
+          <button id="sellBidBtn" type="button" class="btn-sell">SELL Bid−Off (LMT)</button>
           <button id="longPickBtn" type="button" class="btn-buy">🎯 Long Stop</button>
           <button id="shortPickBtn" type="button" class="btn-sell">🎯 Short Stop</button>
         </div>
@@ -193,9 +272,22 @@
           <button id="scale50Btn" type="button" title="Scale out 50% (H)">50%</button>
           <button id="scale75Btn" type="button" title="Scale out 75%">75%</button>
           <button id="beBtn" type="button" title="Move stops to Breakeven (E)">BE</button>
-          <button id="trailBarBtn" type="button" title="Trail stop to prior completed bar low/high (T)">Trail</button>
+          <button id="trailBarBtn" type="button" title="Trail stop to prior completed bar low/high minus buffer (T)">Trail</button>
+        </div>
+        <div class="das-scale-custom" title="Close any custom percentage (1–100%) of your open position; automatically trims remaining SL/TP orders">
+          <label>Close % <input id="customScalePctInput" type="number" min="1" max="100" step="5" value="33" aria-label="Custom close percent" /></label>
+          <button id="scaleCustomBtn" type="button" title="Close custom % of position">Close 33%</button>
+        </div>
+        <div class="das-trail-row" title="Auto-Trail ratchets protective stops on each new candle close (never widens risk)">
+          <button id="autoTrailBtn" type="button" title="Start/Stop Auto-Trail on candle close">🔄 Auto-Trail: OFF</button>
+          <input id="trailBufInput" type="number" value="0.10" min="0" step="0.01" aria-label="Trail buffer threshold" title="Buffer distance below prior bar low (Long) or above prior bar high (Short)" />
+          <select id="trailBufUnit" aria-label="Trail buffer unit">
+            <option value="$" selected>pts</option>
+            <option value="tks">tks</option>
+          </select>
         </div>
         <div class="das-kill-grid">
+          <button id="undoOrderBtn" type="button" class="btn-undo" disabled title="Undo last stop/target/order move (Cmd/Ctrl+Z)">↶ Undo</button>
           <button id="cancelAllBtn" type="button" class="btn-warn">Cxl All [Esc]</button>
           <button id="flattenBtn" type="button" class="btn-kill">FLATTEN [⇧F]</button>
         </div>
@@ -206,6 +298,14 @@
             <span id="prevTitle">PREVIEW</span>
             <span id="prevRR" class="pill">R:R —</span>
           </div>
+          <label class="preview-type-row">Order Type
+            <select id="prevOrderTypeSelect" aria-label="Preview order type">
+              <option value="LMT">Limit (LMT)</option>
+              <option value="MKT">Market (Lift)</option>
+              <option value="STP">Stop (STP)</option>
+              <option value="STP LMT">Stop Limit (STP LMT)</option>
+            </select>
+          </label>
           <div id="prevRows" class="preview-rows"></div>
           <div class="preview-actions">
             <button id="prevCancelBtn" type="button" class="btn-warn">✕ Cancel [Esc]</button>
@@ -218,6 +318,7 @@
           <span id="posText">FLAT 0</span>
           <span id="pnlText">uPnL: $0.00 | rPnL: $0.00</span>
         </div>
+        <div id="openPositionsStrip" class="open-pos-strip hidden" title="All open IBKR/Sim positions — click any pill to switch chart"></div>
 
         <!-- Active Working Orders -->
         <div class="pane-hdr" style="margin-top:4px;">
@@ -243,16 +344,16 @@
       <label for="connMode">Mode</label>
       <select id="connMode">
         <option value="replay">Replay / Sim (Offline)</option>
-        <option value="ibkr">IBKR Live / Paper (321 Exec / 322 Data)</option>
+        <option value="ibkr" selected>IBKR Live / Paper (321 Exec / 322 Data)</option>
       </select>
     </div>
     <div class="dialog-row">
       <label for="ibkrTarget">IBKR Target</label>
       <select id="ibkrTarget">
-        <option value="tws_paper" selected>TWS Paper (7497)</option>
-        <option value="tws_live">TWS Live (7496)</option>
-        <option value="gateway_paper">IB Gateway Paper (4002)</option>
+        <option value="tws_live" selected>TWS Live (7496)</option>
+        <option value="tws_paper">TWS Paper (7497)</option>
         <option value="gateway_live">IB Gateway Live (4001)</option>
+        <option value="gateway_paper">IB Gateway Paper (4002)</option>
       </select>
     </div>
     <div class="dialog-row" style="font-size:11px;">
@@ -304,8 +405,8 @@
     <div class="alert-form">
       <input id="alertNameInput" type="text" placeholder="Rule name (optional)" style="grid-column: span 2;" />
       <select id="alertScopeSelect" aria-label="Alert scope" style="grid-column: span 2;"></select>
-      <input id="alertTickerInput" type="text" placeholder="Ticker (e.g. NVDA)" class="hidden" style="text-transform:uppercase;" />
-      <select id="alertCondSelect">
+      <input id="alertTickerInput" type="text" placeholder="Ticker (e.g. NVDA)" class="hidden" style="text-transform:uppercase;grid-column: span 2;" />
+      <select id="alertCondSelect" style="grid-column: span 2;">
         <option value="rvol_above">Time-Matched RVOL ≥</option>
         <option value="rvol_tod_above">9:30→Now RVOL ≥</option>
         <option value="pullback_below_ma">Pullback &lt; Custom MA</option>
@@ -325,6 +426,50 @@
         <option value="pct_move_below">% Chg ≤ −</option>
         <option value="price_above">Price Cross &gt;</option>
         <option value="price_below">Price Cross &lt;</option>
+        <optgroup label="Pine Script Indicators (IB/pine)">
+          <option value="pine_620_macd_bull">620: MACD Bull Flip</option>
+          <option value="pine_620_macd_bear">620: MACD Bear Flip</option>
+          <option value="pine_620_ema_bull">620: EMA 6/20 Bull Cross</option>
+          <option value="pine_620_ema_bear">620: EMA 6/20 Bear Cross</option>
+          <option value="pine_bb_fire">BB-MTF: Back Burner OS Trigger</option>
+          <option value="pine_bb_superstack_os">BB-MTF: Superstack Extreme OS</option>
+          <option value="pine_bb_superstack_ob">BB-MTF: Superstack Extreme OB</option>
+          <option value="pine_uc_ma">UC MA: 10E / 20E / 50S Undercut</option>
+          <option value="pine_uc_gap">UC Gap: Drendel Gap Undercut</option>
+          <option value="pine_uc_any">UC Any: MA or Drendel Gap Undercut</option>
+          <option value="pine_ud_ratio_above">TickerInfo: 50d U/D Vol Ratio ≥</option>
+          <option value="pine_dist_50sma_below">TickerInfo: |Dist 50 SMA| (ATR) ≤</option>
+        </optgroup>
+        <optgroup label="Morales Daily UC + 5m 620">
+          <option value="morales_uc_620_macd">UC + 620: Daily Undercut + 5m MACD Bull Flip</option>
+          <option value="morales_uc_620_vwap">UC + 620: Daily Undercut + 5m VWAP Reclaim</option>
+          <option value="morales_uc_620_stretch">UC + 620: Daily Undercut + 5m MACD Stretch Hook</option>
+        </optgroup>
+        <optgroup label="Luk Intraminute Triggers (1m-inside-5m/15m)">
+          <option value="luk_intraminute_5m_hi">Luk 5m: Prior Bar High Break (LONG)</option>
+          <option value="luk_intraminute_15m_hi">Luk 15m: Prior Bar High Break (LONG)</option>
+          <option value="luk_intraminute_5m_lo">Luk 5m: Prior Bar Low Break (SHORT · Above VWAP OK)</option>
+          <option value="luk_intraminute_15m_lo">Luk 15m: Prior Bar Low Break (SHORT · Above VWAP OK)</option>
+        </optgroup>
+        <optgroup label="Morales 360° Short &amp; Flip">
+          <option value="morales_dtss_short">DTSS: Double-Top Short vs Left-Side Peak</option>
+          <option value="morales_ma_res_short">MA Res Short: 10/20/50/200 Rejection</option>
+          <option value="morales_bgu_flip_short">360° Flip: BGU / GUPP Intraday Low Break (SHORT)</option>
+          <option value="morales_century_short">Livermore Century Mark Reversal Short ($100×)</option>
+        </optgroup>
+      </select>
+      <select id="alertTfSelect" aria-label="Alert timeframe" title="Timeframe this alert evaluates on">
+        <option value="1m">TF: 1m</option>
+        <option value="2m">TF: 2m</option>
+        <option value="5m">TF: 5m</option>
+        <option value="15m">TF: 15m</option>
+        <option value="1h">TF: 1h</option>
+        <option value="4h">TF: 4h</option>
+        <option value="1D" selected>TF: 1D</option>
+        <option value="1W">TF: 1W</option>
+        <option value="MTF">TF: MTF</option>
+        <option value="Session">TF: Session</option>
+        <option value="Tick">TF: Tick</option>
       </select>
       <div id="alertMaWrap" style="display:flex;gap:3px;">
         <select id="alertMaTypeSelect" aria-label="MA Type" style="width:58px;">
@@ -334,7 +479,7 @@
         <input id="alertMaLenInput" type="number" min="2" max="500" value="21" aria-label="MA Period" style="width:56px;" title="Moving average period (2–500)" />
       </div>
       <input id="alertThrInput" type="number" step="0.1" value="2.5" placeholder="Threshold" />
-      <button id="alertAddBtn" type="button" class="btn-buy">+ Add Rule</button>
+      <button id="alertAddBtn" type="button" class="btn-buy" style="grid-column: span 2;">+ Add Rule</button>
     </div>
     <label style="font-size:10px;color:var(--text-muted);display:flex;align-items:center;gap:4px;margin-bottom:4px;">
       <input id="alertAutoStreamChk" type="checkbox" checked /> Auto-add selected watchlist to Live Stream Pool (so alerts fire even when viewing another list)
@@ -377,16 +522,44 @@
     </div>
   </dialog>
 
-  <!-- Native Modal: Customizable Indicators & Anchored VWAPs -->
+  <!-- Native Modal: Customizable Per-Ticker Indicators & Anchored VWAPs -->
   <dialog id="indicatorsDialog" aria-labelledby="indDialogTitle" class="ind-dialog">
-    <h1 id="indDialogTitle" style="margin:0 0 6px;">📊 Chart Indicators &amp; Anchored VWAPs</h1>
-    <p style="font-size:11px;margin-bottom:8px;">Add, customize, or remove any EMA/SMA (2–500). Anchored VWAPs save per symbol and stay live on incoming ticks.</p>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+        <h1 id="indDialogTitle" style="margin:0;">📊 Indicators for <span id="indSymTitle">NVDA</span></h1>
+        <span id="indScopeBadge" class="pill" style="font-size:9px;">Default</span>
+      </div>
+      <div style="display:flex;gap:4px;">
+        <button id="indSaveDefaultBtn" type="button" class="btn-subtle" style="font-size:9.5px;" title="Save this ticker's indicator settings as the default template for all other tickers without custom overrides">Save as Default</button>
+        <button id="indResetSymBtn" type="button" class="btn-subtle" style="font-size:9.5px;" title="Reset this ticker back to the default template">Reset</button>
+      </div>
+    </div>
+    <p style="font-size:11px;margin-bottom:8px;">All Moving Averages, toggles, Pine Script overlays, and Anchored VWAPs are saved <strong>per ticker</strong> — changes on one symbol never leak onto others.</p>
 
     <div class="toggle-row" style="margin-bottom:8px;gap:12px;">
       <label><input id="indVwapChk" type="checkbox" checked /> Session VWAP</label>
       <label><input id="indLvlChk" type="checkbox" checked /> Structural Levels</label>
       <label><input id="indBidAskChk" type="checkbox" checked /> Bid/Ask Lines</label>
       <label><input id="indOwlVolChk" type="checkbox" checked /> OWL 1D Volume Colors (PP/VDU)</label>
+    </div>
+
+    <div class="macd-row" title="Bottom MACD Histogram + blue MACD line + orange Signal line (saved per ticker; auto-pairs 6,20,9 when 620 Setup is enabled)">
+      <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;"><input id="indMacdChk" type="checkbox" /> <strong>MACD Histogram</strong></label>
+      <label>Fast <input id="indMacdFast" type="number" min="2" max="100" value="12" /></label>
+      <label>Slow <input id="indMacdSlow" type="number" min="3" max="200" value="26" /></label>
+      <label>Sig <input id="indMacdSig" type="number" min="2" max="100" value="9" /></label>
+      <button id="macdPresetStdBtn" type="button" class="btn-subtle" style="font-size:9.5px;padding:1px 6px;">12,26,9</button>
+      <button id="macdPreset620Btn" type="button" class="btn-subtle" style="font-size:9.5px;padding:1px 6px;">6,20,9 (620)</button>
+    </div>
+
+    <div class="pane-hdr"><span>Pine Script Indicators (IB/pine)</span></div>
+    <div class="pine-grid-checks">
+      <label title="Gil Morales 620 Setup: EMA 6/20 + MACD(6,20,9) flip &amp; cross markers"><input id="indPine620Chk" type="checkbox" /> <strong>620 Setup</strong> (6/20 EMA + MACD)</label>
+      <label title="Back Burner triggers, EMA 12/50 trend lines, MTF RSI Grid &amp; Superstack"><input id="indPineBbChk" type="checkbox" /> <strong>BB-MTF</strong> (RSI Grid &amp; Superstack)</label>
+      <label title="10E/20E/50S Undercuts &amp; 3-state Drendel Gap zones (8796 parity)"><input id="indPineUcChk" type="checkbox" /> <strong>UC MA + Gaps</strong> (Drendel Zones)</label>
+      <label title="Swing Data table: ADR%, ATR, 50DMA dist, LoD, 52W, U/D Vol, RS, Sector"><input id="indPineInfoChk" type="checkbox" /> <strong>Ticker Info</strong> (ADR% / RS / Sector)</label>
+      <label style="grid-column: span 2;" title="Auto-overlay Daily Morales levels (10-DMA, 20-DEMA, 50-DMA, Price U&amp;R Low, Support Gap), RS/Stage 2 Quality Grade, QQQ 10/20 Traffic-Light Regime &amp; 20-DEMA 2-Step Swing Trail"><input id="moralesChk" type="checkbox" checked /> <strong>M620 Daily Overlay &amp; QQQ 10/20 Regime</strong> <span style="color:var(--text-muted);font-size:9.5px;">(equities only)</span></label>
+      <label style="grid-column: span 2; border-top: 1px solid var(--border); padding-top: 5px; margin-top: 2px;" title="Keep chart clean by hiding historical indicator labels on past bars (only active current-bar labels show; Gap zones, lines &amp; cards stay visible)"><input id="indHidePastLblChk" type="checkbox" checked /> <strong>Hide Past Bar Labels</strong> <span style="color:var(--text-muted);font-size:9.5px;">(current bar only — cleans up UC / 620 / BB markers)</span></label>
     </div>
 
     <div class="pane-hdr"><span>Moving Averages</span></div>
@@ -414,6 +587,25 @@
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js"></script>
+  <!-- Native Modal: Action Focus List 360° Prep Board -->
+  <dialog id="focusPrepDialog" aria-labelledby="focusPrepTitle" class="focus-prep-dialog">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+      <h1 id="focusPrepTitle" style="margin:0;">🎯 Action Focus List — 360° Prep Board</h1>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span id="focusPrepQqq" class="pill" style="font-size:9.5px;">QQQ</span>
+        <button id="focusPrepRefreshBtn" type="button" class="btn-subtle" style="font-size:10px;">↻ Refresh</button>
+      </div>
+    </div>
+    <p style="font-size:10.5px;color:var(--text-muted);margin-bottom:8px;">
+      Grouped by theme with 20-day return correlation dedup warnings (Gil's <code>CRWD</code> vs <code>PANW</code> rule), automatic Long Anchor / Short Flip / Inverse ETF Proxy, and Martin Luk watchlist badges.
+    </p>
+    <div id="focusPrepWarnings" class="fp-warnings"></div>
+    <div id="focusPrepBody" class="fp-body">Loading…</div>
+    <div class="dialog-actions">
+      <form method="dialog"><button value="cancel" autofocus>Close</button></form>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v=16"></script>
 </body>
 </html>

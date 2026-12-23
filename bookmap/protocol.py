@@ -123,6 +123,7 @@ class OrderState:
     adaptive: str = "Off"
     transmit: bool = True
     broker: str = "SIM"  # "SIM" | "IBKR"
+    client_id: int = 0
     updated_ts_ns: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -171,7 +172,9 @@ class OrderModifyRequest:
     new_price: Optional[float] = None
     new_stop_price: Optional[float] = None
     new_qty: Optional[int] = None
+    new_order_type: Optional[str] = None
     override_fat_finger: bool = False
+    client_id: Optional[int] = None
 
 
 @dataclass

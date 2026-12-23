@@ -484,14 +484,54 @@ class SimExecutionEngine:
             if req.new_qty <= 0:
                 return False, "new_qty must be positive.", None
             order.qty = int(req.new_qty)
-        if req.new_price is not None:
-            qp = quantize_price(req.new_price, spec.min_tick)
-            if order.order_type == "STP":
-                order.stop_price = qp
-            else:
-                order.limit_price = qp
-        if req.new_stop_price is not None:
-            order.stop_price = quantize_price(req.new_stop_price, spec.min_tick)
+
+        if req.new_order_type is not None and str(req.new_order_type).strip():
+            new_ot = str(req.new_order_type).strip().upper()
+            if new_ot not in ("LMT", "MKT", "STP", "STP LMT"):
+                return False, f"Unsupported order type '{req.new_order_type}'.", None
+            ref_px = (
+                req.new_price
+                if req.new_price is not None
+                else (
+                    req.new_stop_price
+                    if req.new_stop_price is not None
+                    else (order.limit_price or order.stop_price or self._last_prices.get(order.symbol, spec.base_price))
+                )
+            )
+            order.order_type = new_ot
+            if new_ot == "MKT":
+                order.limit_price = None
+                order.stop_price = None
+                self._emit_order(order)
+                ref = float(self._last_prices.get(order.symbol, spec.base_price) or ref_px or 0.0)
+                if ref > 0:
+                    bid, ask = self._last_bbo.get(order.symbol, (ref, ref))
+                    self._fill_order(order, ask if order.action == "BUY" else bid, spec)
+                return True, "modified_to_mkt_filled", order
+            elif new_ot == "LMT":
+                order.limit_price = quantize_price(float(ref_px), spec.min_tick) if ref_px else None
+                order.stop_price = None
+            elif new_ot == "STP":
+                order.stop_price = quantize_price(float(ref_px), spec.min_tick) if ref_px else None
+                order.limit_price = None
+            else:  # STP LMT
+                stp_val = req.new_stop_price if req.new_stop_price is not None else ref_px
+                lmt_val = req.new_price if req.new_price is not None else ref_px
+                order.stop_price = quantize_price(float(stp_val), spec.min_tick) if stp_val else None
+                order.limit_price = quantize_price(float(lmt_val), spec.min_tick) if lmt_val else None
+        else:
+            if req.new_price is not None:
+                qp = quantize_price(req.new_price, spec.min_tick)
+                if order.order_type == "STP":
+                    order.stop_price = qp
+                elif order.order_type == "STP LMT":
+                    order.limit_price = qp
+                    if req.new_stop_price is None:
+                        order.stop_price = qp
+                else:
+                    order.limit_price = qp
+            if req.new_stop_price is not None:
+                order.stop_price = quantize_price(req.new_stop_price, spec.min_tick)
 
         self._emit_order(order)
         return True, "modified_in_place", order
@@ -593,13 +633,25 @@ class SimExecutionEngine:
                 moved += 1
         return moved
 
-    def scale_out_half(self, symbol: str) -> Tuple[bool, str]:
+    def scale_out_pct(
+        self, symbol: str, pct: float
+    ) -> Tuple[bool, str, int, int, Dict[str, int], Optional[OrderState]]:
+        p = float(pct)
+        if p <= 0.0 or p > 100.0:
+            return False, f"Close percent must be between 1 and 100 (got {pct}).", 0, 0, {"resized": 0, "cancelled": 0}, None
         pos = self.get_position(symbol)
         if pos.qty == 0:
-            return False, f"No open position in {symbol}."
-        half = max(1, abs(pos.qty) // 2)
+            return False, f"No open position in {symbol}.", 0, 0, {"resized": 0, "cancelled": 0}, None
+        abs_q = abs(int(pos.qty))
+        sq = abs_q if p >= 100.0 else min(abs_q, max(1, int(round(abs_q * (p / 100.0)))))
         opp = "SELL" if pos.qty > 0 else "BUY"
-        ok, msg, _ = self.place_order(symbol, opp, "MKT", half, bypass_debounce=True)
+        rem_qty = max(0, abs_q - sq)
+        ok, msg, order = self.place_order(symbol, opp, "MKT", sq, override_fat_finger=True, bypass_debounce=True)
+        trimmed = self.trim_exit_orders_to_qty(symbol, rem_qty, opp) if ok else {"resized": 0, "cancelled": 0}
+        return ok, msg, sq, rem_qty, trimmed, order
+
+    def scale_out_half(self, symbol: str) -> Tuple[bool, str]:
+        ok, msg, _, _, _, _ = self.scale_out_pct(symbol, 50.0)
         return ok, msg
 
     def reverse_position(self, symbol: str) -> Tuple[bool, str]:
@@ -630,10 +682,11 @@ class SimExecutionEngine:
 class SyntheticFeedGenerator:
     """Produces realistic persistent L2 liquidity rails, institutional walls, pulls, sweeps, and trades."""
 
-    def __init__(self, spec: InstrumentSpec, seed: int = 42) -> None:
+    def __init__(self, spec: InstrumentSpec, seed: int = 42, depth_rows: Optional[int] = None) -> None:
         self.spec = spec
         self.rng = random.Random(seed)
         self.mt = spec.min_tick
+        self.depth_rows = max(10, min(50, int(depth_rows))) if depth_rows is not None else max(14, min(30, spec.num_rows))
         self.base_sz = 18.0 if spec.is_future else 320.0
         self.anchor_tk = int(round(spec.base_price / self.mt))
         self.mid_tk = self.anchor_tk
@@ -650,7 +703,8 @@ class SyntheticFeedGenerator:
         return quantize_price(tk * self.mt, self.mt)
 
     def _init_resting_book(self) -> None:
-        for off in range(1, 28):
+        span = max(28, self.depth_rows + 8)
+        for off in range(1, span):
             self.resting_bids[self.mid_tk - off] = round(max(4.0, self.rng.gauss(self.base_sz, self.base_sz * 0.22)))
             self.resting_asks[self.mid_tk + off] = round(max(4.0, self.rng.gauss(self.base_sz, self.base_sz * 0.22)))
         # Seed 3 unmistakable persistent institutional walls (above & below price)
@@ -711,7 +765,7 @@ class SyntheticFeedGenerator:
         ba_tk = self.mid_tk
 
         # Incrementally evolve only ~20% of resting levels so liquidity bands look smooth & persistent
-        for i in range(max(self.spec.num_rows + 8, 18)):
+        for i in range(max(self.depth_rows + 8, 22)):
             btk = bb_tk - i
             atk = ba_tk + i
             if btk not in self.resting_bids:
@@ -752,10 +806,11 @@ class SyntheticFeedGenerator:
         # Evolve & prune distant resting levels
         self._evolve_walls(bb_tk, ba_tk)
         if self.step_idx % 25 == 0:
-            self.resting_bids = {k: v for k, v in self.resting_bids.items() if abs(k - self.mid_tk) <= 45}
-            self.resting_asks = {k: v for k, v in self.resting_asks.items() if abs(k - self.mid_tk) <= 45}
+            prune_r = max(45, self.depth_rows + 20)
+            self.resting_bids = {k: v for k, v in self.resting_bids.items() if abs(k - self.mid_tk) <= prune_r}
+            self.resting_asks = {k: v for k, v in self.resting_asks.items() if abs(k - self.mid_tk) <= prune_r}
 
-        n_rows = self.spec.num_rows
+        n_rows = self.depth_rows
         bids = [
             BookLevel(price=self._px(bb_tk - i), size=self.resting_bids.get(bb_tk - i, round(self.base_sz)))
             for i in range(n_rows)

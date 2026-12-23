@@ -1,4 +1,4 @@
-import { LiveChartEngine } from './chart_engine.js';
+import { LiveChartEngine } from './chart_engine.js?v=8';
 
 const el = (id) => document.getElementById(id);
 
@@ -19,22 +19,72 @@ let riskConfig = {
   default_stop_ticks: 12,
   default_equity_stop_ticks: 100,
   default_tif: 'DAY',
+  adaptive_mode: 'Off',
   allow_outside_rth: true,
   equity_overnight_routing: false,
+  account_equity_usd: 100000,
+  max_pos_pct: 25,
+  max_pos_cap_enabled: true,
 };
+let sessionStopouts = 0;
 let quotesMap = new Map();
 let ordersMap = new Map();
 let positionsMap = new Map();
+let lastWlRenderKey = '';
+let pendingSwitchSym = '';
 let sortCol = 'symbol';
 let sortAsc = true;
 let liveArmed = false;
 let preview = null;
 let lastAssetIsFuture = null;
+let currentTfAtr14 = null;
+let currentMorales = null;
+let currentPinePayload = {};
+let userPickedEquityStopMode = false;
+let showMoralesOverlay = (() => {
+  try { return localStorage.getItem('lc_show_morales') !== '0'; } catch { return true; }
+})();
+const stopDefaultsByMode = { uc_low: 0.2, atr: 1.0, pct: 1.5, usd: 1.0 };
+const lastPosStateBySym = new Map();
+function todayEtStr() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+function loadReentryMap() {
+  try { return JSON.parse(localStorage.getItem('lc_morales_reentry') || '{}') || {}; } catch { return {}; }
+}
+function saveReentryMap(m) {
+  try { localStorage.setItem('lc_morales_reentry', JSON.stringify(m)); } catch { /* ignore */ }
+}
+function getReentryState(sym) {
+  const m = loadReentryMap();
+  const key = `${sym}:${todayEtStr()}`;
+  return m[key] || null;
+}
+function setReentryState(sym, state) {
+  const m = loadReentryMap();
+  const key = `${sym}:${todayEtStr()}`;
+  if (state && state.armed) m[key] = state;
+  else delete m[key];
+  saveReentryMap(m);
+  syncReentryBanner();
+}
+function syncReentryBanner() {
+  const st = getReentryState(activeSymbol);
+  const macdBull = Boolean(currentPinePayload && currentPinePayload.morales_620 && currentPinePayload.morales_620.latest && currentPinePayload.morales_620.latest.macd_bull);
+  if (chart && typeof chart.setReentryBanner === 'function') {
+    chart.setReentryBanner(st ? { ...st, triggered: macdBull } : null);
+  }
+}
 let loadSeq = 0;
 let alertRules = [];
 let alertEvents = [];
 let unreadAlerts = 0;
 let pulseTimer = null;
+let autoTrails = {};
 let streamPlan = {
   streamed_watchlists: ['Weekend / Overnight', 'Futures Core', 'US Leaders'],
   max_l1_lines: 60,
@@ -75,8 +125,8 @@ function playAlertChime() {
 
 let indConfig = {
   ma_configs: [
-    { id: 'ema_8', type: 'ema', period: 8, color: '#38bdf8', enabled: true },
-    { id: 'ema_21', type: 'ema', period: 21, color: '#facc15', enabled: true },
+    { id: 'ema_10', type: 'ema', period: 10, color: '#38bdf8', enabled: true },
+    { id: 'ema_20', type: 'ema', period: 20, color: '#facc15', enabled: true },
     { id: 'sma_50', type: 'sma', period: 50, color: '#c084fc', enabled: true },
     { id: 'sma_200', type: 'sma', period: 200, color: '#f97316', enabled: true },
   ],
@@ -84,8 +134,225 @@ let indConfig = {
   show_levels: true,
   show_owl_volume: true,
   show_bid_ask: true,
+  hide_past_labels: true,
+  pine_indicators: {
+    morales_620: false,
+    bb_ss: false,
+    uc_ma_gap: false,
+    ticker_info: false,
+  },
+  is_custom: false,
 };
 let symAvwaps = [];
+
+function getPineFlags() {
+  return {
+    morales_620: Boolean(indConfig.pine_indicators && indConfig.pine_indicators.morales_620),
+    bb_ss: Boolean(indConfig.pine_indicators && indConfig.pine_indicators.bb_ss),
+    uc_ma_gap: Boolean(indConfig.pine_indicators && indConfig.pine_indicators.uc_ma_gap),
+    ticker_info: Boolean(indConfig.pine_indicators && indConfig.pine_indicators.ticker_info),
+  };
+}
+
+function renderPineOverlays(pine) {
+  const rightDock = el('pineRightDock');
+  const infoCard = el('pineTickerInfoCard');
+  const p = pine || {};
+  currentPinePayload = p;
+
+  if (rightDock) {
+    const cards = [];
+    // Morales Multi-TF Quality + QQQ 10/20 Traffic-Light Regime + 20-DEMA Swing Trail (equities only)
+    if (showMoralesOverlay && !currentSpec.is_future && currentMorales && currentMorales.enabled) {
+      const m = currentMorales;
+      const qr = m.qqq_regime || {};
+      const sg = m.swing_guide || {};
+      const d = currentSpec.price_decimals ?? 2;
+      const gradeCls = m.grade === 'A+' ? 'aplus' : (m.grade === 'A' ? 'a' : (m.grade === 'CAUTION' ? 'caution' : 'b'));
+      const pmPill = m.afternoon_window ? `<span class="morales-pm-pill" title="Afternoon 14:00–16:00 ET hold-check window (+1.18R, PF 1.90)">PM 14:00+</span>` : '';
+      const rsCol = (m.rs_rating || 0) >= 90 ? '#fef08a' : ((m.rs_rating || 0) >= 80 ? '#4ade80' : '#cbd5e1');
+      const rsTxt = m.rs_rating != null ? `RS ${m.rs_rating}` : 'RS —';
+      const stgTxt = m.is_ipo
+        ? '<span style="color:#f472b6;font-weight:800">IPO</span>'
+        : (m.stage2_ok ? '<span style="color:#4ade80">S2 ✓</span>' : '<span style="color:#f87171">S2 ✗</span>');
+      const qqqTip = `QQQ ${qr.close ?? '—'} | 10S ${qr.sma10 ?? '—'} · 20S ${qr.sma20 ?? '—'} · 50S ${qr.sma50 ?? '—'} | Rally d${qr.rally_days ?? 0} (${qr.dist_10d_pct ?? 0}% vs 10S) — ${qr.detail || ''}`;
+      const p360 = m.plan_360 || {};
+      const luk = m.luk_metrics || {};
+      const tags = (m.owl_tags || []).slice(0, 5);
+      const tagRowHtml = tags.length
+        ? `<div class="owl-tag-row">${tags.map((t) => {
+            const cls = /DTSS|Flip|Res|Century|STALL/i.test(t) ? 'short' : (/VDU|Light/i.test(t) ? 'vdu' : '');
+            return `<span class="owl-chip ${cls}">${t}</span>`;
+          }).join('')}</div>`
+        : '';
+      const invBtn = p360.inverse_proxy
+        ? `<button type="button" class="inv-proxy-btn" data-inv-sym="${p360.inverse_proxy}" title="Jump to inverse ETF proxy ${p360.inverse_proxy}">→ ${p360.inverse_proxy}</button>`
+        : '';
+      const rule3Tag = p360.long_dist_pct != null
+        ? (p360.within_3pct_rule
+            ? `<span style="color:#4ade80">${p360.long_dist_pct >= 0 ? '+' : ''}${p360.long_dist_pct.toFixed(1)}% ≤3%✓</span>`
+            : `<span style="color:#fbbf24">${p360.long_dist_pct >= 0 ? '+' : ''}${p360.long_dist_pct.toFixed(1)}% Ext⚠</span>`)
+        : '';
+      const w9Txt = luk.dist_w9_pct != null
+        ? (luk.weekly_air_gap
+            ? `<span style="color:#f87171;font-weight:800">⚠ W9 +${luk.dist_w9_pct.toFixed(1)}%</span>`
+            : `<span style="color:var(--text-muted)">W9 ${luk.dist_w9_pct >= 0 ? '+' : ''}${luk.dist_w9_pct.toFixed(1)}%</span>`)
+        : '';
+      const chopTxt = luk.chop_uc_rate_20d != null
+        ? `<span style="color:${luk.is_choppy ? '#f87171' : '#94a3b8'};font-weight:${luk.is_choppy ? '800' : '600'}" title="20d PDL whipsaw rate (undercut &amp; close above PDL; empirically <35% = +0.343R vs ≥35% = +0.148R)">Chop ${luk.chop_uc_rate_20d.toFixed(0)}%${luk.is_choppy ? '⚠' : ''}</span>`
+        : '';
+      let ucHtml = '<span class="morales-uc-watch">Watching Daily Lvls</span>';
+      if (m.multi_slice_warn) {
+        ucHtml = `<span class="morales-uc-slice">⚠ Slice (${(m.undercut_hits || []).join('+')})</span>`;
+      } else if (m.clean_1_of_1) {
+        ucHtml = `<span class="morales-uc-clean">✓ Clean 1/1 (${(m.undercut_hits || []).join(' ')})</span>`;
+      }
+      const trailHtml = sg.ema20_armed
+        ? `<span style="color:#fb7185;font-weight:800">⚠ 20E &lt; ${Number(sg.ema20_viol_px || 0).toFixed(d)}</span>`
+        : `<span style="color:#cbd5e1">20E ${sg.ema20 != null ? Number(sg.ema20).toFixed(d) : '—'}</span>`;
+      const e9Note = sg.ema9_armed
+        ? `<span style="color:#fbbf24">9E &lt; ${Number(sg.ema9_viol_px || 0).toFixed(d)}</span>`
+        : `<span style="color:#a5b4fc">9E ${sg.ema9 != null ? Number(sg.ema9).toFixed(d) : '—'}</span>`;
+      const reSt = getReentryState(activeSymbol);
+      const macdBull = Boolean(p.morales_620 && p.morales_620.latest && p.morales_620.latest.macd_bull);
+      const reCls = reSt ? (macdBull ? 'triggered' : 'armed') : '';
+      const reTxt = reSt
+        ? (macdBull ? `↻ RE-ENTRY NOW (MACD 620+)` : `↻ Re-Entry Armed (1/1) @ ${Number(reSt.price || 0).toFixed(d)}`)
+        : '↻ Arm Max-1 Re-Entry';
+      const exitStyleTxt = qr.exit_style ? `<div class="morales-row" style="color:#cbd5e1;font-size:8.2px;"><span>Exit: ${qr.exit_style}</span></div>` : '';
+      cards.push(`
+        <div class="pine-card morales-card" id="moralesCard">
+          <div class="pine-card-hdr">
+            <span>360° OWL · <b class="fp-bias-${String(p360.bias_360 || 'WAIT').split(' ')[0]}">${p360.bias_360 || 'WAIT'}</b></span>
+            <span style="display:flex;align-items:center;gap:3px;">${pmPill}<span class="morales-grade morales-grade-${gradeCls}">${m.grade || 'B'}</span></span>
+          </div>
+          <div class="morales-row">
+            <span style="font-weight:800;color:${rsCol}">${rsTxt}</span>
+            <span>${stgTxt}</span>
+            <span class="qqq-pill qqq-pill-${qr.tone || 'warn'}" title="${qqqTip}">${qr.label || 'QQQ'}</span>
+          </div>
+          ${tagRowHtml}
+          <div class="morales-row" title="Gil Dec 18 rule: do not buy >3% past moving average selling guide"><span>L: <b>${String(p360.long_anchor || '—').replace(/</g, '&lt;')}</b> ${p360.long_anchor_px != null ? Number(p360.long_anchor_px).toFixed(d) : ''}</span>${rule3Tag}</div>
+          <div class="morales-row"><span>S: <b>${String(p360.short_flip_lbl || '—').replace(/</g, '&lt;')}</b> ${p360.short_flip_px != null ? Number(p360.short_flip_px).toFixed(d) : ''}</span>${invBtn}</div>
+          <div class="morales-row">${ucHtml}</div>
+          <div class="morales-row">${w9Txt}${chopTxt}</div>
+          <div class="morales-row" title="Daily 9E close trail (Luk) &amp; 20E 2-Step violation (Morales)">${trailHtml}${e9Note}</div>
+          ${exitStyleTxt}
+          <button type="button" id="moralesReentryBtn" class="morales-reentry-btn ${reCls}" title="Gil Morales Max-1 Re-Entry rule: if stopped out on Day 0, re-enter on a fresh 5m MACD(6,20,9) bull flip">${reTxt}</button>
+        </div>
+      `);
+    }
+    if (p.bb_ss && p.bb_ss.enabled) {
+      const bb = p.bb_ss;
+      const lat = bb.latest || {};
+      const trendCol = lat.trend === 'LONG' ? '#4ade80' : '#f87171';
+      const ssTag = lat.ss_label ? `<span class="pine-uc-badge on">${lat.ss_label}</span>` : '';
+      const armTag = lat.armed ? `<span class="pine-uc-badge warn">ARMED</span>` : '';
+      const rowsHtml = (bb.grid || []).map((r) => {
+        const cls = r.state === 'EX_OS' ? 'pine-rsi-exos'
+          : (r.state === 'OS' ? 'pine-rsi-os'
+          : (r.state === 'EX_OB' ? 'pine-rsi-exob'
+          : (r.state === 'OB' ? 'pine-rsi-ob' : '')));
+        const rsiStr = r.rsi != null ? r.rsi.toFixed(1) : '—';
+        const lvlStr = (r.state === 'OS' || r.state === 'EX_OS' || r.pos_px != null) && r.pos_px != null ? `pOS ${Number(r.pos_px).toFixed(2)}` : '';
+        return `<tr><td>${r.tf}</td><td class="${cls}">${rsiStr}</td><td style="color:var(--text-muted);font-size:8.5px;">${lvlStr}</td></tr>`;
+      }).join('');
+      cards.push(`
+        <div class="pine-card">
+          <div class="pine-card-hdr">
+            <span>BB-MTF · <b style="color:${trendCol}">${lat.trend || '—'}</b></span>
+            <span>${ssTag}${armTag}</span>
+          </div>
+          <table class="pine-rsi-table">${rowsHtml}</table>
+        </div>
+      `);
+    }
+    if (p.uc_ma_gap && p.uc_ma_gap.enabled) {
+      const lat = p.uc_ma_gap.latest || {};
+      const md = lat.ma_details || {};
+      const maBadges = ['ema10', 'ema20', 'sma50'].map((k) => {
+        const d = md[k] || {};
+        const lbl = k === 'ema10' ? '10E' : (k === 'ema20' ? '20E' : '50S');
+        const cls = d.triggered ? 'on' : (d.eligible ? 'warn' : '');
+        return `<span class="pine-uc-badge ${cls}" title="Consec closes above: ${d.consec_above || 0}">${lbl} ${d.consec_above || 0}d</span>`;
+      }).join(' ');
+      const distStr = lat.dist_50sma_atr != null ? `${lat.dist_50sma_atr > 0 ? '+' : ''}${lat.dist_50sma_atr.toFixed(2)} ATR` : '—';
+      const distCls = lat.ext_ok === false ? 'warn' : '';
+      cards.push(`
+        <div class="pine-card">
+          <div class="pine-card-hdr">
+            <span>UC MA + Gaps</span>
+            <span class="pine-uc-badge ${distCls}">${distStr}</span>
+          </div>
+          <div style="display:flex;gap:3px;flex-wrap:wrap;margin-bottom:3px;">${maBadges}</div>
+          <div style="display:flex;justify-content:space-between;font-size:8.8px;color:var(--text-muted);">
+            <span>Sup: <b style="color:#4ade80">${lat.active_support || 0}</b></span>
+            <span>Unt: <b style="color:#cbd5e1">${lat.active_untested || 0}</b></span>
+            <span>Res: <b style="color:#f87171">${lat.active_resistance || 0}</b></span>
+          </div>
+        </div>
+      `);
+    }
+    if (p.morales_620 && p.morales_620.enabled) {
+      const lat = p.morales_620.latest || {};
+      const tCol = lat.bull_trend ? '#4ade80' : '#f87171';
+      cards.push(`
+        <div class="pine-card">
+          <div class="pine-card-hdr">
+            <span>620 Setup</span>
+            <b style="color:${tCol}">${lat.bull_trend ? 'BULL' : 'BEAR'}</b>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:8px;font-size:9px;">
+            <span style="color:var(--text-muted)">MACD: <b style="color:${(lat.hist || 0) >= 0 ? '#4ade80' : '#f87171'}">${lat.hist != null ? lat.hist.toFixed(3) : '—'}</b></span>
+            <span style="white-space:nowrap;">${lat.last_signal || 'Neutral'}</span>
+          </div>
+        </div>
+      `);
+    }
+    rightDock.innerHTML = cards.join('');
+    rightDock.querySelectorAll('button[data-inv-sym]').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        loadSymbol(b.dataset.invSym);
+      });
+    });
+    const reBtn = el('moralesReentryBtn');
+    if (reBtn) {
+      reBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const cur = getReentryState(activeSymbol);
+        if (cur) {
+          setReentryState(activeSymbol, null);
+          showToast(`Cleared Max-1 Re-Entry arm for ${activeSymbol}`, 'ok');
+        } else {
+          const q = quotesMap.get(activeSymbol) || {};
+          const px = Number((currentMorales && currentMorales.session_low) || q.low || q.last || 0);
+          setReentryState(activeSymbol, { armed: true, price: px });
+          showToast(`Max-1 Re-Entry armed for ${activeSymbol} @ ${px.toFixed(currentSpec.price_decimals ?? 2)} (watches 5m MACD 620+)`, 'warn');
+        }
+        renderPineOverlays(currentPinePayload);
+      });
+    }
+    syncReentryBanner();
+  }
+
+  if (infoCard) {
+    if (p.ticker_info && p.ticker_info.enabled && Array.isArray(p.ticker_info.rows)) {
+      const rows = p.ticker_info.rows.map((r) => `
+        <span class="pine-info-k">${r.k}</span>
+        <span class="pine-info-v ${r.tone || ''}">${r.v}</span>
+      `).join('');
+      infoCard.innerHTML = `
+        <div class="pine-card-hdr"><span>${p.ticker_info.symbol || activeSymbol} · Swing Data</span></div>
+        <div class="pine-info-grid">${rows}</div>
+      `;
+      infoCard.classList.remove('hidden');
+    } else {
+      infoCard.innerHTML = '';
+      infoCard.classList.add('hidden');
+    }
+  }
+}
 
 function renderHudLegend(vals) {
   const box = el('hudLegend');
@@ -98,6 +365,10 @@ function renderHudLegend(vals) {
   for (const m of meta.mas || []) {
     const val = (v.mas && v.mas[m.id] != null) ? v.mas[m.id] : null;
     html.push(`<span class="leg-item"><span class="leg-dot" style="background:${m.color}"></span><span style="color:${m.color}">${m.label}</span> <span>${fmt(val)}</span></span>`);
+  }
+  for (const pl of meta.pineLines || []) {
+    const val = (v.pineLines && v.pineLines[pl.id] != null) ? v.pineLines[pl.id] : null;
+    html.push(`<span class="leg-item"><span class="leg-dot" style="background:${pl.color}"></span><span style="color:${pl.color}">${pl.label}</span> <span>${fmt(val)}</span></span>`);
   }
   if (el('vwapChk').checked && v.vwap != null) {
     html.push(`<span class="leg-item"><span class="leg-dot" style="background:#22d3ee"></span><span style="color:#22d3ee">VWAP</span> <span>${fmt(v.vwap)}</span></span>`);
@@ -124,7 +395,7 @@ function scheduleHide(ms) {
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(hideToast, ms);
 }
-function showToast(msg, kind = '', onClick = null) {
+function showToast(msg, kind = '', onClick = null, action = null) {
   const t = el('toast');
   t.innerHTML = '';
   const span = document.createElement('span');
@@ -137,17 +408,28 @@ function showToast(msg, kind = '', onClick = null) {
       hideToast();
     });
   }
+  t.appendChild(span);
+  if (action && action.label && typeof action.onClick === 'function') {
+    const actBtn = document.createElement('button');
+    actBtn.type = 'button';
+    actBtn.className = 'toast-action';
+    actBtn.textContent = action.label;
+    actBtn.addEventListener('click', () => {
+      hideToast();
+      action.onClick();
+    });
+    t.appendChild(actBtn);
+  }
   const x = document.createElement('button');
   x.type = 'button';
   x.className = 'toast-close';
   x.textContent = '×';
   x.setAttribute('aria-label', 'Dismiss');
   x.addEventListener('click', hideToast);
-  t.appendChild(span);
   t.appendChild(x);
   t.className = `toast show ${kind}`;
   showToast._kind = kind;
-  scheduleHide(kind === 'err' ? 12000 : (kind === 'warn' ? 8000 : 4500));
+  scheduleHide(action ? 7000 : (kind === 'err' ? 12000 : (kind === 'warn' ? 8000 : 4500)));
 }
 el('toast').addEventListener('mouseenter', () => clearTimeout(showToast._timer));
 el('toast').addEventListener('mouseleave', () => {
@@ -184,6 +466,166 @@ async function apiPost(url, body = {}) {
   }
 }
 
+function computeClientAtr14(bars, length = 14) {
+  if (!Array.isArray(bars) || bars.length < 2) return null;
+  const trs = [];
+  for (let i = 1; i < bars.length; i++) {
+    const h = Number(bars[i].high);
+    const l = Number(bars[i].low);
+    const pc = Number(bars[i - 1].close);
+    if (!Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(pc)) continue;
+    trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+  }
+  if (!trs.length) return null;
+  if (trs.length < length) {
+    const avg = trs.reduce((a, b) => a + b, 0) / trs.length;
+    return avg > 0 ? avg : null;
+  }
+  let atr = trs.slice(0, length).reduce((a, b) => a + b, 0) / length;
+  for (let i = length; i < trs.length; i++) {
+    atr = (atr * (length - 1) + trs[i]) / length;
+  }
+  return atr > 0 ? atr : null;
+}
+
+function getActiveAtr14() {
+  if (currentTfAtr14 != null && currentTfAtr14 > 0) return currentTfAtr14;
+  return computeClientAtr14(chart.bars, 14);
+}
+
+function getStopParams() {
+  const mode = (el('stopModeSelect') && el('stopModeSelect').value) || 'atr';
+  const rawVal = Number(el('stopValInput') && el('stopValInput').value);
+  const val = (Number.isFinite(rawVal) && rawVal > 0) ? rawVal : (stopDefaultsByMode[mode] ?? 1.0);
+  return { mode, val };
+}
+
+function getEffectiveSessionLow() {
+  const q = quotesMap.get(activeSymbol) || {};
+  const cands = [
+    Number(q.low || 0),
+    Number((currentMorales && currentMorales.session_low) || 0),
+    Number((chart && chart.levels && chart.levels.LOD) || 0),
+  ].filter((x) => x > 0);
+  return cands.length ? Math.min(...cands) : 0;
+}
+
+function getEffectiveSessionHigh() {
+  const q = quotesMap.get(activeSymbol) || {};
+  const cands = [
+    Number(q.high || 0),
+    Number((currentMorales && currentMorales.session_high) || 0),
+    Number((chart && chart.levels && chart.levels.HOD) || 0),
+  ].filter((x) => x > 0);
+  return cands.length ? Math.max(...cands) : 0;
+}
+
+function computeStopDistance(entryPrice) {
+  const mt = currentSpec.min_tick || 0.01;
+  const dec = currentSpec.price_decimals ?? 2;
+  const q = quotesMap.get(activeSymbol) || {};
+  const ref = (entryPrice && entryPrice > 0)
+    ? entryPrice
+    : (Number(q.last || 0) || Number(currentSpec.base_price || 100));
+  const { mode, val } = getStopParams();
+  let raw = mt;
+  if (mode === 'uc_low') {
+    const sessLo = getEffectiveSessionLow() || (ref * 0.985);
+    const stopPx = sessLo * (1.0 - val / 100.0);
+    const rawDist = ref - stopPx;
+    raw = Math.max(ref * 0.01, Math.min(ref * 0.05, rawDist));
+  } else if (mode === 'atr') {
+    const atr = getActiveAtr14();
+    raw = (atr && atr > 0) ? (atr * val) : (ref * 0.01 * val);
+  } else if (mode === 'pct') {
+    raw = ref * (val / 100.0);
+  } else {
+    raw = val;
+  }
+  const clamped = Math.max(mt, raw);
+  return Number((Math.round(clamped / mt) * mt).toFixed(dec));
+}
+
+function renderStopDistHint() {
+  const hint = el('stopDistHint');
+  const lblTxt = el('stopValLabelText');
+  if (!hint) return;
+  const { mode, val } = getStopParams();
+  const dec = currentSpec.price_decimals ?? 2;
+  const q = quotesMap.get(activeSymbol) || {};
+  const ref = Number(q.last || 0) || Number(currentSpec.base_price || 100);
+  const dist = computeStopDistance(ref);
+  const pct = ref > 0 ? (dist / ref) * 100 : 0;
+  if (mode === 'uc_low') {
+    if (lblTxt) lblTxt.textContent = 'UC Buf %';
+    const sessLo = getEffectiveSessionLow() || (ref * 0.985);
+    const rawDist = ref - sessLo * (1.0 - val / 100.0);
+    const tag = rawDist < ref * 0.01 ? ' [1% flr]' : (rawDist > ref * 0.05 ? ' [⚠ 5% cap]' : '');
+    hint.textContent = `SL: ${(ref - dist).toFixed(dec)} (${pct.toFixed(2)}%${tag})`;
+  } else if (mode === 'atr') {
+    const atr = getActiveAtr14();
+    if (lblTxt) lblTxt.textContent = 'ATR Mult';
+    hint.textContent = (atr && atr > 0)
+      ? `SL: ${val}× ${activeTf} ATR = ${dist.toFixed(dec)} pts (${pct.toFixed(2)}%)`
+      : `SL: ${val}× ~1% fb = ${dist.toFixed(dec)} pts`;
+  } else if (mode === 'pct') {
+    if (lblTxt) lblTxt.textContent = 'SL (%)';
+    hint.textContent = `SL: ${val}% = ${dist.toFixed(dec)} pts`;
+  } else {
+    if (lblTxt) lblTxt.textContent = 'SL (Pts/$)';
+    hint.textContent = `SL: ${dist.toFixed(dec)} pts (${pct.toFixed(2)}%)`;
+  }
+  renderAdrGauge(ref, dist);
+}
+
+function renderAdrGauge(ref, stopDist) {
+  const lodEl = el('adrLodTxt');
+  const hodEl = el('adrHodTxt');
+  const slEl = el('adrSlTxt');
+  if (!lodEl || !hodEl || !slEl) return;
+  const luk = (currentMorales && currentMorales.enabled && currentMorales.luk_metrics) ? currentMorales.luk_metrics : null;
+  const adrPts = luk && Number(luk.adr14_pts) > 0 ? Number(luk.adr14_pts) : 0;
+  if (!adrPts || currentSpec.is_future) {
+    lodEl.textContent = 'LOD —'; lodEl.className = '';
+    hodEl.textContent = 'HOD —'; hodEl.className = '';
+    slEl.textContent = 'SL —'; slEl.className = '';
+    return;
+  }
+  const sLo = getEffectiveSessionLow();
+  const sHi = getEffectiveSessionHigh();
+  const lodAdr = (sLo && sLo > 0 && ref > 0) ? Math.max(0, (ref - sLo) / adrPts) : null;
+  const hodAdr = (sHi && sHi > 0 && ref > 0) ? Math.max(0, (sHi - ref) / adrPts) : null;
+  const slAdr = stopDist > 0 ? stopDist / adrPts : null;
+  const tier = (v) => (v == null ? '' : (v <= 0.5 ? 'adr-ok' : (v <= 0.75 ? 'adr-warn' : 'adr-err')));
+  lodEl.textContent = lodAdr != null ? `LOD ${lodAdr.toFixed(2)} ADR` : 'LOD —';
+  lodEl.className = tier(lodAdr);
+  hodEl.textContent = hodAdr != null ? `HOD ${hodAdr.toFixed(2)} ADR` : 'HOD —';
+  hodEl.className = tier(hodAdr);
+  slEl.textContent = slAdr != null ? `SL ${slAdr.toFixed(2)} ADR${slAdr > 0.5 ? '⚠' : ''}` : 'SL —';
+  slEl.className = tier(slAdr);
+}
+
+function renderCanaryBanner() {
+  const b = el('canaryBanner');
+  const txt = el('canaryText');
+  if (!b || !txt) return;
+  if (sessionStopouts >= 3) {
+    txt.textContent = `⚠ ${sessionStopouts} Stop-Outs Today — Chop / Top Risk, Slow Down`;
+    b.classList.remove('hidden');
+  } else if (sessionStopouts > 0) {
+    txt.textContent = `Stop-Outs Today: ${sessionStopouts}/3`;
+    b.classList.remove('hidden');
+  } else {
+    b.classList.add('hidden');
+  }
+}
+
+function syncPresetHighlight(val) {
+  el('presetRow').querySelectorAll('button[data-risk]').forEach((b) => {
+    b.classList.toggle('btn-active', Number(b.dataset.risk) === Number(val));
+  });
+}
+
 function getRefEntry(side) {
   const q = quotesMap.get(activeSymbol) || {};
   const offset = Number(el('offsetInput').value) || 0;
@@ -208,23 +650,120 @@ function computeDasSizing(entry, stop, split) {
     const nCap = Math.max(1, Math.floor(riskConfig.max_notional_usd / (entry * mult)));
     if (nCap < maxQ) { maxQ = nCap; capReason = 'notional cap'; }
   }
+  const capChk = el('maxPosCapChk');
+  const maxPct = el('maxPosPctInput') ? Number(el('maxPosPctInput').value) : Number(riskConfig.max_pos_pct || 25);
+  const acctEq = el('acctEqInput') ? Number(el('acctEqInput').value) : Number(riskConfig.account_equity_usd || 100000);
+  const capOn = capChk ? Boolean(capChk.checked) : Boolean(riskConfig.max_pos_cap_enabled !== false);
+  if (!currentSpec.is_future && capOn && entry > 0 && acctEq > 0 && maxPct > 0) {
+    const pCap = Math.max(1, Math.floor((acctEq * (maxPct / 100.0)) / (entry * mult)));
+    if (pCap < maxQ) { maxQ = pCap; capReason = `${maxPct}% eq cap`; }
+  }
   const perUnit = dist * mult;
   let qty = fixedQty;
   let capped = false;
   if (mode === 'risk') {
-    const raw = Math.floor(riskUsd / perUnit);
+    const raw = perUnit > 0 ? Math.floor((riskUsd / perUnit) + 1e-9) : 0;
     capped = raw > maxQ;
-    qty = Math.max(split ? 2 : 1, Math.min(maxQ, raw));
+    qty = Math.min(maxQ, Math.max(0, raw));
   }
+  const effectiveSplit = Boolean(split) && qty >= 2;
+  const overBudget = mode === 'risk' && qty < 1;
+  const splitDowngraded = mode === 'risk' && Boolean(split) && qty === 1;
   return {
     qty,
     capped,
     capReason,
     perUnit,
+    effectiveSplit,
+    overBudget,
+    splitDowngraded,
+    riskBudget: riskUsd,
     risk: dist * qty * mult,
     notional: qty * entry * mult,
     stopTicks: Math.round(dist / (currentSpec.min_tick || 0.01)),
+    stopPts: dist,
   };
+}
+
+function formatOrderTypeTag(otype, action) {
+  const ot = String(otype || 'LMT').toUpperCase();
+  if (ot === 'MKT') return action === 'BUY' ? 'MKT (Lift)' : 'MKT (Hit)';
+  return ot;
+}
+
+function formatOrderTypeLong(otype, action) {
+  const ot = String(otype || 'LMT').toUpperCase();
+  if (ot === 'MKT') return action === 'BUY' ? 'Market (Lift)' : 'Market (Hit)';
+  if (ot === 'STP') return 'Stop (STP)';
+  if (ot === 'STP LMT') return 'Stop Limit (STP LMT)';
+  return 'Limit (LMT)';
+}
+
+function orderTypeChoicesForRole(role) {
+  const r = String(role || 'ENTRY').toUpperCase();
+  if (r.startsWith('SL')) return ['STP', 'STP LMT'];
+  if (r.startsWith('TP')) return ['LMT', 'MKT'];
+  return ['LMT', 'MKT', 'STP', 'STP LMT'];
+}
+
+function orderTypeToEntryMode(otype, defaultMode) {
+  const ot = String(otype || 'LMT').toUpperCase();
+  if (ot === 'MKT') return 'mkt';
+  if (ot === 'STP') return 'stp';
+  if (ot === 'STP LMT') return 'stp_lmt';
+  return defaultMode;
+}
+
+function updateEntryButtonsForType() {
+  const ot = (el('entryOrderTypeSelect') && el('entryOrderTypeSelect').value) || 'LMT';
+  const buyBtn = el('buyAskBtn');
+  const sellBtn = el('sellBidBtn');
+  if (!buyBtn || !sellBtn) return;
+  if (ot === 'MKT') {
+    buyBtn.textContent = 'BUY Lift (MKT)';
+    sellBtn.textContent = 'SELL Hit (MKT)';
+  } else if (ot === 'STP') {
+    buyBtn.textContent = 'BUY Stop (STP)';
+    sellBtn.textContent = 'SELL Stop (STP)';
+  } else if (ot === 'STP LMT') {
+    buyBtn.textContent = 'BUY StpLmt';
+    sellBtn.textContent = 'SELL StpLmt';
+  } else {
+    buyBtn.textContent = 'BUY Ask+Off (LMT)';
+    sellBtn.textContent = 'SELL Bid−Off (LMT)';
+  }
+}
+
+function fmtSignedUsd(val) {
+  const n = Number(val || 0);
+  return `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
+}
+
+function computeOrderRowPnl(o, allOrders) {
+  const px = o.order_type === 'STP' ? o.stop_price : (o.limit_price || o.stop_price);
+  if (!(px > 0)) return null;
+  const role = String(o.role || '').toUpperCase();
+  const pos = positionsMap.get(activeSymbol);
+  const hasPos = Boolean(pos && pos.qty !== 0 && pos.avg_cost > 0);
+  const isExit = role.startsWith('SL') || role.startsWith('TP')
+    || (hasPos && ((pos.qty > 0 && o.action === 'SELL') || (pos.qty < 0 && o.action === 'BUY')));
+  if (!isExit) return null;
+  let ref = 0;
+  let dir = 0;
+  if (hasPos) {
+    ref = Number(pos.avg_cost);
+    dir = pos.qty > 0 ? 1 : -1;
+  } else {
+    const entry = (o.parent_id && allOrders.find((x) => x.order_id === o.parent_id))
+      || allOrders.find((x) => String(x.role || '').toUpperCase() === 'ENTRY');
+    if (!entry) return null;
+    ref = Number(entry.limit_price || entry.stop_price || 0);
+    dir = entry.action === 'BUY' ? 1 : -1;
+  }
+  if (!(ref > 0) || !dir) return null;
+  const mult = Number(currentSpec.multiplier || 1.0);
+  const pnl = (Number(px) - ref) * dir * Number(o.qty || 0) * mult;
+  return { pnl, text: fmtSignedUsd(pnl) };
 }
 
 function recalcPreview(p) {
@@ -243,31 +782,81 @@ function recalcPreview(p) {
     p.tp1_price = isBuy ? Math.max(snap(p.tp1_price), snap(p.entry_price + mt)) : Math.min(snap(p.tp1_price), snap(p.entry_price - mt));
     p.tp2_price = isBuy ? Math.max(snap(p.tp2_price), snap(p.entry_price + mt)) : Math.min(snap(p.tp2_price), snap(p.entry_price - mt));
     const sz = computeDasSizing(p.entry_price, p.stop_price, p.split);
-    Object.assign(p, { qty: sz.qty, capped: sz.capped, capReason: sz.capReason, perUnit: sz.perUnit, risk: sz.risk, notional: sz.notional, stopTicks: sz.stopTicks });
+    const mult = Number(currentSpec.multiplier || 1.0);
+    const r1 = Math.abs(p.tp1_price - p.entry_price) * sz.qty * mult * (sz.effectiveSplit ? 0.5 : 1.0);
+    const r2 = sz.effectiveSplit ? Math.abs(p.tp2_price - p.entry_price) * sz.qty * mult * 0.5 : 0;
+    Object.assign(p, {
+      qty: sz.qty,
+      capped: sz.capped,
+      capReason: sz.capReason,
+      perUnit: sz.perUnit,
+      effectiveSplit: sz.effectiveSplit,
+      overBudget: sz.overBudget,
+      splitDowngraded: sz.splitDowngraded,
+      riskBudget: sz.riskBudget,
+      risk: sz.risk,
+      notional: sz.notional,
+      stopTicks: sz.stopTicks,
+      stopPts: sz.stopPts,
+      reward1_dollars: r1,
+      reward2_dollars: r2,
+    });
   } else {
     p.qty = Math.max(1, Number(el('fixedQtyInput').value) || 1);
+    p.effectiveSplit = false;
+    p.overBudget = false;
+    p.splitDowngraded = false;
+    p.riskBudget = 0;
     p.notional = p.qty * p.entry_price * (currentSpec.multiplier || 1);
     p.risk = 0;
   }
 
   chart.preview = p;
   el('previewCard').classList.remove('hidden');
-  el('prevTitle').textContent = `${p.action} ${p.qty} ${activeSymbol}`;
-  el('prevTitle').style.color = isBuy ? '#4ade80' : '#f87171';
-  const tpRef = p.split ? p.tp2_price : p.tp1_price;
+  el('prevTitle').textContent = `${p.action} ${p.qty} ${activeSymbol} · ${formatOrderTypeTag(p.order_type, p.action)}`;
+  el('prevTitle').style.color = p.overBudget ? '#f87171' : (isBuy ? '#4ade80' : '#f87171');
+  const prevOtSel = el('prevOrderTypeSelect');
+  if (prevOtSel) {
+    const mktOpt = prevOtSel.querySelector('option[value="MKT"]');
+    if (mktOpt) mktOpt.textContent = isBuy ? 'Market (Lift)' : 'Market (Hit)';
+    prevOtSel.value = p.order_type || 'LMT';
+  }
+  const tpRef = p.effectiveSplit ? p.tp2_price : p.tp1_price;
   const rr = (p.attach_bracket && Math.abs(p.entry_price - p.stop_price) > 0)
     ? (Math.abs(tpRef - p.entry_price) / Math.abs(p.entry_price - p.stop_price)).toFixed(2) : '—';
   el('prevRR').textContent = p.attach_bracket ? `R:R ${rr}` : 'NAKED';
+  const qtyDisplay = p.overBudget
+    ? `<span style="color:#f87171">0 — 1 u costs $${Number(p.perUnit || 0).toFixed(2)} &gt; $${Number(p.riskBudget || 0).toFixed(0)} budget</span>`
+    : `${p.qty}${p.capped ? ` (${p.capReason})` : ''}${p.perUnit ? ` ($${p.perUnit.toFixed(2)}/u)` : ''}`;
   const rows = [
-    ['Entry', p.entry_price.toFixed(dec)],
-    ['Qty', `${p.qty}${p.capped ? ` (${p.capReason})` : ''}${p.perUnit ? ` ($${p.perUnit.toFixed(2)}/u)` : ''}`],
+    ['Type', formatOrderTypeLong(p.order_type, p.action)],
+    ['Entry', p.order_type === 'MKT' ? `MKT (~${p.entry_price.toFixed(dec)})` : p.entry_price.toFixed(dec)],
+    ['Qty', qtyDisplay],
     ['Notional', `$${Math.round(p.notional).toLocaleString()}`],
   ];
+  if (p.overBudget) {
+    rows.push(['Action', '<span style="color:#f87171">Tighten SL, raise $ Risk, smaller contract, or Fixed Qty</span>']);
+  }
   if (p.attach_bracket) {
-    rows.push(['Stop-Loss', `${p.stop_price.toFixed(dec)} (${p.stopTicks}t · -$${p.risk.toFixed(0)})`]);
-    rows.push([p.split ? 'TP1 / TP2' : 'TP', p.split ? `${p.tp1_price.toFixed(dec)} / ${p.tp2_price.toFixed(dec)}` : p.tp1_price.toFixed(dec)]);
+    rows.push(['Stop-Loss', `${p.stop_price.toFixed(dec)} (${Number(p.stopPts || 0).toFixed(dec)} pts · -$${p.risk.toFixed(2)})`]);
+    if (p.effectiveSplit) {
+      rows.push(['TP1 / TP2', `${p.tp1_price.toFixed(dec)} (+$${Number(p.reward1_dollars || 0).toFixed(0)}) / ${p.tp2_price.toFixed(dec)} (+$${Number(p.reward2_dollars || 0).toFixed(0)})`]);
+    } else if (p.splitDowngraded) {
+      rows.push(['TP (100% · 1 u, no split)', `${p.tp1_price.toFixed(dec)} (+$${Number(p.reward1_dollars || 0).toFixed(2)})`]);
+    } else {
+      rows.push(['TP', `${p.tp1_price.toFixed(dec)} (+$${Number(p.reward1_dollars || 0).toFixed(2)})`]);
+    }
+  }
+  const adpVal = (el('adaptiveSelect') && el('adaptiveSelect').value) || 'Off';
+  if (adpVal !== 'Off') {
+    rows.push(['Adaptive', `${adpVal} (${currentSpec.is_future ? 'bypassed on Fut' : 'Eq SMART'})`]);
   }
   el('prevRows').innerHTML = rows.map(([k, v]) => `<span style="color:var(--text-muted)">${k}</span><span style="text-align:right;font-weight:700">${v}</span>`).join('');
+  const sendBtn = el('prevSendBtn');
+  if (sendBtn) {
+    sendBtn.disabled = Boolean(p.overBudget);
+    sendBtn.textContent = p.overBudget ? `✕ Risk > $${Number(p.riskBudget || 0).toFixed(0)}` : '✓ SEND [Enter]';
+  }
 }
 
 function clearPreview() {
@@ -283,14 +872,17 @@ function clearPreview() {
 function openPreview(action, entryMode, customStop = null) {
   const isBuy = action === 'BUY';
   const entry = getRefEntry(action);
-  const stopTks = Number(el('stopTicksInput').value) || (currentSpec.is_future ? 12 : 100);
-  const mt = currentSpec.min_tick || 0.01;
+  const stopDist = computeStopDistance(entry);
+  const { mode: stopMode, val: stopVal } = getStopParams();
+  const initType = entryMode === 'mkt' ? 'MKT' : (entryMode === 'stp' ? 'STP' : (entryMode === 'stp_lmt' ? 'STP LMT' : 'LMT'));
   preview = {
     action,
     entry_mode: entryMode,
-    order_type: entryMode === 'mkt' ? 'MKT' : 'LMT',
+    order_type: initType,
     entry_price: entry,
-    stop_price: customStop != null ? customStop : (isBuy ? entry - stopTks * mt : entry + stopTks * mt),
+    stop_price: customStop != null ? customStop : (isBuy ? entry - stopDist : entry + stopDist),
+    stop_mode: customStop != null ? 'custom' : stopMode,
+    stop_value: customStop != null ? null : stopVal,
     tp1_price: null,
     tp2_price: null,
     custom_tp1: false,
@@ -304,41 +896,131 @@ function openPreview(action, entryMode, customStop = null) {
 async function submitPreview() {
   if (!preview) return;
   const p = preview;
+  if (p.overBudget || p.qty < 1) {
+    showToast(
+      `Blocked: 1 ${activeSymbol} costs $${Number(p.perUnit || 0).toFixed(2)} > $${Number(p.riskBudget || 0).toFixed(0)} risk budget`,
+      'err',
+    );
+    return;
+  }
+  const effMode = orderTypeToEntryMode(p.order_type, 'lmt');
+  const useSplit = Boolean(p.effectiveSplit);
   const res = await apiPost('/api/order/das-entry', {
     symbol: activeSymbol,
     action: p.action,
-    entry_mode: 'lmt',
-    entry_price: p.entry_price,
+    entry_mode: effMode,
+    entry_price: p.order_type === 'MKT' ? null : p.entry_price,
     stop_price: p.attach_bracket ? p.stop_price : null,
+    stop_mode: (p.attach_bracket && p.stop_mode && p.stop_mode !== 'custom') ? p.stop_mode : null,
+    stop_value: (p.attach_bracket && p.stop_mode !== 'custom') ? (p.stop_value ?? null) : null,
     tp1_price: p.attach_bracket ? p.tp1_price : null,
-    tp2_price: (p.attach_bracket && p.split) ? p.tp2_price : null,
+    tp2_price: (p.attach_bracket && useSplit) ? p.tp2_price : null,
     qty: p.qty,
     attach_bracket: p.attach_bracket,
-    split_bracket: p.split,
+    split_bracket: useSplit,
     tif: el('tifSelect').value || 'DAY',
+    adaptive: (el('adaptiveSelect') && el('adaptiveSelect').value) || 'Off',
     override_fat_finger: Boolean(el('overrideFarChk').checked),
   });
   if (res) {
     if (res.orders) for (const o of res.orders) ordersMap.set(o.order_id, o);
     if (res.order) ordersMap.set(res.order.order_id, res.order);
     syncOrders();
-    showToast(`${p.action} ${p.qty} ${activeSymbol} submitted`, 'ok');
+    showToast(`${p.action} ${p.qty} ${activeSymbol} (${formatOrderTypeTag(p.order_type, p.action)}) submitted`, 'ok');
     clearPreview();
   }
 }
 
-async function modifyOrdersBatch(orders, newPrice) {
-  const modifications = orders.map((o) => {
-    const it = { order_id: o.order_id, symbol: activeSymbol };
-    if (o.order_type === 'STP') it.new_stop_price = newPrice;
-    else it.new_price = newPrice;
-    return it;
+const ACTIVE_ORDER_STATUSES = ['PreSubmitted', 'Submitted', 'PendingSubmit', 'ApiPending', 'ValidationError'];
+const MAX_ORDER_UNDO = 15;
+const orderUndoStacks = new Map();
+
+function isOrderStillOpen(oid) {
+  const o = ordersMap.get(Number(oid));
+  return Boolean(o && ACTIVE_ORDER_STATUSES.includes(o.status));
+}
+
+function snapshotOrderForUndo(o) {
+  return {
+    order_id: Number(o.order_id),
+    symbol: o.symbol || activeSymbol,
+    client_id: o.client_id,
+    role: o.role || 'ORD',
+    order_type: o.order_type,
+    limit_price: o.limit_price != null ? Number(o.limit_price) : null,
+    stop_price: o.stop_price != null ? Number(o.stop_price) : null,
+  };
+}
+
+function pruneUndoStack(sym) {
+  const st = orderUndoStacks.get(sym);
+  if (!st || !st.length) return [];
+  const kept = st.filter((entry) => entry.items.some((it) => isOrderStillOpen(it.order_id)));
+  orderUndoStacks.set(sym, kept);
+  return kept;
+}
+
+function syncUndoBtn() {
+  const btn = el('undoOrderBtn');
+  if (!btn) return;
+  const st = pruneUndoStack(activeSymbol);
+  if (st.length) {
+    const top = st[st.length - 1];
+    btn.disabled = false;
+    btn.classList.add('has-undo');
+    btn.title = `Undo: ${top.label} (${st.length} saved · Cmd/Ctrl+Z)`;
+  } else {
+    btn.disabled = true;
+    btn.classList.remove('has-undo');
+    btn.title = 'Undo last stop/target/order move (Cmd/Ctrl+Z)';
+  }
+}
+
+function pushOrderUndo(sym, label, prevItems) {
+  if (!prevItems || !prevItems.length) return;
+  const st = orderUndoStacks.get(sym) || [];
+  st.push({ label, items: prevItems, ts: Date.now() });
+  while (st.length > MAX_ORDER_UNDO) st.shift();
+  orderUndoStacks.set(sym, st);
+  syncUndoBtn();
+}
+
+async function undoLastOrderMove() {
+  const st = orderUndoStacks.get(activeSymbol) || [];
+  let entry = null;
+  while (st.length) {
+    const cand = st.pop();
+    const alive = cand.items.filter((it) => isOrderStillOpen(it.order_id));
+    if (alive.length) {
+      entry = { ...cand, items: alive };
+      break;
+    }
+  }
+  orderUndoStacks.set(activeSymbol, st);
+  syncUndoBtn();
+  if (!entry) {
+    showToast('Nothing to undo — order already filled or cancelled', 'warn');
+    return;
+  }
+  const modifications = entry.items.map((it) => {
+    const cur = ordersMap.get(it.order_id);
+    const mod = { order_id: it.order_id, symbol: it.symbol || activeSymbol, client_id: it.client_id };
+    if (cur && cur.order_type !== it.order_type) mod.new_order_type = it.order_type;
+    if (it.order_type === 'STP' && it.stop_price != null) {
+      mod.new_stop_price = it.stop_price;
+    } else if (it.order_type === 'STP LMT') {
+      if (it.limit_price != null) mod.new_price = it.limit_price;
+      if (it.stop_price != null) mod.new_stop_price = it.stop_price;
+    } else if (it.limit_price != null) {
+      mod.new_price = it.limit_price;
+    }
+    return mod;
   });
   const res = await apiPost('/api/order/modify-batch', { modifications });
-  if (res && res.orders) {
+  if (res && res.orders && res.orders.length) {
     for (const o of res.orders) ordersMap.set(o.order_id, o);
     syncOrders();
-    showToast(`Moved ${orders.map((o) => o.role).join('+')} → ${Number(newPrice).toFixed(currentSpec.price_decimals ?? 2)}`, 'ok');
+    showToast(`Undone: ${entry.label}`, 'ok');
   } else {
     const sy = await apiPost('/api/orders/sync', {});
     if (sy && sy.orders) {
@@ -349,10 +1031,73 @@ async function modifyOrdersBatch(orders, newPrice) {
   }
 }
 
+async function modifyOrdersBatch(orders, newPrice) {
+  const prevItems = orders.map(snapshotOrderForUndo);
+  const prevPx0 = prevItems.length
+    ? (prevItems[0].order_type === 'STP' ? prevItems[0].stop_price : (prevItems[0].limit_price ?? prevItems[0].stop_price))
+    : null;
+  const modifications = orders.map((o) => {
+    const it = { order_id: o.order_id, symbol: activeSymbol, client_id: o.client_id };
+    if (o.order_type === 'STP') it.new_stop_price = newPrice;
+    else if (o.order_type === 'STP LMT') { it.new_price = newPrice; it.new_stop_price = newPrice; }
+    else it.new_price = newPrice;
+    return it;
+  });
+  const res = await apiPost('/api/order/modify-batch', { modifications });
+  if (res && res.orders && res.orders.length) {
+    for (const o of res.orders) ordersMap.set(o.order_id, o);
+    const roleTag = orders.map((o) => o.role).join('+');
+    const prevTxt = prevPx0 != null ? Number(prevPx0).toFixed(currentSpec.price_decimals ?? 2) : 'prev';
+    pushOrderUndo(activeSymbol, `${roleTag} → ${prevTxt}`, prevItems);
+    syncOrders();
+    showToast(
+      `Moved ${roleTag} → ${Number(newPrice).toFixed(currentSpec.price_decimals ?? 2)}`,
+      'ok',
+      null,
+      { label: 'Undo', onClick: undoLastOrderMove },
+    );
+  } else {
+    const sy = await apiPost('/api/orders/sync', {});
+    if (sy && sy.orders) {
+      ordersMap.clear();
+      for (const o of sy.orders) ordersMap.set(o.order_id, o);
+      syncOrders();
+    }
+  }
+}
+
+const fmtBarTime = (tsSec, tf) => {
+  const n = Number(tsSec || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const dt = new Date(n * 1000);
+  const isDaily = tf === '1D' || tf === '1W';
+  try {
+    if (isDaily) {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: 'UTC', month: 'short', day: '2-digit', year: 'numeric',
+      }).format(dt);
+    }
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York', month: 'short', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    }).format(dt) + ' ET';
+  } catch {
+    return dt.toISOString().slice(0, isDaily ? 10 : 16).replace('T', ' ');
+  }
+};
+
+function renderHudOhlc(b) {
+  const node = el('hudOhlc');
+  if (!node || !b) return;
+  const d = currentSpec.price_decimals ?? 2;
+  const tStr = fmtBarTime(b.time, activeTf);
+  const prefix = tStr ? `${tStr} · ` : '';
+  node.textContent = `${prefix}O ${Number(b.open).toFixed(d)} H ${Number(b.high).toFixed(d)} L ${Number(b.low).toFixed(d)} C ${Number(b.close).toFixed(d)}`;
+}
+
 const chart = new LiveChartEngine(el('chartContainer'), el('orderOverlayCanvas'), {
   onHoverBar: (b, indVals) => {
-    const d = currentSpec.price_decimals ?? 2;
-    el('hudOhlc').textContent = `O ${b.open.toFixed(d)} H ${b.high.toFixed(d)} L ${b.low.toFixed(d)} C ${b.close.toFixed(d)}`;
+    renderHudOhlc(b);
     if (indVals) renderHudLegend(indVals);
   },
   getRefEntry,
@@ -431,6 +1176,15 @@ function renderMontageQuote() {
   el('mHigh').textContent = q.high > 0 ? Number(q.high).toFixed(d) : '—';
   el('mLow').textContent = q.low > 0 ? Number(q.low).toFixed(d) : '—';
   el('mVol').textContent = q.volume > 0 ? Math.round(q.volume).toLocaleString() : '—';
+  renderStopDistHint();
+  const ap = positionsMap.get(activeSymbol);
+  if (ap && ap.qty !== 0 && ap.avg_cost > 0 && last > 0) {
+    ap.market_price = last;
+    ap.unrealized_pnl = (last - Number(ap.avg_cost)) * Number(ap.qty) * Number(currentSpec.multiplier || 1.0);
+    chart.position = ap;
+    const uCol = ap.unrealized_pnl > 0.005 ? '#4ade80' : (ap.unrealized_pnl < -0.005 ? '#f87171' : '#e2e8f0');
+    el('pnlText').innerHTML = `Open P&L: <span style="color:${uCol};font-weight:700">${fmtSignedUsd(ap.unrealized_pnl)}</span> | rPnL: ${fmtSignedUsd(ap.realized_pnl || 0)}`;
+  }
 
   // OWL Time-Matched RVOL strip
   const rv = Number(q.rvol || 0);
@@ -487,41 +1241,63 @@ function renderWatchlist() {
   });
 
   const body = el('wlBody');
-  body.innerHTML = rows.map((r) => {
-    const cls = r.pct_chg >= 0 ? 'wl-up' : 'wl-dn';
-    const volStr = r.volume >= 1e6 ? `${(r.volume / 1e6).toFixed(1)}M` : (r.volume >= 1e3 ? `${(r.volume / 1e3).toFixed(0)}k` : `${Math.round(r.volume)}`);
-    const pxHtml = r.last > 0
-      ? `${r.last.toFixed(2)}`
-      : (r.mid > 0 ? `<span class="wl-mid" title="Mid quote (no last print yet)">${r.mid.toFixed(2)}</span>` : '—');
-    const rvolTip = r.rvol > 0 ? ` title="RVOL ${r.rvol.toFixed(2)}×"` : '';
-    return `
-      <div class="wl-row ${r.sym === activeSymbol ? 'active' : ''}" data-sym="${r.sym}"${rvolTip}>
-        <span class="wl-sym">${r.sym}</span>
-        <span style="text-align:right">${pxHtml}</span>
-        <span class="${cls}" style="text-align:right">${r.pct_chg >= 0 ? '+' : ''}${r.pct_chg.toFixed(2)}%</span>
-        <span style="text-align:right;color:var(--text-muted)">${r.volume > 0 ? volStr : '—'}</span>
-        <button type="button" class="wl-rm" data-rm="${r.sym}" title="${meta.editable ? 'Remove' : 'Create custom list to edit'}" ${meta.editable ? '' : 'style="visibility:hidden"'}>×</button>
+  const renderKey = `${activeWatchlist}|${meta.editable ? 1 : 0}|${rows.map((r) => r.sym).join(',')}`;
+  if (renderKey !== lastWlRenderKey) {
+    lastWlRenderKey = renderKey;
+    body.innerHTML = rows.map((r) => `
+      <div class="wl-row" data-sym="${r.sym}">
+        <span class="wl-sym"><span>${r.sym}</span><span class="wl-pos-badge hidden" data-f="pos"></span></span>
+        <span style="text-align:right" data-f="px">—</span>
+        <span style="text-align:right" data-f="pct">+0.00%</span>
+        <span style="text-align:right;color:var(--text-muted)" data-f="vol">—</span>
+        <button type="button" class="wl-rm" data-rm="${r.sym}" title="${meta.editable ? 'Remove' : 'Read-only list'}" ${meta.editable ? '' : 'style="visibility:hidden"'}>×</button>
       </div>
-    `;
-  }).join('');
-  body.querySelectorAll('.wl-row').forEach((node) => {
-    node.addEventListener('click', (e) => {
-      if (e.target.dataset && e.target.dataset.rm) return;
-      loadSymbol(node.dataset.sym);
-    });
-  });
-  body.querySelectorAll('.wl-rm').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const res = await apiPost('/api/watchlist/edit', { action: 'remove', name: activeWatchlist, symbol: btn.dataset.rm });
-      if (res) hydrateState(res);
-    });
-  });
+    `).join('');
+  }
+
+  // Patch live quote cells in-place so clicks are NEVER swallowed by innerHTML rebuilds
+  const rowNodes = body.children;
+  for (let i = 0; i < rows.length && i < rowNodes.length; i++) {
+    const r = rows[i];
+    const node = rowNodes[i];
+    node.classList.toggle('active', r.sym === activeSymbol);
+    node.classList.toggle('loading', Boolean(pendingSwitchSym && r.sym === pendingSwitchSym));
+    node.title = r.rvol > 0 ? `RVOL ${r.rvol.toFixed(2)}×` : '';
+
+    const pxEl = node.querySelector('[data-f="px"]');
+    if (pxEl) {
+      if (r.last > 0) pxEl.textContent = r.last.toFixed(2);
+      else if (r.mid > 0) pxEl.innerHTML = `<span class="wl-mid" title="Mid quote (no last print yet)">${r.mid.toFixed(2)}</span>`;
+      else pxEl.textContent = '—';
+    }
+    const pctEl = node.querySelector('[data-f="pct"]');
+    if (pctEl) {
+      pctEl.className = r.pct_chg >= 0 ? 'wl-up' : 'wl-dn';
+      pctEl.textContent = `${r.pct_chg >= 0 ? '+' : ''}${r.pct_chg.toFixed(2)}%`;
+    }
+    const volEl = node.querySelector('[data-f="vol"]');
+    if (volEl) {
+      const volStr = r.volume >= 1e6 ? `${(r.volume / 1e6).toFixed(1)}M` : (r.volume >= 1e3 ? `${(r.volume / 1e3).toFixed(0)}k` : `${Math.round(r.volume)}`);
+      volEl.textContent = r.volume > 0 ? volStr : '—';
+    }
+    const posBadge = node.querySelector('[data-f="pos"]');
+    if (posBadge) {
+      const p = positionsMap.get(r.sym);
+      const q = p ? Number(p.qty || 0) : 0;
+      if (q !== 0) {
+        posBadge.textContent = `${q > 0 ? '+' : ''}${q}`;
+        posBadge.className = `wl-pos-badge${q < 0 ? ' short' : ''}`;
+      } else {
+        posBadge.className = 'wl-pos-badge hidden';
+      }
+    }
+  }
 }
 
 function syncOrders() {
-  const activeStatuses = ['PreSubmitted', 'Submitted', 'PendingSubmit', 'ApiPending', 'ValidationError'];
-  const arr = [...ordersMap.values()].filter((o) => o.symbol === activeSymbol && activeStatuses.includes(o.status));
+  const arr = [...ordersMap.values()].filter((o) => o.symbol === activeSymbol && ACTIVE_ORDER_STATUSES.includes(o.status));
   chart.orders = arr;
+  syncUndoBtn();
   const pos = positionsMap.get(activeSymbol) || { qty: 0 };
   const exitSide = pos.qty > 0 ? 'SELL' : (pos.qty < 0 ? 'BUY' : null);
   const slExitQty = arr.filter((o) => (o.order_type === 'STP' || o.order_type === 'STP LMT') && (!exitSide || o.action === exitSide) && o.role !== 'ENTRY').reduce((s, o) => s + Number(o.qty || 0), 0);
@@ -544,28 +1320,109 @@ function syncOrders() {
     return;
   }
   list.innerHTML = arr.map((o) => {
-    const px = o.order_type === 'STP' ? o.stop_price : o.limit_price;
+    const px = o.order_type === 'STP' ? o.stop_price : (o.limit_price || o.stop_price);
+    const choices = orderTypeChoicesForRole(o.role);
+    const optsHtml = choices.map((t) => {
+      const lbl = t === 'MKT' ? (o.action === 'BUY' ? 'Lift' : 'Hit') : t;
+      return `<option value="${t}"${t === o.order_type ? ' selected' : ''}>${lbl}</option>`;
+    }).join('');
+    const pnlInfo = computeOrderRowPnl(o, arr);
+    const pnlCol = pnlInfo ? (pnlInfo.pnl > 0.005 ? '#4ade80' : (pnlInfo.pnl < -0.005 ? '#f87171' : '#cbd5e1')) : '#64748b';
+    const pnlHtml = pnlInfo
+      ? `<span style="color:${pnlCol};font-weight:700;text-align:right" title="Projected P/L at this order price">${pnlInfo.text}</span>`
+      : `<span style="color:#64748b;text-align:right">—</span>`;
+    const cid = Number(o.client_id || 0);
+    const srcTag = cid === 301 ? ' · BM' : (cid === 0 && o.broker === 'IBKR' ? ' · TWS' : (cid && cid !== 321 ? ` · C${cid}` : ''));
     return `
-      <div class="order-item">
-        <span style="color:#94a3b8">${o.role}</span>
+      <div class="order-item" title="Order #${o.order_id} (${o.broker || 'SIM'}${srcTag})">
+        <span style="color:#94a3b8">${o.role}${srcTag ? `<small style="color:#38bdf8">${srcTag.replace(' · ', ' ')}</small>` : ''}</span>
         <span class="${o.action === 'BUY' ? 'wl-up' : 'wl-dn'}" style="font-weight:700">${o.action}</span>
         <span>${o.qty}</span>
-        <span>${o.order_type}</span>
+        <select class="order-type-sel" data-oid="${o.order_id}" data-cid-owner="${cid}" data-prev="${o.order_type}" data-act="${o.action}" aria-label="Order type for #${o.order_id}" title="Change order type">${optsHtml}</select>
         <span>${px != null ? Number(px).toFixed(d) : 'MKT'}</span>
-        <button type="button" data-cid="${o.order_id}" style="padding:0 4px;font-size:10px;">×</button>
+        ${pnlHtml}
+        <button type="button" data-cid="${o.order_id}" data-cid-owner="${cid}" style="padding:0 4px;font-size:10px;">×</button>
       </div>
     `;
   }).join('');
+  list.querySelectorAll('select.order-type-sel').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const oid = Number(sel.dataset.oid);
+      const curOrd = ordersMap.get(oid);
+      const prevSnap = curOrd ? snapshotOrderForUndo(curOrd) : null;
+      const ownerCid = sel.dataset.cidOwner !== undefined && sel.dataset.cidOwner !== '' ? Number(sel.dataset.cidOwner) : undefined;
+      const prevType = sel.dataset.prev;
+      const nextType = sel.value;
+      if (nextType === prevType) return;
+      const res = await apiPost('/api/order/modify-batch', {
+        modifications: [{ order_id: oid, symbol: activeSymbol, new_order_type: nextType, client_id: ownerCid }],
+      });
+      if (res && res.orders && res.orders.length) {
+        for (const o of res.orders) ordersMap.set(o.order_id, o);
+        if (prevSnap) pushOrderUndo(activeSymbol, `#${oid} type → ${prevType}`, [prevSnap]);
+        syncOrders();
+        showToast(
+          `Order #${oid} type → ${formatOrderTypeTag(nextType, sel.dataset.act)}`,
+          'ok',
+          null,
+          prevSnap ? { label: 'Undo', onClick: undoLastOrderMove } : null,
+        );
+      } else {
+        sel.value = prevType;
+      }
+    });
+  });
   list.querySelectorAll('button').forEach((b) => {
     b.addEventListener('click', async () => {
-      const res = await apiPost('/api/order/cancel', { order_id: Number(b.dataset.cid) });
+      const ownerCid = b.dataset.cidOwner !== undefined && b.dataset.cidOwner !== '' ? Number(b.dataset.cidOwner) : undefined;
+      const res = await apiPost('/api/order/cancel', { order_id: Number(b.dataset.cid), client_id: ownerCid });
       if (res) showToast(`Cancelled #${b.dataset.cid}`, 'ok');
     });
   });
 }
 
+function renderOpenPositionsStrip() {
+  const strip = el('openPositionsStrip');
+  if (!strip) return;
+  const open = [...positionsMap.values()].filter((p) => Number(p.qty || 0) !== 0);
+  if (!open.length) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+  open.sort((a, b) => String(a.symbol).localeCompare(String(b.symbol)));
+  strip.classList.remove('hidden');
+  strip.innerHTML = open.map((p) => {
+    const q = Number(p.qty || 0);
+    const upnl = Number(p.unrealized_pnl || 0);
+    return `<button type="button" class="open-pos-pill${q < 0 ? ' short' : ''}${p.symbol === activeSymbol ? ' active' : ''}" data-pos-sym="${p.symbol}" title="Switch chart to ${p.symbol}">${p.symbol} ${q > 0 ? '+' : ''}${q} ${fmtSignedUsd(upnl)}</button>`;
+  }).join('');
+}
+
+function syncCustomScaleLabel() {
+  const inp = el('customScalePctInput');
+  const btn = el('scaleCustomBtn');
+  if (!inp || !btn) return;
+  const pct = Number(inp.value) || 0;
+  btn.textContent = pct > 0 && pct <= 100 ? `Close ${pct}%` : 'Close %';
+  const pos = positionsMap.get(activeSymbol);
+  if (pos && Number(pos.qty || 0) !== 0 && pct > 0 && pct <= 100) {
+    const absQ = Math.abs(Math.round(Number(pos.qty)));
+    const sq = pct >= 100 ? absQ : Math.min(absQ, Math.max(1, Math.round(absQ * (pct / 100))));
+    btn.title = `Close ${pct}% (${sq} of ${absQ} ${activeSymbol})`;
+  } else {
+    btn.title = 'Close custom % of position';
+  }
+}
+
 function syncPosition() {
   const pos = positionsMap.get(activeSymbol) || { qty: 0, avg_cost: 0, unrealized_pnl: 0, realized_pnl: 0 };
+  const q = quotesMap.get(activeSymbol) || {};
+  const liveMark = Number(q.last || 0) || ((q.bid > 0 && q.ask > 0) ? 0.5 * (q.bid + q.ask) : 0);
+  if (pos.qty !== 0 && pos.avg_cost > 0 && liveMark > 0) {
+    pos.market_price = liveMark;
+    pos.unrealized_pnl = (liveMark - Number(pos.avg_cost)) * Number(pos.qty) * Number(currentSpec.multiplier || 1.0);
+  }
   chart.position = pos;
   const d = currentSpec.price_decimals ?? 2;
   el('posText').textContent = pos.qty === 0
@@ -574,7 +1431,24 @@ function syncPosition() {
   el('posText').style.color = pos.qty > 0 ? '#4ade80' : (pos.qty < 0 ? '#f87171' : '#e2e8f0');
   const u = Number(pos.unrealized_pnl || 0);
   const r = Number(pos.realized_pnl || 0);
-  el('pnlText').textContent = `uPnL: ${u >= 0 ? '+' : ''}$${u.toFixed(2)} | rPnL: ${r >= 0 ? '+' : ''}$${r.toFixed(2)}`;
+  // Auto-arm Morales Max-1 Re-Entry if an open long equity closes at a Day-0 loss
+  const prevPos = lastPosStateBySym.get(activeSymbol);
+  if (prevPos && prevPos.qty > 0 && pos.qty === 0 && !currentSpec.is_future && r < prevPos.rpnl - 0.01) {
+    if (!getReentryState(activeSymbol)) {
+      const sl = getEffectiveSessionLow() || Number(prevPos.avg_cost || 0);
+      setReentryState(activeSymbol, { armed: true, price: sl });
+      showToast(`Stopped out on ${activeSymbol} — Max-1 Re-Entry ARMED (watch 5m MACD 620+)`, 'warn');
+      renderPineOverlays(currentPinePayload);
+    }
+  }
+  lastPosStateBySym.set(activeSymbol, { qty: Number(pos.qty || 0), rpnl: r, avg_cost: Number(pos.avg_cost || 0) });
+  const uCol = u > 0.005 ? '#4ade80' : (u < -0.005 ? '#f87171' : '#e2e8f0');
+  el('pnlText').innerHTML = `Open P&L: <span style="color:${uCol};font-weight:700">${fmtSignedUsd(u)}</span> | rPnL: ${fmtSignedUsd(r)}`;
+  const shBanner = el('shortHoldBanner');
+  if (shBanner) shBanner.classList.toggle('hidden', !(!currentSpec.is_future && Number(pos.qty || 0) < 0));
+  renderOpenPositionsStrip();
+  syncCustomScaleLabel();
+  syncOrders();
 }
 
 function updateHealth(h) {
@@ -605,6 +1479,12 @@ function updateHealth(h) {
     el('dlgOvernightRouteChk').checked = Boolean(riskConfig.equity_overnight_routing);
     el('overrideFarChk').checked = Boolean(riskConfig.override_fat_finger);
     el('tifSelect').value = riskConfig.default_tif || 'DAY';
+    if (el('adaptiveSelect') && document.activeElement !== el('adaptiveSelect')) {
+      el('adaptiveSelect').value = riskConfig.adaptive_mode || 'Off';
+    }
+    if (el('maxPosCapChk')) el('maxPosCapChk').checked = Boolean(riskConfig.max_pos_cap_enabled !== false);
+    if (el('maxPosPctInput') && document.activeElement !== el('maxPosPctInput')) el('maxPosPctInput').value = riskConfig.max_pos_pct ?? 25;
+    if (el('acctEqInput') && document.activeElement !== el('acctEqInput')) el('acctEqInput').value = riskConfig.account_equity_usd ?? 100000;
   }
   const ibe = h.ibkr_exec || {};
   const lines = [
@@ -646,12 +1526,39 @@ function hydrateChartPayload(payload) {
   const isFut = Boolean(currentSpec.is_future);
   if (lastAssetIsFuture !== isFut) {
     lastAssetIsFuture = isFut;
-    el('stopTicksInput').value = String(isFut ? (riskConfig.default_stop_ticks || 12) : (riskConfig.default_equity_stop_ticks || 100));
-    el('offsetInput').value = isFut ? String(currentSpec.min_tick) : '0.05';
+    stopDefaultsByMode.usd = isFut ? Math.max(3.0, (currentSpec.min_tick || 0.25) * 12) : 1.0;
+    if (isFut) {
+      el('offsetInput').value = String(currentSpec.min_tick);
+      if (el('stopModeSelect')) {
+        el('stopModeSelect').value = 'atr';
+        el('stopValInput').value = String(stopDefaultsByMode.atr ?? 1.0);
+      }
+    } else {
+      el('offsetInput').value = '0.05';
+      if (el('stopModeSelect') && !userPickedEquityStopMode) {
+        el('stopModeSelect').value = 'uc_low';
+        el('stopValInput').value = String(stopDefaultsByMode.uc_low ?? 0.2);
+      }
+    }
+    if (el('stopModeSelect') && el('stopModeSelect').value === 'usd') {
+      el('stopValInput').value = String(stopDefaultsByMode.usd);
+    }
   }
+  currentMorales = payload.morales || null;
+  if (el('moralesChk')) el('moralesChk').checked = showMoralesOverlay;
+  if (chart && typeof chart.setOverlayFlags === 'function') {
+    chart.setOverlayFlags({ moralesLevels: showMoralesOverlay && !isFut });
+  }
+  const adpScope = el('adaptiveScopeHint');
+  if (adpScope) {
+    adpScope.textContent = isFut ? 'Bypassed on Fut' : 'US SMART Eq';
+    adpScope.classList.toggle('bypass', isFut);
+  }
+  renderAutoTrailUi();
   if (payload.indicator_config) {
     indConfig = payload.indicator_config;
     const showBa = indConfig.show_bid_ask !== false;
+    const pf = getPineFlags();
     el('vwapChk').checked = Boolean(indConfig.show_vwap);
     el('lvlChk').checked = Boolean(indConfig.show_levels);
     if (el('bidAskChk')) el('bidAskChk').checked = showBa;
@@ -659,12 +1566,27 @@ function hydrateChartPayload(payload) {
     if (el('indLvlChk')) el('indLvlChk').checked = Boolean(indConfig.show_levels);
     if (el('indBidAskChk')) el('indBidAskChk').checked = showBa;
     if (el('indOwlVolChk')) el('indOwlVolChk').checked = Boolean(indConfig.show_owl_volume);
+    if (el('indHidePastLblChk')) el('indHidePastLblChk').checked = indConfig.hide_past_labels !== false;
+    if (el('indPine620Chk')) el('indPine620Chk').checked = pf.morales_620;
+    if (el('indPineBbChk')) el('indPineBbChk').checked = pf.bb_ss;
+    if (el('indPineUcChk')) el('indPineUcChk').checked = pf.uc_ma_gap;
+    if (el('indPineInfoChk')) el('indPineInfoChk').checked = pf.ticker_info;
   }
-  if (payload.avwaps) symAvwaps = payload.avwaps;
+  symAvwaps = Array.isArray(payload.avwaps) ? payload.avwaps : [];
   chart.setData(payload);
+  if (Array.isArray(payload.bars) && payload.bars.length) {
+    renderHudOhlc(payload.bars[payload.bars.length - 1]);
+  }
+  currentTfAtr14 = (payload.tf_atr14 != null && Number(payload.tf_atr14) > 0)
+    ? Number(payload.tf_atr14)
+    : computeClientAtr14(payload.bars, 14);
+  renderStopDistHint();
+  renderPineOverlays(payload.pine || {});
+  syncMacdUiAndChart();
   const qNow = quotesMap.get(activeSymbol);
   if (qNow) chart.updateQuoteLines(Number(qNow.bid || 0), Number(qNow.ask || 0));
   renderHudLegend();
+  if (indicatorsDialog && indicatorsDialog.open) renderIndicatorsDialog();
   renderMontageQuote();
   if (payload.orders) {
     ordersMap.clear();
@@ -676,6 +1598,7 @@ function hydrateChartPayload(payload) {
     for (const p of payload.positions) positionsMap.set(p.symbol, p);
     syncPosition();
   }
+  renderAutoTrailUi();
   if (payload.health) updateHealth(payload.health);
   renderWatchlist();
 }
@@ -697,6 +1620,11 @@ function hydrateState(st) {
     });
   } else if (st.health) {
     updateHealth(st.health);
+  }
+  if (st.auto_trails) autoTrails = st.auto_trails;
+  if (typeof st.session_stopouts === 'number') {
+    sessionStopouts = st.session_stopouts;
+    renderCanaryBanner();
   }
   if (st.alerts) {
     alertRules = st.alerts.rules || alertRules;
@@ -782,14 +1710,21 @@ function renderStreamDialog() {
 }
 
 async function loadSymbol(sym, tf = activeTf) {
+  const cleanSym = String(sym || '').trim().toUpperCase();
+  if (!cleanSym) return;
   const mySeq = ++loadSeq;
+  pendingSwitchSym = cleanSym;
+  renderWatchlist();
   clearPreview();
   const ovn = el('overnightChk').checked;
-  const data = await apiGet(`/api/bars?symbol=${encodeURIComponent(sym)}&tf=${encodeURIComponent(tf)}&use_overnight=${ovn}`);
+  const data = await apiGet(`/api/bars?symbol=${encodeURIComponent(cleanSym)}&tf=${encodeURIComponent(tf)}&use_overnight=${ovn}`);
   if (mySeq !== loadSeq) return; // Discard stale response from earlier click
+  pendingSwitchSym = '';
   if (data) {
     if (data.quote) quotesMap.set(data.symbol, data.quote);
     hydrateChartPayload(data);
+  } else {
+    renderWatchlist();
   }
 }
 
@@ -821,6 +1756,7 @@ function renderAlertsUi() {
           <label style="display:flex;align-items:center;gap:6px;flex:1;min-width:0;cursor:pointer;">
             <input type="checkbox" data-toggle="${r.id}" ${r.enabled ? 'checked' : ''} />
             <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.name}</span>
+            <span class="pill" style="font-size:9px;color:#7dd3fc;">${r.tf || '1D'}</span>
             <span class="pill" style="font-size:9px;">${scopeLabel(r.scope)}</span>
             ${notStreaming ? `<button type="button" class="scope-warn" data-pin-wl="${listName}" title="Click to add '${listName}' to Live Stream Pool">⚠ not streaming</button>` : ''}
           </label>
@@ -866,6 +1802,7 @@ function renderAlertsUi() {
         <div class="alert-ev ${ev.severity || 'warn'}" data-sym="${ev.symbol}" data-wl="${ev.watchlist || ''}" title="Click to jump to ${ev.symbol}">
           <span style="color:var(--text-muted)">${ev.time_str || ''}</span>
           <strong style="min-width:46px;">${ev.symbol}</strong>
+          ${ev.tf ? `<span class="pill" style="font-size:8.5px;color:#7dd3fc;">${ev.tf}</span>` : ''}
           ${ev.watchlist ? `<span class="pill" style="font-size:8.5px;">${ev.watchlist}</span>` : ''}
           <span style="flex:1;">${ev.message}</span>
         </div>
@@ -912,6 +1849,10 @@ function connectWs() {
       }
       renderMontageQuote();
       renderWatchlist();
+    } else if (msg.type === 'chart_refresh' && msg.chart) {
+      if (msg.chart.symbol === activeSymbol && msg.chart.tf === activeTf) {
+        hydrateChartPayload(msg.chart);
+      }
     } else if (msg.type === 'health_update') {
       if (msg.stream_plan) streamPlan = msg.stream_plan;
       if (msg.health) updateHealth(msg.health);
@@ -926,6 +1867,14 @@ function connectWs() {
       renderAlertsUi();
       if (msg.alert.sound) playAlertChime();
       showToast(`🔔 ${msg.alert.message}`, msg.alert.severity || 'warn', () => loadSymbol(msg.alert.symbol));
+    } else if (msg.type === 'auto_trail_state') {
+      autoTrails = msg.auto_trails || {};
+      renderAutoTrailUi();
+      if (msg.message) showToast(msg.message, msg.severity || 'ok');
+    } else if (msg.type === 'session_stopouts') {
+      sessionStopouts = Number(msg.session_stopouts || 0);
+      renderCanaryBanner();
+      if (sessionStopouts >= 3) showToast(`⚠ ${sessionStopouts} stop-outs today — Chop / Top Risk, slow down!`, 'err');
     } else if (msg.type === 'orders_sync') {
       if (msg.symbol === activeSymbol) {
         ordersMap.clear();
@@ -979,7 +1928,7 @@ el('tfGroup').querySelectorAll('button').forEach((btn) => {
       if (qNow) chart.updateQuoteLines(Number(qNow.bid || 0), Number(qNow.ask || 0));
     }
     renderHudLegend();
-    await apiPost('/api/indicators/config', { show_vwap: showV, show_levels: showL, show_bid_ask: showBa });
+    await apiPost('/api/indicators/config', { symbol: activeSymbol, show_vwap: showV, show_levels: showL, show_bid_ask: showBa });
   });
 });
 el('avwapPickBtn').addEventListener('click', () => {
@@ -1055,7 +2004,8 @@ el('presetRow').querySelectorAll('button[data-risk]').forEach((btn) => {
   btn.addEventListener('click', () => {
     el('sizingModeSelect').value = 'risk';
     el('riskDollarsInput').value = btn.dataset.risk;
-    el('presetRow').querySelectorAll('button[data-risk]').forEach((b) => b.classList.toggle('btn-active', b === btn));
+    riskConfig.default_risk_dollars = Number(btn.dataset.risk) || 250;
+    syncPresetHighlight(btn.dataset.risk);
     if (preview) recalcPreview(preview);
     pushRisk();
   });
@@ -1066,6 +2016,7 @@ const pushRisk = () => apiPost('/api/risk/config', {
   default_risk_dollars: Number(el('riskDollarsInput').value) || 250,
   default_fixed_qty: Number(el('fixedQtyInput').value) || 100,
   default_tif: el('tifSelect').value || 'DAY',
+  adaptive_mode: (el('adaptiveSelect') && el('adaptiveSelect').value) || 'Off',
   allow_outside_rth: Boolean(el('dlgAllowOutsideRthChk').checked),
   equity_overnight_routing: Boolean(el('dlgOvernightRouteChk').checked),
   split_bracket: Boolean(el('splitBracketChk').checked),
@@ -1074,12 +2025,21 @@ const pushRisk = () => apiPost('/api/risk/config', {
   max_notional_usd: Number(el('maxNotionalInput').value) || 250000,
   fat_finger_equity_pct: Number(el('eqFfPctInput').value) || 5.0,
   fat_finger_ticks: Number(el('futFfTksInput').value) || 40,
+  max_pos_cap_enabled: el('maxPosCapChk') ? Boolean(el('maxPosCapChk').checked) : true,
+  max_pos_pct: Number((el('maxPosPctInput') && el('maxPosPctInput').value) || 25),
+  account_equity_usd: Number((el('acctEqInput') && el('acctEqInput').value) || 100000),
 });
 [
-  'sizingModeSelect', 'riskDollarsInput', 'fixedQtyInput', 'stopTicksInput', 'tifSelect',
+  'sizingModeSelect', 'riskDollarsInput', 'fixedQtyInput', 'tifSelect', 'adaptiveSelect',
   'splitBracketChk', 'autoBeChk', 'overrideFarChk', 'dlgAllowOutsideRthChk',
   'dlgOvernightRouteChk', 'maxNotionalInput', 'eqFfPctInput', 'futFfTksInput',
-].forEach((id) => el(id).addEventListener('change', () => {
+  'maxPosCapChk', 'maxPosPctInput', 'acctEqInput',
+].forEach((id) => el(id) && el(id).addEventListener('change', () => {
+  if (id === 'riskDollarsInput') {
+    const rv = Number(el('riskDollarsInput').value);
+    if (Number.isFinite(rv) && rv > 0) riskConfig.default_risk_dollars = rv;
+    syncPresetHighlight(rv);
+  }
   if (preview) {
     preview.attach_bracket = el('autoBracketChk').checked;
     preview.split = el('splitBracketChk').checked;
@@ -1087,11 +2047,45 @@ const pushRisk = () => apiPost('/api/risk/config', {
   }
   pushRisk();
 }));
-['riskDollarsInput', 'fixedQtyInput', 'maxNotionalInput'].forEach((id) => {
+el('riskDollarsInput').addEventListener('input', () => {
+  el('sizingModeSelect').value = 'risk';
+  const rv = Number(el('riskDollarsInput').value);
+  if (Number.isFinite(rv) && rv > 0) {
+    riskConfig.default_risk_dollars = rv;
+  }
+  syncPresetHighlight(rv);
+  if (preview) recalcPreview(preview);
+});
+['fixedQtyInput', 'maxNotionalInput'].forEach((id) => {
   el(id).addEventListener('input', () => {
     riskConfig.max_notional_usd = Number(el('maxNotionalInput').value) || riskConfig.max_notional_usd;
     if (preview) recalcPreview(preview);
   });
+});
+function applyStopModeToPreview() {
+  if (!preview || preview.stop_mode === 'custom') return;
+  const dist = computeStopDistance(preview.entry_price);
+  const { mode, val } = getStopParams();
+  preview.stop_mode = mode;
+  preview.stop_value = val;
+  preview.stop_price = preview.action === 'BUY' ? preview.entry_price - dist : preview.entry_price + dist;
+  preview.custom_tp1 = false;
+  preview.custom_tp2 = false;
+  recalcPreview(preview);
+}
+el('stopModeSelect').addEventListener('change', () => {
+  const mode = el('stopModeSelect').value;
+  if (!currentSpec.is_future) userPickedEquityStopMode = true;
+  el('stopValInput').value = String(stopDefaultsByMode[mode] ?? 1.0);
+  renderStopDistHint();
+  applyStopModeToPreview();
+});
+el('stopValInput').addEventListener('input', () => {
+  const mode = el('stopModeSelect').value;
+  const v = Number(el('stopValInput').value);
+  if (Number.isFinite(v) && v > 0) stopDefaultsByMode[mode] = v;
+  renderStopDistHint();
+  applyStopModeToPreview();
 });
 
 // DAS Execution Buttons
@@ -1100,26 +2094,69 @@ async function triggerDasEntry(action, mode) {
     openPreview(action, mode);
     return;
   }
+  await pushRisk();
   const entry = getRefEntry(action);
-  const stopTks = Number(el('stopTicksInput').value) || (currentSpec.is_future ? 12 : 100);
-  const mt = currentSpec.min_tick || 0.01;
-  const stopPx = action === 'BUY' ? entry - stopTks * mt : entry + stopTks * mt;
+  const stopDist = computeStopDistance(entry);
+  const { mode: stopMode, val: stopVal } = getStopParams();
+  const stopPx = action === 'BUY' ? entry - stopDist : entry + stopDist;
+  let reqQty = undefined;
+  let reqSplit = el('splitBracketChk').checked;
+  if (el('autoBracketChk').checked && el('sizingModeSelect').value === 'risk') {
+    const sz = computeDasSizing(entry, stopPx, reqSplit);
+    if (sz.overBudget) {
+      showToast(
+        `Blocked: 1 ${activeSymbol} costs $${sz.perUnit.toFixed(2)} > $${sz.riskBudget.toFixed(0)} risk budget`,
+        'err',
+      );
+      return;
+    }
+    reqQty = sz.qty;
+    reqSplit = sz.effectiveSplit;
+  }
   const res = await apiPost('/api/order/das-entry', {
     symbol: activeSymbol,
     action,
     entry_mode: mode,
+    entry_price: (mode === 'stp' || mode === 'stp_lmt' || mode === 'lmt') ? entry : null,
     offset: Number(el('offsetInput').value) || 0,
+    qty: reqQty,
     stop_price: el('autoBracketChk').checked ? stopPx : null,
+    stop_mode: el('autoBracketChk').checked ? stopMode : null,
+    stop_value: el('autoBracketChk').checked ? stopVal : null,
     attach_bracket: el('autoBracketChk').checked,
-    split_bracket: el('splitBracketChk').checked,
+    split_bracket: reqSplit,
     tif: el('tifSelect').value || 'DAY',
+    adaptive: (el('adaptiveSelect') && el('adaptiveSelect').value) || 'Off',
     override_fat_finger: Boolean(el('overrideFarChk').checked),
   });
   if (res) showToast(`${action} ${res.qty || ''} ${activeSymbol} sent`, 'ok');
 }
 
-el('buyAskBtn').addEventListener('click', () => triggerDasEntry('BUY', 'ask_plus'));
-el('sellBidBtn').addEventListener('click', () => triggerDasEntry('SELL', 'bid_minus'));
+el('buyAskBtn').addEventListener('click', () => {
+  const ot = (el('entryOrderTypeSelect') && el('entryOrderTypeSelect').value) || 'LMT';
+  triggerDasEntry('BUY', orderTypeToEntryMode(ot, 'ask_plus'));
+});
+el('sellBidBtn').addEventListener('click', () => {
+  const ot = (el('entryOrderTypeSelect') && el('entryOrderTypeSelect').value) || 'LMT';
+  triggerDasEntry('SELL', orderTypeToEntryMode(ot, 'bid_minus'));
+});
+if (el('entryOrderTypeSelect')) {
+  el('entryOrderTypeSelect').addEventListener('change', (e) => {
+    updateEntryButtonsForType();
+    if (preview) {
+      preview.order_type = e.target.value;
+      recalcPreview(preview);
+    }
+  });
+}
+if (el('prevOrderTypeSelect')) {
+  el('prevOrderTypeSelect').addEventListener('change', (e) => {
+    if (!preview) return;
+    preview.order_type = e.target.value;
+    recalcPreview(preview);
+  });
+}
+updateEntryButtonsForType();
 el('longPickBtn').addEventListener('click', () => {
   chart.pickingStopSide = chart.pickingStopSide === 'BUY' ? null : 'BUY';
   chart.setInteractiveMode(Boolean(chart.pickingStopSide));
@@ -1135,18 +2172,111 @@ el('shortPickBtn').addEventListener('click', () => {
 el('prevSendBtn').addEventListener('click', submitPreview);
 el('prevCancelBtn').addEventListener('click', clearPreview);
 
-async function runAction(action) {
-  const res = await apiPost('/api/order/action', { symbol: activeSymbol, action });
+function renderAutoTrailUi() {
+  const btn = el('autoTrailBtn');
+  if (!btn) return;
+  const cfg = autoTrails[activeSymbol];
+  if (cfg && cfg.enabled) {
+    btn.textContent = `⏹ Stop Trail (${cfg.tf})`;
+    btn.classList.add('btn-trail-on');
+    btn.title = `Auto-Trail ACTIVE on ${activeSymbol} (${cfg.tf}, buf ${cfg.buffer} ${cfg.buffer_unit}) — ${cfg.last_status || 'running'}. Click to STOP.`;
+  } else {
+    btn.textContent = '🔄 Auto-Trail: OFF';
+    btn.classList.remove('btn-trail-on');
+    btn.title = 'Automatically ratchet protective stops on each new candle close (never widens risk)';
+  }
+}
+
+async function runAction(action, extra = {}) {
+  const payload = { symbol: activeSymbol, action, ...extra };
+  const isStopAction = action === 'breakeven' || action === 'trail_prior_bar';
+  const prevSlSnaps = isStopAction
+    ? [...ordersMap.values()]
+        .filter((o) => o.symbol === activeSymbol && ACTIVE_ORDER_STATUSES.includes(o.status) && String(o.role || '').startsWith('SL'))
+        .map(snapshotOrderForUndo)
+    : [];
+  if (action === 'trail_prior_bar') {
+    payload.buffer = Number(el('trailBufInput').value) || 0;
+    payload.buffer_unit = el('trailBufUnit').value || '$';
+  }
+  const res = await apiPost('/api/order/action', payload);
   if (res) {
-    showToast(`${action.toUpperCase()} ok`, 'ok');
+    if (isStopAction && prevSlSnaps.length) {
+      const movedCount = Number(res.moved || 0) || (Array.isArray(res.orders) ? res.orders.length : 0);
+      if (movedCount > 0) {
+        const tag = action === 'breakeven' ? 'BE' : 'Trail';
+        const roles = prevSlSnaps.map((s) => s.role).join('+');
+        pushOrderUndo(activeSymbol, `${roles} before ${tag}`, prevSlSnaps);
+        const extraTxt = (action === 'trail_prior_bar' && res.stop_price != null) ? ` → ${res.stop_price}` : '';
+        showToast(`${action.toUpperCase()} ok${extraTxt}`, 'ok', null, { label: 'Undo', onClick: undoLastOrderMove });
+        return;
+      }
+    }
+    if (action.startsWith('scale_') && res.qty != null) {
+      showToast(`Closed ${res.pct}% (${res.qty} ${activeSymbol}, ${res.remaining_qty} left)`, 'ok');
+    } else {
+      const extraTxt = (action === 'trail_prior_bar' && res.stop_price != null) ? ` → ${res.stop_price}` : '';
+      showToast(`${action.toUpperCase()} ok${extraTxt}`, 'ok');
+    }
     if (action === 'flatten') clearPreview();
   }
 }
+el('autoTrailBtn').addEventListener('click', async () => {
+  const cur = autoTrails[activeSymbol];
+  const turningOn = !(cur && cur.enabled);
+  const res = await apiPost('/api/order/auto-trail', {
+    symbol: activeSymbol,
+    enabled: turningOn,
+    tf: activeTf,
+    buffer: Number(el('trailBufInput').value) || 0,
+    buffer_unit: el('trailBufUnit').value || '$',
+  });
+  if (res && res.auto_trails) {
+    autoTrails = res.auto_trails;
+    renderAutoTrailUi();
+  }
+});
 el('scale25Btn').addEventListener('click', () => runAction('scale_25'));
 el('scale50Btn').addEventListener('click', () => runAction('scale_50'));
 el('scale75Btn').addEventListener('click', () => runAction('scale_75'));
+if (el('customScalePctInput')) {
+  el('customScalePctInput').addEventListener('input', syncCustomScaleLabel);
+}
+if (el('scaleCustomBtn')) {
+  el('scaleCustomBtn').addEventListener('click', () => {
+    const pct = Number(el('customScalePctInput') && el('customScalePctInput').value);
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      showToast('Enter a close percent between 1 and 100.', 'err');
+      return;
+    }
+    runAction('scale_pct', { pct });
+  });
+}
+if (el('wlBody')) {
+  el('wlBody').addEventListener('click', async (e) => {
+    const rmBtn = e.target.closest('button[data-rm]');
+    if (rmBtn) {
+      e.stopPropagation();
+      const res = await apiPost('/api/watchlist/edit', { action: 'remove', name: activeWatchlist, symbol: rmBtn.dataset.rm });
+      if (res) hydrateState(res);
+      return;
+    }
+    const row = e.target.closest('.wl-row[data-sym]');
+    if (row && row.dataset.sym) {
+      loadSymbol(row.dataset.sym);
+    }
+  });
+}
+if (el('openPositionsStrip')) {
+  el('openPositionsStrip').addEventListener('click', (e) => {
+    const pill = e.target.closest('button[data-pos-sym]');
+    if (pill && pill.dataset.posSym) loadSymbol(pill.dataset.posSym);
+  });
+}
+syncCustomScaleLabel();
 el('beBtn').addEventListener('click', () => runAction('breakeven'));
 el('trailBarBtn').addEventListener('click', () => runAction('trail_prior_bar'));
+if (el('undoOrderBtn')) el('undoOrderBtn').addEventListener('click', undoLastOrderMove);
 el('cancelAllBtn').addEventListener('click', () => runAction('cancel_all'));
 el('flattenBtn').addEventListener('click', () => runAction('flatten'));
 
@@ -1159,11 +2289,23 @@ const indicatorsDialog = el('indicatorsDialog');
 
 function renderIndicatorsDialog() {
   if (!el('maConfigList')) return;
+  if (el('indSymTitle')) el('indSymTitle').textContent = activeSymbol;
+  if (el('indScopeBadge')) {
+    el('indScopeBadge').textContent = indConfig.is_custom ? 'Custom' : 'Default';
+    el('indScopeBadge').className = `pill ${indConfig.is_custom ? 'ok' : ''}`;
+  }
   el('avwapSymLbl').textContent = activeSymbol;
   el('indVwapChk').checked = Boolean(indConfig.show_vwap);
   el('indLvlChk').checked = Boolean(indConfig.show_levels);
   if (el('indBidAskChk')) el('indBidAskChk').checked = indConfig.show_bid_ask !== false;
   el('indOwlVolChk').checked = Boolean(indConfig.show_owl_volume);
+  if (el('indHidePastLblChk')) el('indHidePastLblChk').checked = indConfig.hide_past_labels !== false;
+  const pf = getPineFlags();
+  if (el('indPine620Chk')) el('indPine620Chk').checked = pf.morales_620;
+  if (el('indPineBbChk')) el('indPineBbChk').checked = pf.bb_ss;
+  if (el('indPineUcChk')) el('indPineUcChk').checked = pf.uc_ma_gap;
+  if (el('indPineInfoChk')) el('indPineInfoChk').checked = pf.ticker_info;
+  syncMacdUiAndChart(false);
 
   const maBox = el('maConfigList');
   const mas = indConfig.ma_configs || [];
@@ -1180,11 +2322,19 @@ function renderIndicatorsDialog() {
 
   const pushMas = async () => {
     const res = await apiPost('/api/indicators/config', {
+      symbol: activeSymbol,
       ma_configs: indConfig.ma_configs,
       show_vwap: el('indVwapChk').checked,
       show_levels: el('indLvlChk').checked,
       show_bid_ask: el('indBidAskChk').checked,
       show_owl_volume: el('indOwlVolChk').checked,
+      hide_past_labels: el('indHidePastLblChk') ? el('indHidePastLblChk').checked : true,
+      pine_indicators: {
+        morales_620: Boolean(el('indPine620Chk') && el('indPine620Chk').checked),
+        bb_ss: Boolean(el('indPineBbChk') && el('indPineBbChk').checked),
+        uc_ma_gap: Boolean(el('indPineUcChk') && el('indPineUcChk').checked),
+        ticker_info: Boolean(el('indPineInfoChk') && el('indPineInfoChk').checked),
+      },
     });
     if (res && res.chart) {
       hydrateChartPayload(res.chart);
@@ -1221,37 +2371,81 @@ function renderIndicatorsDialog() {
 }
 
 el('indicatorsBtn').addEventListener('click', async () => {
-  const res = await apiGet('/api/indicators/config');
+  const res = await apiGet(`/api/indicators/config?symbol=${encodeURIComponent(activeSymbol)}`);
   if (res) {
     if (res.config) indConfig = res.config;
-    if (res.avwaps) symAvwaps = res.avwaps;
+    symAvwaps = Array.isArray(res.avwaps) ? res.avwaps : [];
   }
   renderIndicatorsDialog();
   indicatorsDialog.showModal();
 });
-['indVwapChk', 'indLvlChk', 'indBidAskChk', 'indOwlVolChk'].forEach((id) => {
-  el(id).addEventListener('change', async () => {
+['indVwapChk', 'indLvlChk', 'indBidAskChk', 'indOwlVolChk', 'indHidePastLblChk', 'indPine620Chk', 'indPineBbChk', 'indPineUcChk', 'indPineInfoChk'].forEach((id) => {
+  const node = el(id);
+  if (!node) return;
+  node.addEventListener('change', async () => {
     const showBa = el('indBidAskChk').checked;
     if (el('bidAskChk')) el('bidAskChk').checked = showBa;
     const res = await apiPost('/api/indicators/config', {
+      symbol: activeSymbol,
       show_vwap: el('indVwapChk').checked,
       show_levels: el('indLvlChk').checked,
       show_bid_ask: showBa,
       show_owl_volume: el('indOwlVolChk').checked,
+      hide_past_labels: el('indHidePastLblChk') ? el('indHidePastLblChk').checked : true,
+      pine_indicators: {
+        morales_620: Boolean(el('indPine620Chk') && el('indPine620Chk').checked),
+        bb_ss: Boolean(el('indPineBbChk') && el('indPineBbChk').checked),
+        uc_ma_gap: Boolean(el('indPineUcChk') && el('indPineUcChk').checked),
+        ticker_info: Boolean(el('indPineInfoChk') && el('indPineInfoChk').checked),
+      },
     });
-    if (res && res.chart) hydrateChartPayload(res.chart);
+    if (res && res.chart) {
+      hydrateChartPayload(res.chart);
+      renderIndicatorsDialog();
+    }
   });
 });
+if (el('moralesChk')) {
+  el('moralesChk').checked = showMoralesOverlay;
+  el('moralesChk').addEventListener('change', () => {
+    showMoralesOverlay = Boolean(el('moralesChk').checked);
+    try { localStorage.setItem('lc_show_morales', showMoralesOverlay ? '1' : '0'); } catch { /* ignore */ }
+    if (chart && typeof chart.setOverlayFlags === 'function') {
+      chart.setOverlayFlags({ moralesLevels: showMoralesOverlay && !currentSpec.is_future });
+    }
+    renderPineOverlays(currentPinePayload);
+  });
+}
+if (el('indSaveDefaultBtn')) {
+  el('indSaveDefaultBtn').addEventListener('click', async () => {
+    const res = await apiPost('/api/indicators/config', { symbol: activeSymbol, apply_as_default: true });
+    if (res && res.chart) {
+      hydrateChartPayload(res.chart);
+      renderIndicatorsDialog();
+      showToast(`Saved ${activeSymbol}'s indicators as Default template`, 'ok');
+    }
+  });
+}
+if (el('indResetSymBtn')) {
+  el('indResetSymBtn').addEventListener('click', async () => {
+    const res = await apiPost('/api/indicators/reset', { symbol: activeSymbol });
+    if (res && res.chart) {
+      hydrateChartPayload(res.chart);
+      renderIndicatorsDialog();
+      showToast(`Reset ${activeSymbol} to Default indicator template`, 'ok');
+    }
+  });
+}
 el('maAddBtn').addEventListener('click', async () => {
   const type = el('maAddType').value;
   const period = Math.max(2, Math.min(500, Number(el('maAddPeriod').value) || 10));
   const color = el('maAddColor').value || '#f472b6';
   const next = [...(indConfig.ma_configs || []), { id: `${type}_${period}_${Date.now().toString(36).slice(-3)}`, type, period, color, enabled: true }];
-  const res = await apiPost('/api/indicators/config', { ma_configs: next });
+  const res = await apiPost('/api/indicators/config', { symbol: activeSymbol, ma_configs: next });
   if (res && res.chart) {
     hydrateChartPayload(res.chart);
     renderIndicatorsDialog();
-    showToast(`Added ${type.toUpperCase()} ${period}`, 'ok');
+    showToast(`Added ${type.toUpperCase()} ${period} on ${activeSymbol}`, 'ok');
   }
 });
 el('avwapPickModalBtn').addEventListener('click', () => {
@@ -1312,15 +2506,48 @@ el('alertsBtn').addEventListener('click', async () => {
   renderAlertsUi();
   alertsDialog.showModal();
 });
+const ALERT_TF_CONFIGURABLE = new Set([
+  'pullback_below_ma', 'reclaim_above_ma', 'pullback_below_ema', 'reclaim_above_ema',
+  'pine_620_macd_bull', 'pine_620_macd_bear', 'pine_620_ema_bull', 'pine_620_ema_bear',
+  'pine_bb_fire',
+  'morales_uc_620_macd', 'morales_uc_620_vwap', 'morales_uc_620_stretch',
+  'morales_dtss_short', 'morales_ma_res_short', 'morales_bgu_flip_short', 'morales_century_short',
+]);
+function defaultAlertTf(cond) {
+  if (cond === 'luk_intraminute_15m_hi' || cond === 'luk_intraminute_15m_lo') return '15m';
+  if (cond === 'luk_intraminute_5m_hi' || cond === 'luk_intraminute_5m_lo') return '5m';
+  if (cond.startsWith('pine_620_') || cond.startsWith('morales_') || cond === 'pine_bb_fire') return '5m';
+  if (cond === 'pine_bb_superstack_os' || cond === 'pine_bb_superstack_ob') return 'MTF';
+  if (['cross_above_vwap', 'cross_below_vwap', 'cross_above_avwap', 'cross_below_avwap'].includes(cond)) return 'Session';
+  if (['price_above', 'price_below', 'pct_move_above', 'pct_move_below'].includes(cond)) return 'Tick';
+  return '1D';
+}
 const toggleAlertMaWrap = () => {
   const cond = el('alertCondSelect').value;
-  el('alertMaWrap').style.display = (cond.includes('ma') || cond.includes('ema')) ? 'flex' : 'none';
+  const isCustomMa = ['pullback_below_ma', 'reclaim_above_ma', 'pullback_below_ema', 'reclaim_above_ema'].includes(cond);
+  el('alertMaWrap').style.display = isCustomMa ? 'flex' : 'none';
+  if (cond === 'pine_ud_ratio_above') el('alertThrInput').value = '1.2';
+  else if (cond === 'pine_dist_50sma_below') el('alertThrInput').value = '1.0';
+  const tfSel = el('alertTfSelect');
+  if (tfSel) {
+    const canPick = ALERT_TF_CONFIGURABLE.has(cond);
+    tfSel.disabled = !canPick;
+    tfSel.value = defaultAlertTf(cond);
+    // Only allow chart bar TFs when configurable
+    [...tfSel.options].forEach((opt) => {
+      if (['MTF', 'Session', 'Tick'].includes(opt.value)) opt.disabled = canPick;
+    });
+    tfSel.title = canPick
+      ? 'Select the timeframe this alert evaluates on'
+      : `Fixed timeframe (${tfSel.value}) inherent to this alert condition`;
+  }
 };
 el('alertCondSelect').addEventListener('change', toggleAlertMaWrap);
 toggleAlertMaWrap();
 
 el('alertAddBtn').addEventListener('click', async () => {
   const cond = el('alertCondSelect').value;
+  const tfVal = el('alertTfSelect') ? el('alertTfSelect').value : defaultAlertTf(cond);
   const rawSel = el('alertScopeSelect').value;
   const scope = rawSel === '__ticker__'
     ? (el('alertTickerInput').value.trim().toUpperCase() || activeSymbol)
@@ -1328,11 +2555,12 @@ el('alertAddBtn').addEventListener('click', async () => {
   const maType = el('alertMaTypeSelect').value;
   const maLen = Math.max(2, Math.min(500, Number(el('alertMaLenInput').value) || 21));
   const thr = Number(el('alertThrInput').value) || 0;
-  const isMa = cond.includes('ma') || cond.includes('ema');
-  const name = el('alertNameInput').value.trim() || `${scopeLabel(scope)} · ${cond}${isMa ? ` ${maType.toUpperCase()}${maLen}` : (thr ? ` ${thr}` : '')}`;
+  const isMa = ['pullback_below_ma', 'reclaim_above_ma', 'pullback_below_ema', 'reclaim_above_ema'].includes(cond);
+  const name = el('alertNameInput').value.trim() || `${scopeLabel(scope)} · [${tfVal}] ${cond}${isMa ? ` ${maType.toUpperCase()}${maLen}` : (thr ? ` ${thr}` : '')}`;
   const res = await apiPost('/api/alerts/rule', {
     name,
     scope,
+    tf: tfVal,
     condition: cond,
     ma_type: maType,
     ma_len: maLen,
@@ -1405,6 +2633,7 @@ el('confirmArmLiveBtn').addEventListener('click', async () => {
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   if (connDialog.open || armDialog.open || alertsDialog.open || streamDialog.open || indicatorsDialog.open) return;
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undoLastOrderMove(); return; }
   if (e.key === 'Enter' && preview) { e.preventDefault(); submitPreview(); }
   else if (e.key === 'Escape' && chart.pickingAvwap) {
     chart.pickingAvwap = false;
@@ -1420,6 +2649,195 @@ window.addEventListener('keydown', (e) => {
   else if (e.key === 'h' || e.key === 'H') runAction('scale_50');
   else if (e.key === 't' || e.key === 'T') runAction('trail_prior_bar');
 });
+
+// --- Per-Ticker MACD Sub-Pane Preferences (auto-pairs 6,20,9 with 620 Setup) ---
+const MACD_PREFS_KEY = 'lc_macd_prefs_v1';
+let macdPrefsMap = (() => {
+  try { return JSON.parse(localStorage.getItem(MACD_PREFS_KEY) || '{}') || {}; } catch { return {}; }
+})();
+
+function saveMacdPrefs() {
+  try { localStorage.setItem(MACD_PREFS_KEY, JSON.stringify(macdPrefsMap)); } catch { /* ignore */ }
+}
+
+function getMacdPref(sym) {
+  const cur = macdPrefsMap[sym];
+  if (cur && typeof cur === 'object') {
+    return {
+      mode: cur.mode || 'auto',
+      fast: Number(cur.fast) || 12,
+      slow: Number(cur.slow) || 26,
+      signal: Number(cur.signal) || 9,
+    };
+  }
+  return { mode: 'auto', fast: 12, slow: 26, signal: 9 };
+}
+
+function resolveEffectiveMacd(sym) {
+  const pref = getMacdPref(sym);
+  const has620 = Boolean(getPineFlags().morales_620);
+  if (pref.mode === 'off') {
+    return { enabled: false, fast: pref.fast, slow: pref.slow, signal: pref.signal, tag: '' };
+  }
+  if (pref.mode === 'auto') {
+    return has620
+      ? { enabled: true, fast: 6, slow: 20, signal: 9, tag: '620' }
+      : { enabled: false, fast: 12, slow: 26, signal: 9, tag: '' };
+  }
+  const is620 = pref.fast === 6 && pref.slow === 20 && pref.signal === 9;
+  return { enabled: true, fast: pref.fast, slow: pref.slow, signal: pref.signal, tag: is620 ? '620' : '' };
+}
+
+function syncMacdUiAndChart(applyChart = true) {
+  const eff = resolveEffectiveMacd(activeSymbol);
+  if (el('macdChk')) el('macdChk').checked = eff.enabled;
+  if (el('indMacdChk')) el('indMacdChk').checked = eff.enabled;
+  if (el('indMacdFast')) el('indMacdFast').value = String(eff.fast);
+  if (el('indMacdSlow')) el('indMacdSlow').value = String(eff.slow);
+  if (el('indMacdSig')) el('indMacdSig').value = String(eff.signal);
+  if (applyChart) chart.setMacdConfig(eff);
+}
+
+chart.attachMacdPane({
+  wrap: el('macdPaneWrap'),
+  container: el('macdContainer'),
+  titleEl: el('macdTitle'),
+  valsEl: el('macdVals'),
+});
+
+const toggleMacdEnabled = (checked) => {
+  const prev = getMacdPref(activeSymbol);
+  if (checked) {
+    const use620Defaults = prev.mode === 'auto' && Boolean(getPineFlags().morales_620);
+    macdPrefsMap[activeSymbol] = {
+      mode: 'on',
+      fast: use620Defaults ? 6 : prev.fast,
+      slow: use620Defaults ? 20 : prev.slow,
+      signal: use620Defaults ? 9 : prev.signal,
+    };
+  } else {
+    macdPrefsMap[activeSymbol] = { ...prev, mode: 'off' };
+  }
+  saveMacdPrefs();
+  syncMacdUiAndChart(true);
+};
+
+if (el('macdChk')) el('macdChk').addEventListener('change', (e) => toggleMacdEnabled(e.target.checked));
+if (el('indMacdChk')) el('indMacdChk').addEventListener('change', (e) => toggleMacdEnabled(e.target.checked));
+
+const applyMacdParams = (fast, slow, signal) => {
+  const f = Math.max(2, Math.min(100, Math.round(Number(fast) || 12)));
+  const s = Math.max(f + 1, Math.min(200, Math.round(Number(slow) || 26)));
+  const g = Math.max(2, Math.min(100, Math.round(Number(signal) || 9)));
+  macdPrefsMap[activeSymbol] = { mode: 'on', fast: f, slow: s, signal: g };
+  saveMacdPrefs();
+  syncMacdUiAndChart(true);
+};
+['indMacdFast', 'indMacdSlow', 'indMacdSig'].forEach((id) => {
+  const node = el(id);
+  if (!node) return;
+  node.addEventListener('change', () => {
+    applyMacdParams(el('indMacdFast').value, el('indMacdSlow').value, el('indMacdSig').value);
+  });
+});
+if (el('macdPresetStdBtn')) el('macdPresetStdBtn').addEventListener('click', () => applyMacdParams(12, 26, 9));
+if (el('macdPreset620Btn')) el('macdPreset620Btn').addEventListener('click', () => applyMacdParams(6, 20, 9));
+
+if (el('canaryResetBtn')) {
+  el('canaryResetBtn').addEventListener('click', async () => {
+    const res = await apiPost('/api/session/stopouts', { action: 'reset' });
+    if (res) { sessionStopouts = 0; renderCanaryBanner(); showToast('Session stop-out counter reset', 'ok'); }
+  });
+}
+
+async function loadFocusPrepBoard(refresh = false) {
+  const body = el('focusPrepBody');
+  const warnBox = el('focusPrepWarnings');
+  const qqqEl = el('focusPrepQqq');
+  if (!body) return;
+  body.innerHTML = '<div style="padding:12px;color:var(--text-muted);">Loading 360° Focus Prep Board…</div>';
+  const res = await apiGet(`/api/focus-prep?refresh=${refresh ? 1 : 0}&watchlist=Focus`);
+  if (!res || !res.ok) {
+    body.innerHTML = '<div style="padding:12px;color:#f87171;">Failed to load Focus Prep Board.</div>';
+    return;
+  }
+  const qr = res.qqq_regime || {};
+  if (qqqEl) {
+    qqqEl.textContent = `${qr.label || 'QQQ'} · ${qr.exit_style || ''}`;
+    qqqEl.className = `pill qqq-pill-${qr.tone || 'warn'}`;
+  }
+  if (warnBox) {
+    const pws = res.peer_warnings || [];
+    warnBox.innerHTML = pws.length
+      ? pws.map((w) => `<span class="fp-warn-pill">⚠ ${w.theme}: ${w.message}</span>`).join('')
+      : '<span style="font-size:9.5px;color:#4ade80;">✓ No redundant high-correlation peer pairs detected inside themes.</span>';
+  }
+  const clusters = res.clusters || [];
+  body.innerHTML = clusters.map((cl) => {
+    const rows = (cl.items || []).map((it) => {
+      const biasKey = String(it.bias_360 || 'WAIT').split(' ')[0];
+      const lukBadges = (it.luk_lists || []).map((t) => `<span class="fp-luk-pill">${t}</span>`).join('');
+      const owlBadges = (it.owl_tags || []).slice(0, 3).map((t) => `<span class="owl-chip">${t}</span>`).join(' ');
+      const w9s = it.dist_w9_pct != null ? `${it.dist_w9_pct >= 0 ? '+' : ''}${it.dist_w9_pct.toFixed(1)}%` : '—';
+      const w9Col = it.weekly_air_gap ? '#f87171' : '#94a3b8';
+      const chopCol = it.is_choppy ? '#f87171' : '#94a3b8';
+      const invHtml = it.inverse_proxy
+        ? `<button type="button" class="inv-proxy-btn" data-fp-sym="${it.inverse_proxy}">→ ${it.inverse_proxy}</button>`
+        : '';
+      return `
+        <tr>
+          <td>
+            <button type="button" class="btn-subtle" style="font-weight:800;padding:1px 5px;" data-fp-sym="${it.symbol}">${it.symbol}</button>
+            <div style="font-size:8.5px;color:var(--text-muted);">${it.last_price != null ? '$' + Number(it.last_price).toFixed(2) : '—'} · RS ${it.rs_rating ?? '—'}</div>
+            <div style="margin-top:2px;">${lukBadges}</div>
+          </td>
+          <td><span class="fp-bias-${biasKey}">${it.bias_360 || 'WAIT'}</span><div style="margin-top:2px;display:flex;flex-wrap:wrap;gap:2px;">${owlBadges}</div></td>
+          <td><input class="fp-note-inp" data-fp-field="long_trigger" data-sym="${it.symbol}" value="${String(it.long_trigger || '').replace(/"/g, '&quot;')}" /></td>
+          <td><input class="fp-note-inp" data-fp-field="short_flip" data-sym="${it.symbol}" value="${String(it.short_flip || '').replace(/"/g, '&quot;')}" /> ${invHtml}</td>
+          <td style="font-family:var(--mono);font-size:9px;white-space:nowrap;">
+            <div style="color:${chopCol}">Chop: ${it.chop_uc_rate_20d != null ? it.chop_uc_rate_20d.toFixed(0) + '%' : '—'}${it.is_choppy ? '⚠' : ''}</div>
+            <div style="color:${w9Col}">W9: ${w9s}${it.weekly_air_gap ? '⚠' : ''}</div>
+          </td>
+          <td><input class="fp-note-inp" data-fp-field="notes" data-sym="${it.symbol}" placeholder="Notes…" value="${String(it.notes || '').replace(/"/g, '&quot;')}" /></td>
+        </tr>
+      `;
+    }).join('');
+    return `
+      <div class="fp-cluster">
+        <div class="fp-cluster-hdr"><span>${cl.theme}</span><span style="color:var(--text-muted);font-size:9.5px;">${cl.count} name${cl.count === 1 ? '' : 's'}</span></div>
+        <table class="fp-table">
+          <thead><tr><th>Ticker / Luk</th><th>360° Bias / OWL</th><th>Long Trigger</th><th>Short Flip / Proxy</th><th>Luk Risk</th><th>Notes</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+  }).join('');
+
+  body.querySelectorAll('button[data-fp-sym]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (el('focusPrepDialog') && el('focusPrepDialog').open) el('focusPrepDialog').close();
+      loadSymbol(b.dataset.fpSym);
+    });
+  });
+  body.querySelectorAll('input[data-fp-field]').forEach((inp) => {
+    inp.addEventListener('change', async () => {
+      const payload = { symbol: inp.dataset.sym };
+      payload[inp.dataset.fpField] = inp.value;
+      const saved = await apiPost('/api/focus-prep/note', payload);
+      if (saved && saved.ok) showToast(`Saved ${inp.dataset.sym} ${inp.dataset.fpField.replace('_', ' ')}`, 'ok');
+    });
+  });
+}
+
+if (el('focusPrepBtn')) {
+  el('focusPrepBtn').addEventListener('click', () => {
+    if (el('focusPrepDialog')) el('focusPrepDialog').showModal();
+    loadFocusPrepBoard(false);
+  });
+}
+if (el('focusPrepRefreshBtn')) {
+  el('focusPrepRefreshBtn').addEventListener('click', () => loadFocusPrepBoard(true));
+}
 
 window.addEventListener('resize', () => chart.resize());
 connectWs();

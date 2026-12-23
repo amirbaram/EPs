@@ -492,6 +492,13 @@ def _evaluate_symbol_live(sym: str, use_intraday: bool = True) -> Optional[dict]
         stock_curve=vol_profiles.get(clean_sym),
         is_intraday=is_live_projection,
     )
+    h1_df = None
+    try:
+        from live_charts.pine_indicators import _load_1h_df
+        h1_df = _load_1h_df(clean_sym)
+    except Exception:
+        h1_df = None
+    mc = luk_eng.compute_luk_masterclass_metrics(df, df_1h=h1_df, symbol=clean_sym)
 
     sector = labels.sector(clean_sym) or "Unassigned"
     themes_list = labels.themes(clean_sym) or []
@@ -521,6 +528,7 @@ def _evaluate_symbol_live(sym: str, use_intraday: bool = True) -> Optional[dict]
         "is_intraday": is_live,
         "intraday_time_et": intraday_time_et,
         **rvol_info,
+        **mc,
         **prox_lean,
     }
     if mtime_ns > 0:
@@ -889,6 +897,25 @@ def api_bars(symbol: str):
         stock_curve=vol_profiles.get(sym),
         is_intraday=is_live_projection,
     )
+    h1_df = None
+    try:
+        from live_charts.pine_indicators import _load_1h_df
+        h1_df = _load_1h_df(sym)
+    except Exception:
+        h1_df = None
+    mc = luk_eng.compute_luk_masterclass_metrics(df, df_1h=h1_df, symbol=sym)
+
+    # Compute weekly 9 EMA aligned by date for subtle dashed chart overlay
+    w9_by_date: dict[str, float] = {}
+    try:
+        wk_close = df["close"].astype(float).resample("W-FRI").last().dropna()
+        if len(wk_close) >= 4:
+            wk_e9 = wk_close.ewm(span=9, adjust=False).mean()
+            wk_daily = wk_e9.reindex(df.index, method="ffill")
+            for k_idx, wv in wk_daily.dropna().items():
+                w9_by_date[str(k_idx)[:10]] = round(float(wv), 2)
+    except Exception:
+        w9_by_date = {}
 
     tail_df = ind_df.tail(500)
     bar_map: dict[str, dict[str, Any]] = {}
@@ -913,6 +940,7 @@ def api_bars(symbol: str):
             "ema150": round(float(ema150_v), 2) if ema150_v is not None and not pd.isna(ema150_v) else None,
             "sma50": round(float(sma50_v), 2) if sma50_v is not None and not pd.isna(sma50_v) else None,
             "sma200": round(float(sma200_v), 2) if sma200_v is not None and not pd.isna(sma200_v) else None,
+            "w_ema9": w9_by_date.get(date_str),
             "avwap": None,
         }
     bars = [bar_map[k] for k in sorted(bar_map.keys())]
@@ -932,9 +960,43 @@ def api_bars(symbol: str):
         "is_intraday": is_live,
         "intraday_time_et": intraday_time_et,
         **rvol_info,
+        **mc,
         **prox,
         "bars": bars,
     }))
+
+
+@app.route("/api/focus_prep")
+def api_focus_prep():
+    from live_charts.focus_plan_store import build_focus_prep_board
+    from live_charts.watchlist_store import WatchlistStore
+
+    refresh = request.args.get("refresh", "0").strip() in ("1", "true", "yes")
+    wl_name = request.args.get("watchlist", "Focus").strip() or "Focus"
+    ws = WatchlistStore()
+    syms = ws.get_symbols(wl_name)
+    board = build_focus_prep_board(syms, force_refresh=refresh)
+    board["watchlist_name"] = wl_name
+    return jsonify(_sanitize_json(board))
+
+
+@app.route("/api/focus_prep/note", methods=["POST"])
+def api_focus_prep_note():
+    from live_charts.focus_plan_store import save_focus_note
+
+    body = request.get_json(silent=True) or {}
+    sym = str(body.get("symbol") or "").strip().upper()
+    if not sym:
+        return jsonify({"ok": False, "error": "symbol required"}), 400
+    entry = save_focus_note(
+        symbol=sym,
+        long_trigger=body.get("long_trigger"),
+        short_flip=body.get("short_flip"),
+        inverse_proxy=body.get("inverse_proxy"),
+        notes=body.get("notes"),
+        pinned=body.get("pinned"),
+    )
+    return jsonify({"ok": True, "symbol": sym, "entry": entry})
 
 
 @app.route("/api/export/<category>")
@@ -1095,7 +1157,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     overflow-x: auto;
   }
   .tab-btn {
-    padding: 8px 14px; background: transparent; border: none; color: var(--muted);
+    padding: 7px 10px; background: transparent; border: none; color: var(--muted);
     font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
     border-bottom: 2px solid transparent; transition: all 0.15s;
   }
@@ -1202,6 +1264,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <button class="tab-btn" onclick="switchTab('mediocre', this)">⚖️ Mediocre (<span id="cnt_med">0</span>)</button>
         <button class="tab-btn" onclick="switchTab('lagging', this)">🔻 Lagging (<span id="cnt_lag">0</span>)</button>
         <button class="tab-btn" onclick="switchTab('strong_rvol', this)">🔥 Strong RVOL (<span id="cnt_rvol">0</span>)</button>
+        <button class="tab-btn" onclick="switchTab('focus_prep', this)">🎯 Focus Prep (360°)</button>
       </div>
 
       <div class="filter-bar">
@@ -1242,6 +1305,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <span style="font-size:11px; color:var(--muted); font-weight:600;">Min ATR%:</span>
             <input type="number" id="minAtrInput" class="filter-input" style="width:55px;" placeholder="0.0" step="0.5" min="0" oninput="filterTable()">
           </div>
+          <label class="filter-chip" style="display:inline-flex;align-items:center;gap:4px;" title="Martin Luk UCT whipsaw filter (empirically <35% = +0.343R PF 1.55 vs >=35% = +0.148R PF 1.24): hide names that undercut &amp; whip-close above prior day's low >=35% of the last 20 sessions"><input type="checkbox" id="chkHideChoppy" onchange="filterTable()"> Hide Choppy (≥35%)</label>
+          <label class="filter-chip" style="display:inline-flex;align-items:center;gap:4px;" title="CBRS pattern: 42D >= +10% strong leader with quiet 3D pullback (-1%..-10%) on light volume"><input type="checkbox" id="chkQuietPb" onchange="filterTable()"> Quiet 42D/3D PB</label>
+          <label class="filter-chip" style="display:inline-flex;align-items:center;gap:4px;" title="PANW trap guard: hide names broken below 21E while floating >3% above Weekly 9 EMA"><input type="checkbox" id="chkW9Safe" onchange="filterTable()"> W9 Safe</label>
         </div>
         <span style="color:var(--muted); font-size:11px;" id="tableCount">Showing 0 rows</span>
       </div>
@@ -1256,8 +1322,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <th>ATR %</th>
               <th>Proj RVOL</th>
               <th>Near MA / Gap</th>
+              <th>Chop%</th>
+              <th>W9 Dist</th>
+              <th>42D / 3D</th>
               <th>$ Vol (20D)</th>
-              <th>Setup / Alignment</th>
+              <th>Setup / OWL Tags</th>
               <th>Sector</th>
               <th>Theme</th>
             </tr>
@@ -1334,6 +1403,7 @@ let ema9Series = null;
 let ema21Series = null;
 let ema50Series = null;
 let ema150Series = null;
+let w9EmaSeries = null;
 let gapPrimitive = null;
 let prevBarCount = null;
 let chartReqSeq = 0;
@@ -1498,7 +1568,57 @@ async function switchTab(tab, btnElem) {
 
 async function loadWatchlistData(cat) {
   const tbody = document.getElementById("tableBody");
-  tbody.innerHTML = "<tr><td colspan='10' style='text-align:center; padding:20px; color:var(--muted);'>Loading watchlist...</td></tr>";
+  const theadRow = document.getElementById("tableHeaderRow");
+  if (cat === "focus_prep") {
+    if (theadRow) {
+      theadRow.innerHTML = "<th>Symbol</th><th>Price</th><th>Bias</th><th>RS</th><th colspan='2'>Long Trigger</th><th>Chop%</th><th>W9 Dist</th><th>Luk Lists</th><th colspan='2'>Short Flip / Proxy</th><th colspan='2'>OWL Tags</th>";
+    }
+    tbody.innerHTML = "<tr><td colspan='13' style='text-align:center; padding:20px; color:var(--muted);'>Loading 360° Focus Prep Board...</td></tr>";
+    try {
+      const res = await fetch("/api/focus_prep?watchlist=Focus");
+      const d = await res.json();
+      const clusters = d.clusters || [];
+      const pws = d.peer_warnings || [];
+      const warnRow = pws.length
+        ? `<tr><td colspan="13" style="background:rgba(245,158,11,0.14);color:#fde68a;font-size:10px;padding:6px 10px;">⚠ Peer Dedup: ${pws.map(w => `${w.theme}: ${w.message}`).join(" | ")}</td></tr>`
+        : "";
+      let html = warnRow;
+      let total = 0;
+      clusters.forEach(cl => {
+        html += `<tr><td colspan="13" style="background:#131c2e;color:#38bdf8;font-weight:700;padding:5px 10px;">${cl.theme} (${cl.count})</td></tr>`;
+        (cl.items || []).forEach(it => {
+          total += 1;
+          const bCol = it.bias_360 === "LONG" ? "#4ade80" : (it.bias_360 === "SHORT" ? "#f87171" : (it.bias_360 === "TWO-WAY" ? "#38bdf8" : "#fbbf24"));
+          const lukStr = (it.luk_lists || []).join(", ") || "—";
+          const owlStr = (it.owl_tags || []).slice(0, 4).join(" · ") || "—";
+          const invStr = it.inverse_proxy ? ` (→${it.inverse_proxy})` : "";
+          const chopC = it.is_choppy ? "neg-txt" : "";
+          const w9C = it.weekly_air_gap ? "neg-txt" : "";
+          html += `<tr onclick="inspectSymbol('${it.symbol}')">
+            <td class="sym-col">${it.symbol} <a href="http://127.0.0.1:8799" target="_blank" onclick="event.stopPropagation();" style="color:#38bdf8;font-size:9px;text-decoration:none;" title="Open 8799 Live Charts">↗8799</a></td>
+            <td>$${it.last_price != null ? Number(it.last_price).toFixed(2) : "--"}</td>
+            <td style="color:${bCol};font-weight:700;">${it.bias_360}</td>
+            <td>RS ${it.rs_rating ?? "--"}</td>
+            <td colspan="2" style="color:#cbd5e1;font-size:10px;">L: ${it.long_trigger || "—"}</td>
+            <td class="${chopC}">${it.chop_uc_rate_20d != null ? it.chop_uc_rate_20d.toFixed(0) + "%" : "--"}${it.is_choppy ? "⚠" : ""}</td>
+            <td class="${w9C}">${it.dist_w9_pct != null ? (it.dist_w9_pct >= 0 ? "+" : "") + it.dist_w9_pct.toFixed(1) + "%" : "--"}${it.weekly_air_gap ? "⚠" : ""}</td>
+            <td style="font-size:10px;">${lukStr}</td>
+            <td colspan="2" style="color:#fda4af;font-size:10px;">S: ${it.short_flip || "—"}${invStr}</td>
+            <td colspan="2" style="color:#94a3b8;font-size:10px;">${owlStr}</td>
+          </tr>`;
+        });
+      });
+      tbody.innerHTML = html || "<tr><td colspan='13' style='text-align:center;padding:20px;color:var(--muted);'>No Focus equities found.</td></tr>";
+      document.getElementById("tableCount").textContent = `Focus Prep: ${total} equities`;
+    } catch (e) {
+      tbody.innerHTML = `<tr><td colspan='13' style='text-align:center;padding:20px;color:var(--neg);'>Focus Prep error: ${e}</td></tr>`;
+    }
+    return;
+  }
+  if (theadRow) {
+    theadRow.innerHTML = "<th>Symbol</th><th>Price</th><th>1D Chg %</th><th>ATR %</th><th>Proj RVOL</th><th>Near MA / Gap</th><th>Chop%</th><th>W9 Dist</th><th>42D / 3D</th><th>$ Vol (20D)</th><th>Setup / OWL Tags</th><th>Sector</th><th>Theme</th>";
+  }
+  tbody.innerHTML = "<tr><td colspan='13' style='text-align:center; padding:20px; color:var(--muted);'>Loading watchlist...</td></tr>";
   try {
     const intrParam = useIntradayOverlay ? "1" : "0";
     const res = await fetch(`/api/watchlist/${cat}?scope=${curScope}&intraday=${intrParam}`);
@@ -1598,6 +1718,14 @@ function renderTable(rows) {
     const rvolHtml = `<span class="${rvolCls}" style="font-weight:700;">${rvol.toFixed(2)}x</span>${rvolBadgeStr}`;
 
     const nearHtml = formatNearestLevel(r, maxAtrDist);
+    const chopVal = r.chop_uc_rate_20d != null ? `${Number(r.chop_uc_rate_20d).toFixed(0)}%${r.is_choppy ? "⚠" : ""}` : "--";
+    const chopCls = r.is_choppy ? "neg-txt" : "";
+    const w9Val = r.dist_w9_pct != null ? `${r.dist_w9_pct >= 0 ? "+" : ""}${Number(r.dist_w9_pct).toFixed(1)}%${r.weekly_air_gap ? "⚠" : ""}` : "--";
+    const w9Cls = r.weekly_air_gap ? "neg-txt" : "";
+    const r42 = r.roc42 != null ? `${r.roc42 >= 0 ? "+" : ""}${Number(r.roc42).toFixed(0)}%` : "--";
+    const r3 = r.roc3 != null ? `${r.roc3 >= 0 ? "+" : ""}${Number(r.roc3).toFixed(1)}%` : "--";
+    const qpbBadge = r.is_quiet_leader_pb ? ' <span style="color:#4ade80;font-weight:700;" title="CBRS quiet pullback">PB</span>' : '';
+    const owlStr = (r.owl_tags || []).length ? ` <span style="font-size:9px;color:#38bdf8;">[${(r.owl_tags || []).slice(0, 2).join("·")}]</span>` : '';
     const sectorTxt = r.sector || "Unassigned";
     const themeTxt = r.theme || "--";
     const liveDot = r.is_intraday ? '<span title="Live Intraday" style="color:#10b981; font-size:9px;">● </span>' : '';
@@ -1609,8 +1737,11 @@ function renderTable(rows) {
       <td>${r.atr_pct}%</td>
       <td>${rvolHtml}</td>
       <td style="font-size:10px; white-space:nowrap;">${nearHtml}</td>
+      <td class="${chopCls}">${chopVal}</td>
+      <td class="${w9Cls}">${w9Val}</td>
+      <td style="font-size:10px;white-space:nowrap;">${r42}/${r3}${qpbBadge}</td>
       <td>$${r.dollar_vol_m}M</td>
-      <td class="accent-txt">${setupTxt}</td>
+      <td class="accent-txt">${setupTxt}${owlStr}</td>
       <td style="color:#94a3b8; font-weight:600;">${sectorTxt}</td>
       <td style="color:#cbd5e1; font-size:10px;">${themeTxt}</td>
     `;
@@ -1633,6 +1764,15 @@ function filterTable() {
   const atrThresh = Number.isFinite(maxAtrDist) && maxAtrDist > 0 ? maxAtrDist : 0.10;
 
   let rows = allRows;
+  if (document.getElementById("chkHideChoppy")?.checked) {
+    rows = rows.filter(r => !r.is_choppy);
+  }
+  if (document.getElementById("chkQuietPb")?.checked) {
+    rows = rows.filter(r => Boolean(r.is_quiet_leader_pb));
+  }
+  if (document.getElementById("chkW9Safe")?.checked) {
+    rows = rows.filter(r => !r.weekly_air_gap);
+  }
   if (minAtrVal > 0) {
     rows = rows.filter(r => (parseFloat(r.atr_pct) || 0) >= minAtrVal);
   }
@@ -1983,6 +2123,7 @@ function initChart() {
   ema21Series = lwcChart.addLineSeries({ color: "#f97316", lineWidth: 1.5, lastValueVisible: false, priceLineVisible: false });
   ema50Series = lwcChart.addLineSeries({ color: "#10b981", lineWidth: 1.5, lastValueVisible: false, priceLineVisible: false });
   ema150Series = lwcChart.addLineSeries({ color: "#a855f7", lineWidth: 1.5, lastValueVisible: false, priceLineVisible: false });
+  w9EmaSeries = lwcChart.addLineSeries({ color: "#c084fc", lineWidth: 2, lineStyle: 2, lastValueVisible: true, priceLineVisible: false, title: "W9 EMA" });
 
   gapPrimitive = new DrendelGapPrimitive();
   candleSeries.attachPrimitive(gapPrimitive);
@@ -2044,6 +2185,7 @@ function drawChart(bars, activeGaps = []) {
   const e21 = [];
   const e50 = [];
   const e150 = [];
+  const w9 = [];
 
   bars.forEach((b) => {
     const t = b.date;
@@ -2057,6 +2199,7 @@ function drawChart(bars, activeGaps = []) {
     if (b.ema21 != null) e21.push({ time: t, value: b.ema21 });
     if (b.ema50 != null) e50.push({ time: t, value: b.ema50 });
     if (b.ema150 != null) e150.push({ time: t, value: b.ema150 });
+    if (b.w_ema9 != null) w9.push({ time: t, value: b.w_ema9 });
   });
 
   candleSeries.setData(candles);
@@ -2065,6 +2208,7 @@ function drawChart(bars, activeGaps = []) {
   ema21Series.setData(e21);
   ema50Series.setData(e50);
   ema150Series.setData(e150);
+  if (w9EmaSeries) w9EmaSeries.setData(w9);
 
   if (gapPrimitive) {
     gapPrimitive.setData(bars, activeGaps, showGapsOnChart);

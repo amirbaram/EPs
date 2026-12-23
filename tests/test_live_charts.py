@@ -80,10 +80,13 @@ class TestWatchlistStore(unittest.TestCase):
             wls = store.list_watchlists()
             for name in BUILTIN_PRESETS:
                 self.assertIn(name, wls)
-                self.assertFalse(wls[name]["editable"])
+                self.assertTrue(wls[name]["editable"])
                 self.assertEqual(wls[name]["source"], "preset")
             self.assertIn("MBT", store.get_symbols("Weekend / Overnight"))
             self.assertIn("MNQ", store.get_symbols("Futures Core"))
+            self.assertIn("NNQ", store.get_symbols("Futures Core"))
+            self.assertIn("NES", store.get_symbols("Futures Core"))
+            self.assertIn("1OZ", store.get_symbols("Futures Core"))
 
     def test_crud_custom_watchlist(self):
         with tempfile.TemporaryDirectory() as td:
@@ -91,8 +94,14 @@ class TestWatchlistStore(unittest.TestCase):
             store = WatchlistStore(path=p)
             with self.assertRaises(ValueError):
                 store.create_watchlist("Weekend / Overnight", ["NVDA"])
-            with self.assertRaises(ValueError):
-                store.add_symbol("Weekend / Overnight", "AMD")
+            # Presets support copy-on-write editing and reset via delete_watchlist
+            edited_preset = store.add_symbol("Futures Core", "RTY")
+            self.assertIn("RTY", edited_preset)
+            self.assertTrue(store.list_watchlists()["Futures Core"]["customized"])
+            reloaded_p = WatchlistStore(path=p)
+            self.assertIn("RTY", reloaded_p.get_symbols("Futures Core"))
+            self.assertTrue(reloaded_p.delete_watchlist("Futures Core"))
+            self.assertNotIn("RTY", reloaded_p.get_symbols("Futures Core"))
 
             syms = store.create_watchlist("My Swing", ["nvda", "NVDA", "msft", "/mnq"])
             self.assertEqual(syms, ["NVDA", "MSFT", "MNQ"])
@@ -737,8 +746,127 @@ class TestLiveChartsServer(unittest.TestCase):
             finally:
                 serve_live_charts.runtime.quotes["NVDA"] = saved_q
 
+        # Custom scale_pct validation & execution (33% of 5 -> 2 closed, 3 remaining; invalid 0/150 -> 400)
+        code, bad_zero = _http_json(
+            f"{self.base}/api/order/action",
+            method="POST",
+            payload={"symbol": "NVDA", "action": "scale_pct", "pct": 0},
+        )
+        self.assertEqual(code, 400)
+        code, bad_over = _http_json(
+            f"{self.base}/api/order/action",
+            method="POST",
+            payload={"symbol": "NVDA", "action": "scale_pct", "pct": 150},
+        )
+        self.assertEqual(code, 400)
+        code, sc33 = _http_json(
+            f"{self.base}/api/order/action",
+            method="POST",
+            payload={"symbol": "NVDA", "action": "scale_pct", "pct": 33},
+        )
+        self.assertEqual(code, 200, f"scale_pct 33 failed: {sc33}")
+        self.assertEqual(sc33["qty"], 2)
+        self.assertEqual(sc33["remaining_qty"], 3)
+        code, sc100 = _http_json(
+            f"{self.base}/api/order/action",
+            method="POST",
+            payload={"symbol": "NVDA", "action": "scale_pct", "pct": 100},
+        )
+        self.assertEqual(code, 200, f"scale_pct 100 failed: {sc100}")
+        self.assertEqual(sc100["qty"], 3)
+        self.assertEqual(sc100["remaining_qty"], 0)
+
         # Clean up Sim state
         _http_json(f"{self.base}/api/order/action", method="POST", payload={"symbol": "NVDA", "action": "flatten"})
+
+        # Auto-Trail rejects when flat
+        code, flat_at = _http_json(
+            f"{self.base}/api/order/auto-trail",
+            method="POST",
+            payload={"symbol": "NVDA", "enabled": True, "tf": "2m", "buffer": 0.25, "buffer_unit": "$"},
+        )
+        self.assertEqual(code, 400)
+
+        # Manual buffer threshold ($0.25 below prior 2m low) + Auto-Trail arm / ratchet-up / ratchet-skip / stop
+        ser_2m = serve_live_charts.runtime._ensure_series("NVDA", "2m")
+        last_t = int(ser_2m.bars[-1]["time"])
+        base_px = float(ser_2m.bars[-1]["close"])
+        saved_q_at = dict(serve_live_charts.runtime.quotes.get("NVDA", {}))
+        saved_bars = list(ser_2m.bars)
+        try:
+            serve_live_charts.runtime.quotes["NVDA"] = {
+                **saved_q_at,
+                "bid": base_px + 2.00,
+                "ask": base_px + 2.05,
+                "last": base_px + 2.02,
+            }
+            serve_live_charts.runtime.sim_exec.update_market("NVDA", base_px + 2.02, base_px + 2.00, base_px + 2.05)
+            time.sleep(0.30)
+            code, mkt_at = _http_json(
+                f"{self.base}/api/order/das-entry",
+                method="POST",
+                payload={
+                    "symbol": "NVDA",
+                    "action": "BUY",
+                    "entry_mode": "mkt",
+                    "stop_price": round(base_px - 3.00, 2),
+                    "qty": 6,
+                    "attach_bracket": True,
+                    "split_bracket": True,
+                },
+            )
+            self.assertEqual(code, 200, f"mkt_at failed: {mkt_at}")
+
+            # Arm Auto-Trail on 2m with $0.25 buffer
+            code, at_on = _http_json(
+                f"{self.base}/api/order/auto-trail",
+                method="POST",
+                payload={"symbol": "NVDA", "enabled": True, "tf": "2m", "buffer": 0.25, "buffer_unit": "$"},
+            )
+            self.assertEqual(code, 200, f"auto-trail arm failed: {at_on}")
+            self.assertTrue(at_on["auto_trails"]["NVDA"]["enabled"])
+
+            # Simulate a higher completed 2m candle (low = base_px + 0.50 -> target = base_px + 0.25)
+            ser_2m.bars.append({"time": last_t + 120, "open": base_px + 0.60, "high": base_px + 1.50, "low": base_px + 0.50, "close": base_px + 1.20, "volume": 100.0})
+            ser_2m.bars.append({"time": last_t + 240, "open": base_px + 1.20, "high": base_px + 2.10, "low": base_px + 1.10, "close": base_px + 2.00, "volume": 50.0})
+            time.sleep(1.1)  # Allow _auto_trail_loop (0.5s tick) to trigger
+            st_trail = serve_live_charts.runtime.sim_exec.get_open_orders("NVDA")
+            sl_stops = [o.stop_price for o in st_trail if o.order_type in ("STP", "STP LMT") and o.action == "SELL"]
+            self.assertGreaterEqual(len(sl_stops), 2)
+            for sp in sl_stops:
+                self.assertAlmostEqual(sp, round(base_px + 0.25, 2), places=2)
+
+            # Simulate a LOWER completed 2m candle (low = base_px - 1.00) -> ratchet-only MUST NOT lower stops!
+            ser_2m.bars.append({"time": last_t + 360, "open": base_px + 1.90, "high": base_px + 2.00, "low": base_px - 1.00, "close": base_px + 1.80, "volume": 100.0})
+            ser_2m.bars.append({"time": last_t + 480, "open": base_px + 1.80, "high": base_px + 2.20, "low": base_px + 1.70, "close": base_px + 2.05, "volume": 50.0})
+            time.sleep(1.1)
+            st_trail2 = serve_live_charts.runtime.sim_exec.get_open_orders("NVDA")
+            sl_stops2 = [o.stop_price for o in st_trail2 if o.order_type in ("STP", "STP LMT") and o.action == "SELL"]
+            for sp in sl_stops2:
+                self.assertAlmostEqual(sp, round(base_px + 0.25, 2), places=2)
+
+            # Manual Stop button disables Auto-Trail
+            code, at_off = _http_json(
+                f"{self.base}/api/order/auto-trail",
+                method="POST",
+                payload={"symbol": "NVDA", "enabled": False},
+            )
+            self.assertEqual(code, 200)
+            self.assertNotIn("NVDA", at_off["auto_trails"])
+
+            # Re-arm and verify FLATTEN auto-disarms
+            _http_json(
+                f"{self.base}/api/order/auto-trail",
+                method="POST",
+                payload={"symbol": "NVDA", "enabled": True, "tf": "2m", "buffer": 4, "buffer_unit": "tks"},
+            )
+            _http_json(f"{self.base}/api/order/action", method="POST", payload={"symbol": "NVDA", "action": "flatten"})
+            code, at_chk = _http_json(f"{self.base}/api/order/auto-trail")
+            self.assertNotIn("NVDA", at_chk["auto_trails"])
+        finally:
+            ser_2m.bars = saved_bars
+            serve_live_charts.runtime.quotes["NVDA"] = saved_q_at
+            serve_live_charts.runtime.auto_trails.clear()
 
         # Unreachable IBKR port returns 400 and stays in replay mode
         code, conn_resp = _http_json(
@@ -765,6 +893,622 @@ class TestLiveChartsServer(unittest.TestCase):
                 self.assertEqual(pong.get("type"), "pong")
 
         asyncio.run(_check())
+
+    def test_per_ticker_indicator_and_avwap_isolation_api(self):
+        saved_store = serve_live_charts.runtime.indicators
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                serve_live_charts.runtime.indicators = IndicatorStore(path=Path(td) / "ind.json")
+
+                # Add AVWAP, custom MA EMA 13, and Pine flags ONLY on AAPL
+                code, res_cfg = _http_json(
+                    f"{self.base}/api/indicators/config",
+                    method="POST",
+                    payload={
+                        "symbol": "AAPL",
+                        "ma_configs": [{"id": "ema_13", "type": "ema", "period": 13, "color": "#f472b6", "enabled": True}],
+                        "show_bid_ask": False,
+                        "pine_indicators": {"morales_620": True, "ticker_info": True, "uc_ma_gap": True, "bb_ss": True},
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(res_cfg["config"]["is_custom"])
+                self.assertTrue(res_cfg["chart"]["pine"]["morales_620"]["enabled"])
+                self.assertTrue(res_cfg["chart"]["pine"]["ticker_info"]["enabled"])
+
+                code, res_av = _http_json(
+                    f"{self.base}/api/indicators/avwap/add",
+                    method="POST",
+                    payload={"symbol": "AAPL", "anchor_ts": 1790000000, "label": "AAPL Anchor"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(len(res_av["chart"]["avwaps"]), 1)
+
+                # Check NVDA: MUST NOT receive AAPL's AVWAP, EMA 13, show_bid_ask=False, or Pine flags!
+                code, nv_bars = _http_json(f"{self.base}/api/bars?symbol=NVDA&tf=1D")
+                self.assertEqual(code, 200)
+                self.assertEqual(nv_bars["avwaps"], [])
+                self.assertFalse(nv_bars["indicator_config"]["is_custom"])
+                self.assertTrue(nv_bars["indicator_config"]["show_bid_ask"])
+                self.assertNotIn("ema_13", [m["id"] for m in nv_bars["indicator_config"]["ma_configs"]])
+                self.assertFalse(nv_bars["indicator_config"]["pine_indicators"]["morales_620"])
+                self.assertNotIn("morales_620", nv_bars["pine"])
+
+                # Switch back to AAPL: MUST retain ALL custom settings & AVWAP
+                code, aa_bars = _http_json(f"{self.base}/api/bars?symbol=AAPL&tf=5m")
+                self.assertEqual(code, 200)
+                self.assertEqual(len(aa_bars["avwaps"]), 1)
+                self.assertEqual(aa_bars["avwaps"][0]["label"], "AAPL Anchor")
+                self.assertTrue(aa_bars["indicator_config"]["is_custom"])
+                self.assertFalse(aa_bars["indicator_config"]["show_bid_ask"])
+                self.assertEqual([m["id"] for m in aa_bars["indicator_config"]["ma_configs"]], ["ema_13"])
+                self.assertTrue(aa_bars["pine"]["morales_620"]["enabled"])
+
+                # Reset AAPL back to default template
+                code, rst = _http_json(f"{self.base}/api/indicators/reset", method="POST", payload={"symbol": "AAPL"})
+                self.assertEqual(code, 200)
+                self.assertFalse(rst["config"]["is_custom"])
+                self.assertFalse(rst["config"]["pine_indicators"]["morales_620"])
+        finally:
+            serve_live_charts.runtime.indicators = saved_store
+
+    def test_stop_modes_atr_pct_usd_and_custom_risk(self):
+        import math
+        # Verify tf_atr14 differs across timeframes on NVDA
+        code, b5 = _http_json(f"{self.base}/api/bars?symbol=NVDA&tf=5m")
+        self.assertEqual(code, 200)
+        code, b1d = _http_json(f"{self.base}/api/bars?symbol=NVDA&tf=1D")
+        self.assertEqual(code, 200)
+        atr5 = b5.get("tf_atr14")
+        atr1d = b1d.get("tf_atr14")
+        self.assertIsNotNone(atr5)
+        self.assertIsNotNone(atr1d)
+        self.assertGreater(atr5, 0.0)
+        self.assertGreater(atr1d, 0.0)
+        self.assertNotAlmostEqual(atr5, atr1d, places=3)
+
+        # Switch back to 5m so active_tf is 5m for atr stop mode
+        code, b5 = _http_json(f"{self.base}/api/bars?symbol=NVDA&tf=5m")
+        self.assertEqual(code, 200)
+        ref = round(float(b5["bars"][-1]["close"]), 2)
+        atr5 = float(b5["tf_atr14"])
+
+        # Custom arbitrary $175 risk
+        code, _ = _http_json(
+            f"{self.base}/api/risk/config",
+            method="POST",
+            payload={"sizing_mode": "risk", "default_risk_dollars": 175.0, "max_notional_usd": 250000.0, "max_pos_cap_enabled": False},
+        )
+        self.assertEqual(code, 200)
+
+        # 1) ATR mode (1.5x current 5m ATR)
+        code, r_atr = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "lmt",
+                "entry_price": ref,
+                "stop_mode": "atr",
+                "stop_value": 1.5,
+                "attach_bracket": True,
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"atr mode failed: {r_atr}")
+        exp_atr_sl = round(ref - max(0.01, atr5 * 1.5), 2)
+        self.assertAlmostEqual(r_atr["stop_price"], exp_atr_sl, delta=0.02)
+        exp_atr_qty = max(1, math.floor(175.0 / abs(ref - r_atr["stop_price"])))
+        self.assertEqual(r_atr["qty"], exp_atr_qty)
+
+        # 2) % Price mode (1.5%)
+        code, r_pct = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "lmt",
+                "entry_price": ref,
+                "stop_mode": "pct",
+                "stop_value": 1.5,
+                "attach_bracket": True,
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"pct mode failed: {r_pct}")
+        exp_pct_sl = round(ref - max(0.01, ref * 0.015), 2)
+        self.assertAlmostEqual(r_pct["stop_price"], exp_pct_sl, delta=0.02)
+        exp_pct_qty = max(1, math.floor(175.0 / abs(ref - r_pct["stop_price"])))
+        self.assertEqual(r_pct["qty"], exp_pct_qty)
+
+        # 3) $ Distance mode ($2.50)
+        code, r_usd = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "SELL",
+                "entry_mode": "lmt",
+                "entry_price": ref,
+                "stop_mode": "usd",
+                "stop_value": 2.50,
+                "attach_bracket": True,
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"usd mode failed: {r_usd}")
+        self.assertAlmostEqual(r_usd["stop_price"], round(ref + 2.50, 2), places=2)
+        self.assertEqual(r_usd["qty"], 70)  # floor(175 / 2.50) == 70
+
+    def test_adaptive_order_mode_persists_and_attaches(self):
+        code, cfg_r = _http_json(
+            f"{self.base}/api/risk/config",
+            method="POST",
+            payload={"adaptive_mode": "Patient"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(cfg_r["risk"]["adaptive_mode"], "Patient")
+
+        code, h = _http_json(f"{self.base}/api/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(h["risk"]["adaptive_mode"], "Patient")
+
+        code, b5 = _http_json(f"{self.base}/api/bars?symbol=NVDA&tf=5m")
+        self.assertEqual(code, 200)
+        ref = round(float(b5["bars"][-1]["close"]), 2)
+
+        # Bracket entry with explicit Urgent adaptive
+        code, r_urg = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "lmt",
+                "entry_price": ref,
+                "stop_mode": "usd",
+                "stop_value": 1.0,
+                "attach_bracket": True,
+                "adaptive": "Urgent",
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"urgent adaptive bracket failed: {r_urg}")
+        entries = [o for o in r_urg["orders"] if o["role"] == "ENTRY"]
+        self.assertTrue(entries and all(o["adaptive"] == "Urgent" for o in entries))
+
+        # Naked entry with Normal adaptive
+        code, r_nrm = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "lmt",
+                "entry_price": ref,
+                "qty": 5,
+                "attach_bracket": False,
+                "adaptive": "Normal",
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"normal adaptive naked failed: {r_nrm}")
+        self.assertEqual(r_nrm["order"]["adaptive"], "Normal")
+
+        # Invalid adaptive value safely coerces to Off (sleep past 250ms duplicate-click debounce)
+        time.sleep(0.30)
+        code, r_bad = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "lmt",
+                "entry_price": ref,
+                "qty": 5,
+                "attach_bracket": False,
+                "adaptive": "BogusMode",
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"invalid adaptive coercion failed: {r_bad}")
+        self.assertEqual(r_bad["order"]["adaptive"], "Off")
+
+        # Cleanup orders/position & restore Off so subsequent tests start flat
+        _http_json(f"{self.base}/api/order/action", method="POST", payload={"symbol": "NVDA", "action": "flatten"})
+        _http_json(f"{self.base}/api/order/action", method="POST", payload={"symbol": "NVDA", "action": "cancel_all"})
+        _http_json(f"{self.base}/api/risk/config", method="POST", payload={"adaptive_mode": "Off"})
+
+    def test_das_entry_stp_stplmt_and_modify_order_type(self):
+        code, b5 = _http_json(f"{self.base}/api/bars?symbol=NVDA&tf=5m")
+        self.assertEqual(code, 200)
+        ref = round(float(b5["bars"][-1]["close"]), 2)
+
+        # STP entry
+        code, r_stp = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "stp",
+                "entry_price": round(ref + 0.50, 2),
+                "qty": 3,
+                "attach_bracket": False,
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"stp entry failed: {r_stp}")
+        self.assertEqual(r_stp["order"]["order_type"], "STP")
+        self.assertIsNotNone(r_stp["order"]["stop_price"])
+        oid = r_stp["order"]["order_id"]
+
+        # STP LMT entry
+        time.sleep(0.30)
+        code, r_sl = _http_json(
+            f"{self.base}/api/order/das-entry",
+            method="POST",
+            payload={
+                "symbol": "NVDA",
+                "action": "BUY",
+                "entry_mode": "stp_lmt",
+                "entry_price": round(ref + 0.75, 2),
+                "qty": 3,
+                "attach_bracket": False,
+                "override_fat_finger": True,
+            },
+        )
+        self.assertEqual(code, 200, f"stp_lmt entry failed: {r_sl}")
+        self.assertEqual(r_sl["order"]["order_type"], "STP LMT")
+        self.assertIsNotNone(r_sl["order"]["limit_price"])
+        self.assertIsNotNone(r_sl["order"]["stop_price"])
+
+        # Modify working STP -> LMT -> MKT (fills in SIM)
+        code, m_lmt = _http_json(
+            f"{self.base}/api/order/modify-batch",
+            method="POST",
+            payload={"modifications": [{"order_id": oid, "symbol": "NVDA", "new_order_type": "LMT"}]},
+        )
+        self.assertEqual(code, 200, f"modify STP->LMT failed: {m_lmt}")
+        self.assertEqual(m_lmt["orders"][0]["order_type"], "LMT")
+
+        code, m_mkt = _http_json(
+            f"{self.base}/api/order/modify-batch",
+            method="POST",
+            payload={"modifications": [{"order_id": oid, "symbol": "NVDA", "new_order_type": "MKT"}]},
+        )
+        self.assertEqual(code, 200, f"modify LMT->MKT failed: {m_mkt}")
+        self.assertEqual(m_mkt["orders"][0]["order_type"], "MKT")
+        self.assertEqual(m_mkt["orders"][0]["status"], "Filled")
+
+        # Cleanup flat
+        _http_json(f"{self.base}/api/order/action", method="POST", payload={"symbol": "NVDA", "action": "flatten"})
+        _http_json(f"{self.base}/api/order/action", method="POST", payload={"symbol": "NVDA", "action": "cancel_all"})
+
+        # Verify buffer_unit="pts" matches "$" in compute_trail_target
+        t_pts, pb_pts = serve_live_charts.runtime.compute_trail_target("NVDA", "5m", 10, buffer=0.25, buffer_unit="pts")
+        t_usd, pb_usd = serve_live_charts.runtime.compute_trail_target("NVDA", "5m", 10, buffer=0.25, buffer_unit="$")
+        self.assertIsNotNone(pb_pts)
+        self.assertAlmostEqual(t_pts, t_usd, places=4)
+        self.assertAlmostEqual(t_pts, round(float(pb_pts["low"]) - 0.25, 2), places=2)
+
+    def test_das_entry_rejects_over_budget_risk_sizing(self):
+        orig_risk = (
+            serve_live_charts.runtime.risk_cfg.sizing_mode,
+            serve_live_charts.runtime.risk_cfg.default_risk_dollars,
+            serve_live_charts.runtime.risk_cfg.split_bracket,
+        )
+        try:
+            code, _ = _http_json(
+                f"{self.base}/api/risk/config",
+                method="POST",
+                payload={"sizing_mode": "risk", "default_risk_dollars": 10.0, "split_bracket": True},
+            )
+            self.assertEqual(code, 200)
+            code, resp = _http_json(
+                f"{self.base}/api/order/das-entry",
+                method="POST",
+                payload={
+                    "symbol": "MNQ",
+                    "action": "BUY",
+                    "entry_mode": "lmt",
+                    "entry_price": 28236.0,
+                    "stop_price": 28211.0,  # 25 pts * $2/pt = $50/u > $10 budget
+                    "attach_bracket": True,
+                    "split_bracket": True,
+                    "override_fat_finger": True,
+                },
+            )
+            self.assertEqual(code, 400)
+            self.assertFalse(resp["ok"])
+            self.assertIn("$50.00/u", resp["error"])
+        finally:
+            _http_json(
+                f"{self.base}/api/risk/config",
+                method="POST",
+                payload={
+                    "sizing_mode": orig_risk[0],
+                    "default_risk_dollars": orig_risk[1],
+                    "split_bracket": orig_risk[2],
+                },
+            )
+
+
+class TestPerTickerAndPineIndicators(unittest.TestCase):
+    def test_indicator_store_per_symbol_and_default_promotion(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ind.json"
+            # Seed legacy flat format to verify migration
+            p.write_text(json.dumps({
+                "ma_configs": [{"id": "ema_9", "type": "ema", "period": 9, "color": "#38bdf8", "enabled": True}],
+                "show_vwap": False,
+                "anchored_vwaps": {"MSFT": [{"id": "av1", "anchor_ts": 1790000000, "label": "MSFT AV", "color": "#e879f9"}]},
+            }), encoding="utf-8")
+            st = IndicatorStore(path=p)
+            self.assertFalse(st.get_config("NVDA")["show_vwap"])
+            self.assertEqual(len(st.get_avwaps("MSFT")), 1)
+            self.assertEqual(st.get_avwaps("NVDA"), [])
+
+            # Customize TSLA only
+            st.update_config(symbol="TSLA", show_vwap=True, pine_indicators={"bb_ss": True})
+            self.assertTrue(st.get_config("TSLA")["is_custom"])
+            self.assertTrue(st.get_config("TSLA")["show_vwap"])
+            self.assertTrue(st.get_config("TSLA")["pine_indicators"]["bb_ss"])
+            self.assertFalse(st.get_config("NVDA")["show_vwap"])
+            self.assertFalse(st.get_config("NVDA")["pine_indicators"]["bb_ss"])
+
+            # Promote TSLA as default
+            st.update_config(symbol="TSLA", apply_as_default=True)
+            self.assertTrue(st.get_config("NVDA")["show_vwap"])
+            self.assertTrue(st.get_config("NVDA")["pine_indicators"]["bb_ss"])
+
+            # Reload from disk and verify persistence
+            st2 = IndicatorStore(path=p)
+            self.assertTrue(st2.get_config("AMD")["pine_indicators"]["bb_ss"])
+            self.assertEqual(len(st2.get_avwaps("MSFT")), 1)
+
+    def test_morales_620_and_bb_ss_and_uc_and_ticker_info(self):
+        import math
+        from live_charts.pine_indicators import (
+            compute_bb_ss,
+            compute_morales_620,
+            compute_ticker_info,
+            compute_uc_ma_gap,
+        )
+        from live_charts.bar_cache import load_local_daily_bars
+
+        # Synthetic wave bars -> guarantees EMA 6/20 & MACD flips + Back Burner fire
+        base_t = 1790000000
+        wave_bars = []
+        for i in range(90):
+            px = 100.0 + 8.0 * math.sin(i * 0.28) + i * 0.12
+            wave_bars.append({
+                "time": base_t + i * 300,
+                "open": round(px - 0.3, 2),
+                "high": round(px + 1.2, 2),
+                "low": round(px - 1.4, 2),
+                "close": round(px, 2),
+                "volume": 1000.0 + i * 10.0,
+            })
+
+        r620 = compute_morales_620(wave_bars, is_future=False, tf="5m")
+        self.assertTrue(r620["enabled"])
+        self.assertEqual([l["id"] for l in r620["lines"]], ["p620_ema6", "p620_ema20"])
+        self.assertGreater(len(r620["markers"]), 0)
+
+        # Force sharp drop on final bar below pOS after rising wave to test BB_SS
+        r_bb = compute_bb_ss("SYNTH", wave_bars, tf="5m", min_tick=0.01)
+        self.assertTrue(r_bb["enabled"])
+        self.assertEqual([l["id"] for l in r_bb["lines"]], ["bb_ema12", "bb_ema50"])
+        self.assertEqual(len(r_bb["grid"]), 7)
+        self.assertIsNotNone(r_bb["latest"]["pos_px"])
+        self.assertIsNotNone(r_bb["latest"]["pob_px"])
+
+        # Synthetic extreme oversold across 3 intraday TFs -> Superstack OS
+        down_bars = []
+        for i in range(80):
+            px = 200.0 - i * 1.5
+            down_bars.append({"time": base_t + i * 300, "open": px + 0.5, "high": px + 0.8, "low": px - 0.5, "close": px, "volume": 500.0})
+        r_ss = compute_bb_ss("SYNTH", down_bars, tf="5m", min_tick=0.01, series_lookup=lambda s, t: down_bars)
+        self.assertTrue(r_ss["latest"]["superstack_os"])
+        self.assertGreaterEqual(r_ss["latest"]["os_depth"], 3)
+
+        # Real NVDA daily bars -> UC_MA_GAP & tickerInfo
+        nv_daily = load_local_daily_bars("NVDA", tf="1D", limit=260)
+        if nv_daily:
+            r_uc = compute_uc_ma_gap("NVDA", nv_daily, tf="1D")
+            self.assertTrue(r_uc["enabled"])
+            self.assertIsNotNone(r_uc["latest"]["atr14"])
+            self.assertIn("ema10", r_uc["latest"]["ma_details"])
+            self.assertIsInstance(r_uc["gap_boxes"], list)
+
+            r_info = compute_ticker_info("NVDA")
+            self.assertTrue(r_info["enabled"])
+            self.assertIsNotNone(r_info["metrics"]["adr_pct"])
+            self.assertIsNotNone(r_info["metrics"]["ud_ratio_50d"])
+            self.assertGreaterEqual(len(r_info["rows"]), 10)
+
+    def test_pine_alert_conditions_trigger(self):
+        with tempfile.TemporaryDirectory() as td:
+            eng = AlertsEngine(path=Path(td) / "alerts.json")
+            eng.rules = []
+            for cid, cond, thr in [
+                ("r_m", "pine_620_macd_bull", 0.0),
+                ("r_bb", "pine_bb_fire", 0.0),
+                ("r_ss", "pine_bb_superstack_os", 0.0),
+                ("r_ucm", "pine_uc_ma", 0.0),
+                ("r_ucg", "pine_uc_gap", 0.0),
+                ("r_ud", "pine_ud_ratio_above", 1.2),
+            ]:
+                eng.add_rule({"id": cid, "name": cid, "scope": "NVDA", "condition": cond, "threshold": thr})
+
+            evs = eng.evaluate_quote(
+                {"symbol": "NVDA", "last": 140.0, "volume": 1000.0},
+                pine_signals={
+                    "620": {"macd_bull": True},
+                    "bb": {"bb_fire": True, "superstack_os": True, "ss_label": "1H OS", "os_depth": 4},
+                    "uc": {"uc_ma_fire": True, "uc_gap_fire": True, "uc_any_fire": True, "ma_triggered": ["ema10"]},
+                    "info": {"ud_ratio_50d": 1.45, "dist_50sma_atr": 0.6},
+                },
+            )
+            ids = {e["rule_id"] for e in evs}
+            self.assertEqual(ids, {"r_m", "r_bb", "r_ss", "r_ucm", "r_ucg", "r_ud"})
+
+    def test_hide_past_labels_and_alert_timeframes(self):
+        import math
+        from live_charts.pine_indicators import compute_enabled_pine_indicators
+
+        base_t = 1790000000
+        wave_bars = []
+        for i in range(90):
+            px = 100.0 + 8.0 * math.sin(i * 0.28) + i * 0.12
+            wave_bars.append({
+                "time": base_t + i * 300,
+                "open": round(px - 0.3, 2),
+                "high": round(px + 1.2, 2),
+                "low": round(px - 1.4, 2),
+                "close": round(px, 2),
+                "volume": 1000.0 + i * 10.0,
+            })
+
+        res_all = compute_enabled_pine_indicators(
+            "SYNTH", wave_bars, "5m", 0.01, False,
+            {"morales_620": True, "bb_ss": True},
+            hide_past_labels=False,
+        )
+        res_cur = compute_enabled_pine_indicators(
+            "SYNTH", wave_bars, "5m", 0.01, False,
+            {"morales_620": True, "bb_ss": True},
+            hide_past_labels=True,
+        )
+        self.assertGreater(len(res_all["markers"]), 0)
+        last_ts = wave_bars[-1]["time"]
+        for m in res_cur["markers"]:
+            self.assertEqual(int(m["time"]), last_ts)
+        # Lines & grid still intact even when past labels are hidden
+        self.assertEqual(len(res_cur["lines"]), len(res_all["lines"]))
+        self.assertEqual(len(res_cur["bb_ss"]["grid"]), 7)
+
+        # Alert rule timeframe normalization
+        with tempfile.TemporaryDirectory() as td:
+            eng = AlertsEngine(path=Path(td) / "alerts.json")
+            eng.rules = []
+            r_ma5 = eng.add_rule({"id": "r_ma5", "scope": "NVDA", "condition": "pullback_below_ma", "ma_type": "ema", "ma_len": 9, "tf": "5m"})
+            r_620 = eng.add_rule({"id": "r_620", "scope": "NVDA", "condition": "pine_620_macd_bull", "tf": "15m"})
+            r_rv = eng.add_rule({"id": "r_rv", "scope": "NVDA", "condition": "rvol_above", "tf": "5m"})
+            r_ss = eng.add_rule({"id": "r_ss", "scope": "NVDA", "condition": "pine_bb_superstack_os", "tf": "1D"})
+            r_vw = eng.add_rule({"id": "r_vw", "scope": "NVDA", "condition": "cross_above_vwap", "tf": "1D"})
+            self.assertEqual(r_ma5.tf, "5m")
+            self.assertEqual(r_620.tf, "15m")
+            self.assertEqual(r_rv.tf, "1D")
+            self.assertEqual(r_ss.tf, "MTF")
+            self.assertEqual(r_vw.tf, "Session")
+
+    def test_shielded_bar_fetch_dedupe_and_chart_refresh(self):
+        async def _run():
+            rt = serve_live_charts.LiveChartsRuntime()
+            rt.active_symbol = "NNQ"
+            rt.active_tf = "5m"
+            rt.series_map.pop("NNQ:5m", None)
+            rt._bars_fetched_at.pop("NNQ:5m:0", None)
+
+            call_count = 0
+            release = asyncio.Event()
+            started = asyncio.Event()
+            base_t = 1790000000
+            fake_bars = [
+                {
+                    "time": base_t + i * 300,
+                    "open": 28250.0 + i,
+                    "high": 28252.0 + i,
+                    "low": 28249.0 + i,
+                    "close": 28251.0 + i,
+                    "volume": 100.0 + i,
+                }
+                for i in range(12)
+            ]
+
+            async def _fake_fetch(sym, tf, use_rth, use_overnight):
+                nonlocal call_count
+                call_count += 1
+                started.set()
+                await release.wait()
+                return list(fake_bars)
+
+            rt.ib_data.fetch_bars = _fake_fetch
+
+            t1 = rt.ensure_bar_fetch_task("NNQ", "5m", False, True)
+            t2 = rt.ensure_bar_fetch_task("NNQ", "5m", False, True)
+            self.assertIs(t1, t2, "concurrent calls must reuse the same in-flight task")
+
+            await started.wait()
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(t1), timeout=0.05)
+            self.assertFalse(t1.done(), "shielded timeout must not cancel background fetch")
+
+            release.set()
+            await t1
+            self.assertEqual(call_count, 1)
+            self.assertIn("NNQ:5m", rt.series_map)
+            self.assertEqual(len(rt.series_map["NNQ:5m"].bars), 12)
+            self.assertIn("NNQ:5m:0", rt._bars_fetched_at)
+            self.assertNotIn("NNQ:5m:0", rt._bar_fetch_tasks)
+
+            msg = rt._immediate_queue.get_nowait()
+            self.assertEqual(msg["type"], "chart_refresh")
+            self.assertEqual(msg["chart"]["symbol"], "NNQ")
+            self.assertEqual(msg["chart"]["tf"], "5m")
+            self.assertEqual(len(msg["chart"]["bars"]), 12)
+
+            # Switching away before fetch completes still caches bars, without stale push
+            rt.active_symbol = "MNQ"
+            rt.series_map.pop("NES:5m", None)
+            rt._bars_fetched_at.pop("NES:5m:0", None)
+            t3 = rt.ensure_bar_fetch_task("NES", "5m", False, True)
+            await t3
+            self.assertIn("NES:5m", rt.series_map)
+            self.assertEqual(len(rt.series_map["NES:5m"].bars), 12)
+            self.assertTrue(rt._immediate_queue.empty(), "inactive symbol must not emit chart_refresh")
+
+        asyncio.run(_run())
+
+    def test_default_tws_live_auto_connect_fallback_and_safety_lock(self):
+        from unittest.mock import AsyncMock, patch
+        import serve_live_charts
+
+        rt = serve_live_charts.runtime
+        fresh_cfg = serve_live_charts.LiveChartsRuntime().ibkr_cfg
+        self.assertEqual(fresh_cfg.target, "tws_live")
+        self.assertEqual(fresh_cfg.resolve_port(), 7496)
+        orig_mode = rt.app_mode
+        orig_target = rt.ibkr_cfg.target
+        orig_port = rt.ibkr_cfg.port
+        orig_armed = rt.risk_cfg.live_armed
+        try:
+            rt.risk_cfg.live_armed = True
+            with patch.object(rt.ib_data, "connect", new=AsyncMock(return_value=(False, "refused"))), \
+                 patch.object(rt.ib_exec, "connect", new=AsyncMock(return_value=(False, "refused"))):
+                asyncio.run(serve_live_charts._auto_connect_tws_live())
+            self.assertEqual(rt.app_mode, "replay")
+            self.assertFalse(rt.risk_cfg.live_armed)
+
+            rt.risk_cfg.live_armed = True
+            with patch.object(rt.ib_data, "connect", new=AsyncMock(return_value=(True, "ok"))), \
+                 patch.object(rt.ib_exec, "connect", new=AsyncMock(return_value=(True, "ok"))), \
+                 patch.object(rt.ib_data, "subscribe_watchlist", new=AsyncMock(return_value=None)), \
+                 patch.object(rt.ib_data, "fetch_bars", new=AsyncMock(return_value=[])):
+                asyncio.run(serve_live_charts._auto_connect_tws_live())
+            self.assertEqual(rt.app_mode, "ibkr")
+            self.assertEqual(rt.ibkr_cfg.target, "tws_live")
+            self.assertEqual(rt.ibkr_cfg.resolve_port(), 7496)
+            self.assertFalse(rt.risk_cfg.live_armed)
+        finally:
+            rt.app_mode = orig_mode
+            rt.ibkr_cfg.target = orig_target
+            rt.ibkr_cfg.port = orig_port
+            rt.risk_cfg.live_armed = orig_armed
 
 
 if __name__ == "__main__":

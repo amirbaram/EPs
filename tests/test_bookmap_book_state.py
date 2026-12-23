@@ -106,6 +106,92 @@ class TestBookmapBookState(unittest.TestCase):
         self.assertEqual(levels.get("WHOLE"), 138.0)
         self.assertEqual(levels.get("HALF"), 138.5)
 
+    def test_seed_session_vwap_matches_live_charts_globex_and_avoids_double_count(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+        from live_charts.bar_cache import compute_overlays
+
+        et = ZoneInfo("America/New_York")
+
+        # Futures (NQ): session resets at 18:00 ET
+        # Bar 0 at 17:50 ET (prior session, far-away price 29000 must be ignored!)
+        # Bars 1..3 at 18:00, 18:05, 18:10 ET (current Globex session)
+        t_prev = int(dt.datetime(2026, 12, 21, 17, 50, tzinfo=et).timestamp())
+        t_s0 = int(dt.datetime(2026, 12, 21, 18, 0, tzinfo=et).timestamp())
+        nq_bars = [
+            {"time": t_prev, "open": 29000.0, "high": 29010.0, "low": 28990.0, "close": 29000.0, "volume": 5000.0},
+            {"time": t_s0, "open": 28000.0, "high": 28020.0, "low": 27990.0, "close": 28010.0, "volume": 100.0},
+            {"time": t_s0 + 300, "open": 28010.0, "high": 28040.0, "low": 28000.0, "close": 28030.0, "volume": 200.0},
+            {"time": t_s0 + 600, "open": 28030.0, "high": 28050.0, "low": 28020.0, "close": 28040.0, "volume": 300.0},
+        ]
+        book_nq = OrderBookState(resolve_instrument("NQ"))
+        seeded_nq = book_nq.seed_session_vwap_from_bars(nq_bars)
+        self.assertEqual(seeded_nq, 3)
+        expected_nq = compute_overlays(nq_bars, is_future=True, tf="5m")["vwap"][-1]["value"]
+        self.assertAlmostEqual(book_nq.compute_vwap()["vwap"], expected_nq, delta=0.05)
+        self.assertEqual(book_nq.hod, 28050.0)
+        self.assertEqual(book_nq.lod, 27990.0)
+
+        # Cutoff excludes the overlapping 18:10 bar (18:10..18:15) so ticks do not double-count
+        seeded_cut = book_nq.seed_session_vwap_from_bars(nq_bars, cutoff_ts_s=t_s0 + 700)
+        self.assertEqual(seeded_cut, 2)
+        expected_cut = compute_overlays(nq_bars[:-1], is_future=True, tf="5m")["vwap"][-1]["value"]
+        self.assertAlmostEqual(book_nq.compute_vwap()["vwap"], expected_cut, delta=0.05)
+
+        # Equities (ANT): session resets at 04:00 ET
+        t_eq_prev = int(dt.datetime(2026, 12, 22, 3, 55, tzinfo=et).timestamp())
+        t_eq0 = int(dt.datetime(2026, 12, 22, 4, 0, tzinfo=et).timestamp())
+        eq_bars = [
+            {"time": t_eq_prev, "open": 200.0, "high": 201.0, "low": 199.0, "close": 200.0, "volume": 9000.0},
+            {"time": t_eq0, "open": 144.0, "high": 145.0, "low": 143.5, "close": 144.5, "volume": 500.0},
+            {"time": t_eq0 + 300, "open": 144.5, "high": 146.0, "low": 144.2, "close": 145.5, "volume": 1000.0},
+        ]
+        book_ant = OrderBookState(resolve_instrument("ANT"))
+        seeded_ant = book_ant.seed_session_vwap_from_bars(eq_bars)
+        self.assertEqual(seeded_ant, 2)
+        expected_ant = compute_overlays(eq_bars, is_future=False, tf="5m")["vwap"][-1]["value"]
+        self.assertAlmostEqual(book_ant.compute_vwap()["vwap"], expected_ant, delta=0.05)
+
+    def test_sil_and_si_ibkr_symbol_trading_class_and_exec_mapping(self):
+        from types import SimpleNamespace
+        from bookmap.config import IBKRConfig, RiskConfig, canonical_symbol_from_ib_contract
+        from bookmap.ib_exec_client import IBExecClient
+
+        sil_spec = resolve_instrument("SIL")
+        si_spec = resolve_instrument("SI")
+        self.assertEqual(sil_spec.ib_query_symbol, "SI")
+        self.assertEqual(sil_spec.trading_class, "SIL")
+        self.assertEqual(sil_spec.multiplier, 1000.0)
+        self.assertEqual(si_spec.ib_query_symbol, "SI")
+        self.assertEqual(si_spec.trading_class, "SI")
+        self.assertEqual(si_spec.multiplier, 5000.0)
+
+        c_sil = SimpleNamespace(symbol="SI", tradingClass="SIL", secType="FUT", multiplier="1000")
+        c_sil_no_tc = SimpleNamespace(symbol="SI", tradingClass="", secType="FUT", multiplier="1000")
+        c_si = SimpleNamespace(symbol="SI", tradingClass="SI", secType="FUT", multiplier="5000")
+        c_sic = SimpleNamespace(symbol="SIC", tradingClass="SIC", secType="FUT", multiplier="100")
+
+        self.assertEqual(canonical_symbol_from_ib_contract(c_sil), "SIL")
+        self.assertEqual(canonical_symbol_from_ib_contract(c_sil_no_tc), "SIL")
+        self.assertEqual(canonical_symbol_from_ib_contract(c_si), "SI")
+        self.assertEqual(canonical_symbol_from_ib_contract(c_sic), "SIC")
+
+        # IBExecClient position P&L and order symbol must resolve to SIL with 1000 multiplier (NOT 5000)
+        exec_cli = IBExecClient(IBKRConfig(), RiskConfig())
+        exec_cli.update_market_ref("SIL", 42.00)
+        pos = exec_cli._build_position_state(c_sil, 2, 41000.0)  # avgCost = 41.00 * 1000
+        self.assertEqual(pos.symbol, "SIL")
+        self.assertAlmostEqual(pos.avg_cost, 41.00, places=4)
+        self.assertAlmostEqual(pos.unrealized_pnl, 2000.0, places=2)  # (42 - 41) * 2 * 1000
+
+        fake_trade = SimpleNamespace(
+            contract=c_sil,
+            order=SimpleNamespace(orderId=7, permId=77, parentId=0, action="SELL", orderType="LMT", totalQuantity=2, lmtPrice=43.0, auxPrice=None, tif="GTC", ocaGroup="", algoStrategy="Off", transmit=True, clientId=301),
+            orderStatus=SimpleNamespace(status="Submitted", filled=0, avgFillPrice=0.0),
+        )
+        ost = exec_cli._trade_to_state(fake_trade)
+        self.assertEqual(ost.symbol, "SIL")
+
 
 if __name__ == "__main__":
     unittest.main()

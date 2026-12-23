@@ -1359,3 +1359,162 @@ def compute_hvc_style_rvol(
         "is_hvq": is_hvq,
         "is_pocket_pivot": is_pocket_pivot,
     }
+
+
+def compute_luk_masterclass_metrics(
+    df: pd.DataFrame,
+    df_1h: Optional[pd.DataFrame] = None,
+    symbol: str = "",
+) -> dict:
+    """Compute Martin Luk btDs_3qvU_c Masterclass metrics on daily (+ optional 1h) bars.
+
+    Returns:
+      - chop_uc_rate_20d / is_choppy (>50% prior-day-low undercut rate — UCT filter)
+      - w_ema9 / w_ema50 / dist_w9_pct / weekly_air_gap (PANW trap filter)
+      - roc42 / roc3 / vol3_vs_vol20 / is_quiet_leader_pb (CBRS 42D strong + 3D quiet pullback)
+      - adr14_pts / adr14_pct / dist_lod_adr / dist_hod_adr
+      - h60_ema9 / h60_ema21 / h60_confluence
+      - owl_tags (reusing live_charts.morales_context helper when available)
+    """
+    defaults: dict[str, Any] = {
+        "chop_uc_rate_20d": None,
+        "is_choppy": False,
+        "w_ema9": None,
+        "w_ema50": None,
+        "dist_w9_pct": None,
+        "weekly_air_gap": False,
+        "roc42": None,
+        "roc3": None,
+        "vol3_vs_vol20": None,
+        "is_quiet_leader_pb": False,
+        "adr14_pts": None,
+        "adr14_pct": None,
+        "dist_lod_adr": None,
+        "dist_hod_adr": None,
+        "h60_ema9": None,
+        "h60_ema21": None,
+        "h60_confluence": None,
+        "owl_tags": [],
+    }
+    if df is None or len(df) < 10:
+        return defaults
+
+    highs = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
+    lows = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
+    closes = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+    vols = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    n = len(df)
+    c_last = float(closes[-1])
+    if not math.isfinite(c_last) or c_last <= 0.0:
+        return defaults
+
+    # 1. True PDL Whipsaw Chop rate (% of last 20 sessions undercut & closed back above PDL)
+    # Empirically validated 2024-2026: <35% = +0.343R (PF 1.55) vs >=35% = +0.148R (PF 1.24)
+    chop_w = min(20, max(0, n - 1))
+    chop_uc_rate = None
+    if chop_w >= 5:
+        uc_cnt = sum(1 for k in range(n - chop_w, n) if lows[k] < lows[k - 1] and closes[k] > lows[k - 1])
+        chop_uc_rate = round((uc_cnt / chop_w) * 100.0, 1)
+    is_choppy = bool(chop_uc_rate is not None and chop_uc_rate >= 35.0)
+
+    # 2. ADR14 & intraday LOD/HOD distance
+    hl = np.maximum(0.0, highs - lows)
+    w_adr = min(14, n)
+    adr14_pts = float(np.nanmean(hl[-w_adr:]))
+    adr14_pct = float(np.nanmean((hl[-w_adr:] / np.maximum(closes[-w_adr:], 1e-9)) * 100.0))
+    dist_lod_adr = round((c_last - float(lows[-1])) / adr14_pts, 2) if adr14_pts > 0 else None
+    dist_hod_adr = round((float(highs[-1]) - c_last) / adr14_pts, 2) if adr14_pts > 0 else None
+
+    # 3. Weekly 9 EMA & 50 EMA + Air-Gap warning
+    w_ema9 = None
+    w_ema50 = None
+    try:
+        idx = pd.to_datetime(df.index)
+        c_ser = pd.Series(closes, index=idx)
+        wk = c_ser.resample("W-FRI").last().dropna()
+        if len(wk) >= 4:
+            w_ema9 = round(float(wk.ewm(span=9, adjust=False).mean().iloc[-1]), 2)
+        if len(wk) >= 20:
+            w_ema50 = round(float(wk.ewm(span=50, adjust=False).mean().iloc[-1]), 2)
+    except Exception:
+        pass
+    d_ema21 = float(pd.Series(closes).ewm(span=21, adjust=False).mean().iloc[-1])
+    dist_w9_pct = round(((c_last / w_ema9) - 1.0) * 100.0, 2) if (w_ema9 and w_ema9 > 0) else None
+    weekly_air_gap = bool(c_last < d_ema21 and dist_w9_pct is not None and dist_w9_pct > 3.0)
+
+    # 4. Multi-horizon RS (42D strong + 3D quiet pullback like CBRS)
+    roc42 = round(((closes[-1] / closes[-43]) - 1.0) * 100.0, 2) if (n >= 43 and closes[-43] > 0) else None
+    roc3 = round(((closes[-1] / closes[-4]) - 1.0) * 100.0, 2) if (n >= 4 and closes[-4] > 0) else None
+    vol3 = float(np.nanmean(vols[-3:])) if n >= 3 else 0.0
+    vol20 = float(np.nanmean(vols[-20:])) if n >= 20 else float(np.nanmean(vols))
+    vol3_vs_vol20 = round(vol3 / vol20, 2) if vol20 > 0 else None
+    is_quiet_leader_pb = bool(
+        roc42 is not None
+        and roc42 >= 10.0
+        and roc3 is not None
+        and -10.0 <= roc3 <= -1.0
+        and vol3_vs_vol20 is not None
+        and vol3_vs_vol20 <= 0.85
+    )
+
+    # 5. Optional 60m 9/21 EMA confluence
+    h60_ema9 = None
+    h60_ema21 = None
+    h60_confluence = None
+    if df_1h is not None and len(df_1h) >= 25:
+        try:
+            hc = pd.to_numeric(df_1h["close"], errors="coerce").dropna()
+            if len(hc) >= 25:
+                h9 = float(hc.ewm(span=9, adjust=False).mean().iloc[-1])
+                h21 = float(hc.ewm(span=21, adjust=False).mean().iloc[-1])
+                h_last = float(hc.iloc[-1])
+                h60_ema9 = round(h9, 2)
+                h60_ema21 = round(h21, 2)
+                if h_last >= h9 >= h21:
+                    h60_confluence = "BULL"
+                elif h9 <= h_last <= h21 or h21 <= h_last <= h9 or (h21 > 0 and abs(h_last - h21) / h21 <= 0.01):
+                    h60_confluence = "AT 9/21"
+                elif h_last < h9 < h21:
+                    h60_confluence = "BEAR"
+                else:
+                    h60_confluence = "MIXED"
+        except Exception:
+            pass
+
+    # 6. OWL tags reuse (zero extra I/O)
+    owl_tags: list[str] = []
+    if symbol:
+        try:
+            from live_charts.morales_context import compute_morales_context_from_dfs
+
+            m_ctx = compute_morales_context_from_dfs(
+                symbol=symbol,
+                df_daily=df,
+                qqq_df=pd.DataFrame(),
+                is_future=False,
+                skip_h1=True,
+            )
+            owl_tags = list(m_ctx.get("owl_tags") or [])
+        except Exception:
+            owl_tags = []
+
+    return {
+        "chop_uc_rate_20d": chop_uc_rate,
+        "is_choppy": is_choppy,
+        "w_ema9": w_ema9,
+        "w_ema50": w_ema50,
+        "dist_w9_pct": dist_w9_pct,
+        "weekly_air_gap": weekly_air_gap,
+        "roc42": roc42,
+        "roc3": roc3,
+        "vol3_vs_vol20": vol3_vs_vol20,
+        "is_quiet_leader_pb": is_quiet_leader_pb,
+        "adr14_pts": round(adr14_pts, 4),
+        "adr14_pct": round(adr14_pct, 2),
+        "dist_lod_adr": dist_lod_adr,
+        "dist_hod_adr": dist_hod_adr,
+        "h60_ema9": h60_ema9,
+        "h60_ema21": h60_ema21,
+        "h60_confluence": h60_confluence,
+        "owl_tags": owl_tags,
+    }

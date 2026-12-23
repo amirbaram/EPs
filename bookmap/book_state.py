@@ -57,7 +57,7 @@ class OrderBookState:
         self,
         spec: InstrumentSpec,
         pull_stack_window_sec: float = 5.0,
-        heatmap_history_len: int = 1200,
+        heatmap_history_len: int = 2400,
     ) -> None:
         self.spec = spec
         self.min_tick = spec.min_tick
@@ -105,6 +105,7 @@ class OrderBookState:
         self.last_trade_ts_ns: int = 0
         self.source: str = "sim"
         self.structural_levels: Dict[str, float] = {}
+        self.zones: List[Dict[str, Any]] = []
 
         # Rolling footprint window for diagonal imbalance (last 60s)
         self._recent_fp_events: Deque[Tuple[int, int, str, float]] = deque()
@@ -346,13 +347,86 @@ class OrderBookState:
 
         self.recent_trades.append(tick)
 
-        # Maintain 60s rolling footprint for diagonal imbalances
-        self._recent_fp_events.append((now_ns, tk, resolved_side, sz))
-        cutoff = now_ns - 60_000_000_000
-        while self._recent_fp_events and self._recent_fp_events[0][0] < cutoff:
-            self._recent_fp_events.popleft()
+        # Maintain 60s rolling footprint for diagonal imbalances (LIVE trades only — never backfill!)
+        if source != "ibkr_hist":
+            self._recent_fp_events.append((now_ns, tk, resolved_side, sz))
+            cutoff = now_ns - 60_000_000_000
+            while self._recent_fp_events and self._recent_fp_events[0][0] < cutoff:
+                self._recent_fp_events.popleft()
 
         return tick
+
+    def seed_session_vwap_from_bars(
+        self,
+        bars_5m: List[Dict[str, Any]],
+        cutoff_ts_s: Optional[int] = None,
+    ) -> int:
+        """Seed full-session VWAP/variance & HOD/LOD from 5m bars using the exact ET session boundary.
+
+        Resets accumulators first so re-hydrating never double-counts. Bars whose 5m window ends
+        after `cutoff_ts_s` are excluded from VWAP so subsequent live/backfill ticks extend cleanly.
+        """
+        if not bars_5m:
+            return 0
+        try:
+            from live_charts.bar_cache import _session_date_et
+        except Exception:
+            import datetime as _dt
+            from zoneinfo import ZoneInfo as _ZoneInfo
+
+            _et = _ZoneInfo("America/New_York")
+
+            def _session_date_et(ts_sec: int, is_future: bool) -> _dt.date:
+                d_et = _dt.datetime.fromtimestamp(int(ts_sec), tz=_et)
+                return (d_et + _dt.timedelta(hours=6) if is_future else d_et - _dt.timedelta(hours=4)).date()
+
+        valid_bars = []
+        for b in bars_5m:
+            try:
+                t = int(b.get("time") or 0)
+                if t <= 0:
+                    continue
+                hi = float(b.get("high") or 0.0)
+                lo = float(b.get("low") or 0.0)
+                cl = float(b.get("close") or 0.0)
+                if hi <= 0 or lo <= 0 or cl <= 0:
+                    continue
+                op = float(b.get("open") or cl)
+                vol = max(0.0, float(b.get("volume") or 0.0))
+                sd = _session_date_et(t, is_future=self.spec.is_future)
+                valid_bars.append((t, sd, op, hi, lo, cl, vol))
+            except Exception:
+                continue
+        if not valid_bars:
+            return 0
+
+        valid_bars.sort(key=lambda x: x[0])
+        latest_day = max(x[1] for x in valid_bars)
+        sess_bars = [x for x in valid_bars if x[1] == latest_day]
+        if not sess_bars:
+            return 0
+
+        self._vwap_pv = 0.0
+        self._vwap_p2v = 0.0
+        self._vwap_v = 0.0
+
+        seeded = 0
+        for t, _sd, op, hi, lo, cl, vol in sess_bars:
+            if self.open_price <= 0 and op > 0:
+                self.open_price = op
+            if self.hod <= 0 or hi > self.hod:
+                self.hod = hi
+            if self.lod <= 0 or lo < self.lod:
+                self.lod = lo
+            if cutoff_ts_s is not None and (t + 300) > int(cutoff_ts_s):
+                continue
+            typ = (hi + lo + cl) / 3.0
+            if vol > 0.0:
+                self._vwap_pv += typ * vol
+                self._vwap_p2v += (typ * typ) * vol
+                self._vwap_v += vol
+                seeded += 1
+        return seeded
 
     def compute_vwap(self) -> Dict[str, float]:
         if self._vwap_v <= 0:
@@ -515,10 +589,13 @@ class OrderBookState:
             ],
         }
 
-    def get_rolling_footprint(self) -> Dict[int, Tuple[float, float]]:
-        """Return {tick_idx: (buy_vol, sell_vol)} for the last 60 seconds."""
+    def get_rolling_footprint(self, now_ns: Optional[int] = None, window_sec: float = 60.0) -> Dict[int, Tuple[float, float]]:
+        """Return {tick_idx: (buy_vol, sell_vol)} for the active rolling window."""
+        cutoff = (int(now_ns) - int(window_sec * 1e9)) if now_ns is not None else None
         fp: Dict[int, List[float]] = {}
-        for _, tk, side, sz in self._recent_fp_events:
+        for ts, tk, side, sz in self._recent_fp_events:
+            if cutoff is not None and ts < cutoff:
+                continue
             row = fp.get(tk)
             if row is None:
                 row = [0.0, 0.0]
@@ -575,4 +652,5 @@ class OrderBookState:
             "trades": trades,
             "profile": self.get_profile_payload(),
             "structural_levels": self.get_all_levels(),
+            "zones": list(self.zones),
         }

@@ -26,11 +26,21 @@ IBKR_PORT_PRESETS: Dict[str, int] = {
 LIVE_PORTS = {4001, 7496}
 PAPER_PORTS = {4002, 7497}
 
-# Cross-symbol execution proxy pairs (chart full-size liquidity while executing micro contracts, or vice versa)
+# Cross-symbol execution proxy groups (chart full-size liquidity while executing smaller/micro contracts, or vice versa)
+PROXY_GROUPS: List[Tuple[str, ...]] = [
+    ("NQ", "MNQ", "NNQ"),
+    ("ES", "MES", "NES"),
+    ("GC", "MGC", "1OZ"),
+    ("SI", "SIL", "SIC"),
+    ("BTC", "MBT"),
+    ("ETH", "MET"),
+]
+
 MICRO_PROXY_MAP: Dict[str, str] = {
     "NQ": "MNQ",
     "ES": "MES",
     "GC": "MGC",
+    "SI": "SIL",
     "BTC": "MBT",
     "ETH": "MET",
 }
@@ -40,9 +50,15 @@ DEFAULT_BLOCK_THRESHOLDS: Dict[str, float] = {
     "NQ": 10.0,
     "ES": 25.0,
     "MNQ": 50.0,
+    "NNQ": 100.0,
     "MES": 100.0,
+    "NES": 100.0,
     "GC": 15.0,
     "MGC": 40.0,
+    "1OZ": 50.0,
+    "SI": 10.0,
+    "SIL": 25.0,
+    "SIC": 50.0,
     "CL": 20.0,
     "BTC": 5.0,
     "MBT": 20.0,
@@ -51,13 +67,34 @@ DEFAULT_BLOCK_THRESHOLDS: Dict[str, float] = {
 }
 
 
+def default_stop_points(spec: "InstrumentSpec") -> float:
+    """Sensible default stop-loss distance in price points / dollars (identical across proxy pairs)."""
+    sym = spec.symbol.upper()
+    if sym in ("NQ", "MNQ", "NNQ"):
+        return 25.0
+    if sym in ("ES", "MES", "NES"):
+        return 5.0
+    if sym in ("GC", "MGC", "1OZ"):
+        return 5.0
+    if sym in ("SI", "SIL", "SIC"):
+        return 0.20
+    if sym == "CL":
+        return 0.25
+    if sym in ("BTC", "MBT"):
+        return 200.0
+    if sym in ("ETH", "MET"):
+        return 15.0
+    if not spec.is_future:
+        return 1.00
+    return round(spec.min_tick * 12, spec.price_decimals)
+
+
 def execution_symbol_choices(chart_symbol: str) -> List[str]:
-    """Return allowed execution contract choices for a chart symbol (e.g. NQ -> ['NQ', 'MNQ'])."""
+    """Return allowed execution contract choices for a chart symbol (e.g. GC -> ['GC', 'MGC', '1OZ'])."""
     sym = str(chart_symbol or "MNQ").strip().upper().lstrip("/")
-    if sym in MICRO_PROXY_MAP:
-        return [sym, MICRO_PROXY_MAP[sym]]
-    if sym in FULL_PROXY_MAP:
-        return [sym, FULL_PROXY_MAP[sym]]
+    for group in PROXY_GROUPS:
+        if sym in group:
+            return [sym] + [s for s in group if s != sym]
     return [sym]
 
 
@@ -94,8 +131,8 @@ def _env_or_dotenv(key: str, default: str = "") -> str:
 @dataclass
 class IBKRConfig:
     host: str = "127.0.0.1"
-    target: str = "tws_paper"  # gateway_paper | tws_paper | gateway_live | tws_live
-    port: int = 7497
+    target: str = "tws_live"  # gateway_paper | tws_paper | gateway_live | tws_live
+    port: int = 7496
     # Dedicated IDs avoiding existing EPs scripts (180–279)
     exec_client_id: int = 301
     data_client_id: int = 302
@@ -104,6 +141,7 @@ class IBKRConfig:
     tbt_resub_cooldown_sec: float = 15.0
     use_extra_bidask_tbt: bool = False
     equity_venue_override: str = ""  # "" => SMART (isSmartDepth=True), else ISLAND/ARCA/NYSE
+    equity_depth_rows: int = 20  # 10..50 rows/side for US equities (CME futures capped at 10 by IBKR)
     connect_timeout_sec: float = 4.0
 
     def resolve_port(self) -> int:
@@ -171,6 +209,7 @@ class RiskConfig:
     sizing_mode: str = "risk"  # "risk" | "fixed"
     default_stop_ticks: int = 12
     default_equity_stop_ticks: int = 100  # $1.00 on US equities ($0.01 tick)
+    default_stop_pts: float = 0.0  # When > 0, overrides legacy tick-based SL defaults across proxy pairs
     default_tp1_r: float = 1.0
     default_tp2_r: float = 2.0
     default_tif: str = "DAY"  # "DAY" | "GTC" | "ERL" | "EPD"
@@ -181,6 +220,9 @@ class RiskConfig:
     live_armed: bool = False
     reverse_unlocked: bool = False
     allow_outside_rth: bool = True
+    account_equity_usd: float = 100_000.0
+    max_pos_pct: float = 25.0
+    max_pos_cap_enabled: bool = True
 
     def max_qty_for(self, spec: "InstrumentSpec") -> int:
         if spec.is_micro_future:
@@ -208,6 +250,12 @@ class InstrumentSpec:
     default_qty: int = 1
     base_price: float = 100.0
     description: str = ""
+    ib_symbol: str = ""  # Optional override when IBKR models contract under another root symbol (e.g. SIL -> SI)
+    trading_class: str = ""  # Optional IBKR tradingClass filter (e.g. SIL vs SI)
+
+    @property
+    def ib_query_symbol(self) -> str:
+        return self.ib_symbol or self.symbol
 
     @property
     def is_future(self) -> bool:
@@ -215,7 +263,7 @@ class InstrumentSpec:
 
     @property
     def is_micro_future(self) -> bool:
-        return self.is_future and self.symbol.upper() in {"MNQ", "MES", "MGC", "MBT", "MET"}
+        return self.is_future and self.symbol.upper() in {"MNQ", "NNQ", "MES", "NES", "MGC", "1OZ", "SIL", "SIC", "MBT", "MET"}
 
     def to_dict(self) -> dict:
         return {
@@ -268,6 +316,20 @@ DEFAULT_INSTRUMENTS: Dict[str, InstrumentSpec] = {
         base_price=21450.00,
         description="E-mini Nasdaq-100 Futures",
     ),
+    "NNQ": InstrumentSpec(
+        symbol="NNQ",
+        sec_type="FUT",
+        exchange="CME",
+        min_tick=0.50,
+        multiplier=0.20,
+        num_rows=10,
+        is_smart_depth=False,
+        price_decimals=2,
+        default_group_ticks=1,
+        default_qty=5,
+        base_price=21450.00,
+        description="E-nano Nasdaq-100 Futures (CME)",
+    ),
     "MES": InstrumentSpec(
         symbol="MES",
         sec_type="FUT",
@@ -296,6 +358,20 @@ DEFAULT_INSTRUMENTS: Dict[str, InstrumentSpec] = {
         base_price=6025.00,
         description="E-mini S&P 500 Futures",
     ),
+    "NES": InstrumentSpec(
+        symbol="NES",
+        sec_type="FUT",
+        exchange="CME",
+        min_tick=0.50,
+        multiplier=0.50,
+        num_rows=10,
+        is_smart_depth=False,
+        price_decimals=2,
+        default_group_ticks=1,
+        default_qty=5,
+        base_price=6025.00,
+        description="E-nano S&P 500 Futures (CME)",
+    ),
     "MGC": InstrumentSpec(
         symbol="MGC",
         sec_type="FUT",
@@ -323,6 +399,65 @@ DEFAULT_INSTRUMENTS: Dict[str, InstrumentSpec] = {
         default_qty=1,
         base_price=2680.00,
         description="Gold Futures",
+    ),
+    "1OZ": InstrumentSpec(
+        symbol="1OZ",
+        sec_type="FUT",
+        exchange="COMEX",
+        min_tick=0.25,
+        multiplier=1.0,
+        num_rows=10,
+        is_smart_depth=False,
+        price_decimals=2,
+        default_group_ticks=1,
+        default_qty=5,
+        base_price=2680.00,
+        description="1-Ounce Gold Futures (COMEX)",
+    ),
+    "SI": InstrumentSpec(
+        symbol="SI",
+        sec_type="FUT",
+        exchange="COMEX",
+        min_tick=0.005,
+        multiplier=5000.0,
+        num_rows=10,
+        is_smart_depth=False,
+        price_decimals=3,
+        default_group_ticks=1,
+        default_qty=1,
+        base_price=31.500,
+        description="Silver Futures (COMEX)",
+        trading_class="SI",
+    ),
+    "SIL": InstrumentSpec(
+        symbol="SIL",
+        sec_type="FUT",
+        exchange="COMEX",
+        min_tick=0.005,
+        multiplier=1000.0,
+        num_rows=10,
+        is_smart_depth=False,
+        price_decimals=3,
+        default_group_ticks=1,
+        default_qty=1,
+        base_price=31.500,
+        description="Micro Silver Futures (COMEX)",
+        ib_symbol="SI",
+        trading_class="SIL",
+    ),
+    "SIC": InstrumentSpec(
+        symbol="SIC",
+        sec_type="FUT",
+        exchange="COMEX",
+        min_tick=0.01,
+        multiplier=100.0,
+        num_rows=10,
+        is_smart_depth=False,
+        price_decimals=2,
+        default_group_ticks=1,
+        default_qty=2,
+        base_price=31.50,
+        description="100-Ounce Silver Futures (COMEX)",
     ),
     "CL": InstrumentSpec(
         symbol="CL",
@@ -456,17 +591,24 @@ DEFAULT_INSTRUMENTS: Dict[str, InstrumentSpec] = {
 def resolve_instrument(
     symbol: str,
     venue_override: Optional[str] = None,
+    equity_depth_rows: Optional[int] = None,
 ) -> InstrumentSpec:
     """Resolve symbol into an InstrumentSpec with safe asset-class routing defaults."""
     clean = str(symbol or "MNQ").strip().upper().lstrip("/")
+    clamped_eq_rows = max(10, min(50, int(equity_depth_rows))) if equity_depth_rows is not None else None
     if clean in DEFAULT_INSTRUMENTS:
         spec = DEFAULT_INSTRUMENTS[clean]
-        if not spec.is_future and venue_override:
-            ov = venue_override.strip().upper()
-            if ov and ov != "SMART":
-                return InstrumentSpec(
-                    **{**spec.__dict__, "exchange": ov, "is_smart_depth": False}
-                )
+        if not spec.is_future:
+            updates: Dict[str, object] = {}
+            if venue_override:
+                ov = venue_override.strip().upper()
+                if ov and ov != "SMART":
+                    updates["exchange"] = ov
+                    updates["is_smart_depth"] = False
+            if clamped_eq_rows is not None:
+                updates["num_rows"] = clamped_eq_rows
+            if updates:
+                return InstrumentSpec(**{**spec.__dict__, **updates})
         return spec
 
     # Generic US equity fallback (SMART aggregated BookTrader L2)
@@ -479,7 +621,7 @@ def resolve_instrument(
         currency="USD",
         min_tick=0.01,
         multiplier=1.0,
-        num_rows=20,
+        num_rows=clamped_eq_rows if clamped_eq_rows is not None else 20,
         is_smart_depth=is_smart,
         price_decimals=2,
         default_group_ticks=1,
@@ -487,6 +629,32 @@ def resolve_instrument(
         base_price=100.00,
         description=f"{clean} US Equity",
     )
+
+
+def canonical_symbol_from_ib_contract(contract: Any) -> str:
+    """Map an IBKR contract back to our canonical symbol (e.g. SI/tradingClass=SIL/mult=1000 -> SIL)."""
+    if contract is None:
+        return ""
+    sym = str(getattr(contract, "symbol", "") or "").upper()
+    tc = str(getattr(contract, "tradingClass", "") or "").upper()
+    sec = str(getattr(contract, "secType", "") or "").upper()
+    if sec == "FUT" or any(k.is_future and k.ib_query_symbol == sym for k in DEFAULT_INSTRUMENTS.values()):
+        if tc and tc in DEFAULT_INSTRUMENTS:
+            tc_spec = DEFAULT_INSTRUMENTS[tc]
+            if tc_spec.is_future and tc_spec.ib_query_symbol == sym:
+                return tc
+        mult_raw = getattr(contract, "multiplier", None)
+        if mult_raw not in (None, ""):
+            try:
+                mult_val = float(mult_raw)
+                for k, sp in DEFAULT_INSTRUMENTS.items():
+                    if sp.is_future and sp.ib_query_symbol == sym:
+                        tol = max(1e-6, sp.multiplier * 0.01)
+                        if abs(mult_val - sp.multiplier) <= tol:
+                            return k
+            except Exception:
+                pass
+    return sym
 
 
 def price_to_tick(price: float, min_tick: float) -> int:
@@ -526,7 +694,7 @@ def compute_risk_qty(
     if dist <= 0 or multiplier <= 0 or risk_dollars <= 0:
         return max(0, int(min_qty))
     per_unit_risk = dist * float(multiplier)
-    raw_qty = math.floor(float(risk_dollars) / per_unit_risk)
+    raw_qty = math.floor((float(risk_dollars) / per_unit_risk) + 1e-9)
     if raw_qty < min_qty:
         return int(min_qty)
     return int(min(raw_qty, max_qty))

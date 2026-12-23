@@ -38,6 +38,8 @@ def load_eps_structural_levels(symbol: str) -> Dict[str, float]:
                 levels["EMA21"] = round(float(close_s.ewm(span=21, adjust=False).mean().iloc[-1]), 2)
             if len(close_s) >= 50:
                 levels["SMA50"] = round(float(close_s.rolling(50).mean().iloc[-1]), 2)
+            if len(close_s) >= 200:
+                levels["SMA200"] = round(float(close_s.rolling(200).mean().iloc[-1]), 2)
             if len(df) >= 20:
                 hi_win = df[col_h].astype(float).tail(252)
                 levels["52WH"] = round(float(hi_win.max()), 2)

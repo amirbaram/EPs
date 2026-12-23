@@ -48,9 +48,11 @@ class TestBookmapExecutionGuards(unittest.TestCase):
         single = build_bracket_order_specs(spec, req, 10, 11, 12, "OCA_1")
         self.assertEqual([o["transmit"] for o in single], [False, False, True])
         self.assertEqual(single[0]["lmtPrice"], 21450.25)
-        # Adaptive must NOT be attached to direct-routed CME futures, and outsideRth=False avoids Warning 2109
+        # Adaptive must NOT be attached to direct-routed CME futures; TP/SL legs ALWAYS allow outsideRth
         self.assertNotIn("algoStrategy", single[0])
-        self.assertFalse(single[0]["outsideRth"])
+        self.assertTrue(single[0]["outsideRth"])
+        self.assertTrue(single[1]["outsideRth"])  # TP LMT
+        self.assertTrue(single[2]["outsideRth"])  # SL STP
         # Bracket children omit manual ocaGroup so TWS allows in-place SL/TP drag-modify (no Error 10326/10327)
         self.assertEqual(single[1]["ocaGroup"], "")
         self.assertEqual(single[2]["ocaGroup"], "")
@@ -264,7 +266,79 @@ class TestBookmapExecutionGuards(unittest.TestCase):
         mnq = resolve_instrument("MNQ")
         fut_epd = build_single_order_spec(mnq, "BUY", "LMT", 1, limit_price=21450.0, tif="EPD", outside_rth=True)
         self.assertEqual(fut_epd["tif"], "EPD")
-        self.assertFalse(fut_epd["outsideRth"])
+        self.assertTrue(fut_epd["outsideRth"])
+
+        # Futures opening STP & STP LMT ALWAYS have outsideRth=True even if outside_rth=False
+        for sym in ("MNQ", "NQ", "GC", "1OZ", "SI", "SIC", "NNQ", "NES"):
+            fspec = resolve_instrument(sym)
+            stp_entry = build_single_order_spec(fspec, "BUY", "STP", 1, stop_price=fspec.base_price, outside_rth=False)
+            stplmt_entry = build_single_order_spec(
+                fspec, "SELL", "STP LMT", 1, limit_price=fspec.base_price, stop_price=fspec.base_price, outside_rth=False
+            )
+            self.assertTrue(stp_entry["outsideRth"], f"{sym} opening STP must allow outsideRth")
+            self.assertTrue(stplmt_entry["outsideRth"], f"{sym} opening STP LMT must allow outsideRth")
+
+            f_req = BracketRequest(
+                symbol=sym,
+                action="BUY",
+                qty=1,
+                entry_type="LMT",
+                entry_price=fspec.base_price,
+                stop_price=fspec.base_price - fspec.min_tick * 4,
+                tp1_price=fspec.base_price + fspec.min_tick * 4,
+                outside_rth=False,
+            )
+            legs = build_bracket_order_specs(fspec, f_req, 1, 2, 3, "OCA_TEST")
+            self.assertFalse(legs[0]["outsideRth"], f"{sym} LMT entry honors outside_rth=False")
+            self.assertTrue(legs[1]["outsideRth"], f"{sym} TP LMT must ALWAYS allow outsideRth")
+            self.assertTrue(legs[2]["outsideRth"], f"{sym} SL STP must ALWAYS allow outsideRth")
+
+        # Equity TP LMT ALWAYS has outsideRth=True (except ERL TIF) even when outside_rth=False
+        eq_bkt_req = BracketRequest(
+            symbol="NVDA",
+            action="BUY",
+            qty=10,
+            entry_type="LMT",
+            entry_price=140.0,
+            stop_price=139.0,
+            tp1_price=142.0,
+            outside_rth=False,
+        )
+        eq_legs = build_bracket_order_specs(eq_spec, eq_bkt_req, 10, 11, 12, "OCA_EQ")
+        self.assertFalse(eq_legs[0]["outsideRth"])
+        self.assertTrue(eq_legs[1]["outsideRth"])  # TP LMT forced True
+        self.assertFalse(eq_legs[2]["outsideRth"])  # Equity SL honors outside_rth=False
+
+        eq_tp_standalone = build_single_order_spec(eq_spec, "SELL", "LMT", 10, limit_price=145.0, outside_rth=False, is_take_profit=True)
+        self.assertTrue(eq_tp_standalone["outsideRth"])
+        eq_tp_erl = build_single_order_spec(eq_spec, "SELL", "LMT", 10, limit_price=145.0, tif="ERL", outside_rth=False, is_take_profit=True)
+        self.assertFalse(eq_tp_erl["outsideRth"])
+
+    def test_normalize_ibkr_avg_cost_futures_and_equities(self):
+        from types import SimpleNamespace
+        from bookmap.ib_exec_client import _normalize_ibkr_avg_cost
+
+        cases = [
+            ("NNQ", "FUT", 0.2, 5653.66, 28268.30, 0.2),
+            ("MNQ", "FUT", 2.0, 56536.60, 28268.30, 2.0),
+            ("NQ", "FUT", 20.0, 565366.00, 28268.30, 20.0),
+            ("1OZ", "FUT", 1.0, 2680.00, 2680.00, 1.0),
+            ("NVDA", "STK", "", 145.50, 145.50, 1.0),
+        ]
+        for sym, sec_type, cmult, raw_avg, exp_unit, exp_mult in cases:
+            spec = resolve_instrument(sym)
+            contract = SimpleNamespace(symbol=sym, secType=sec_type, multiplier=cmult)
+            unit_avg, mult = _normalize_ibkr_avg_cost(contract, spec, raw_avg)
+            self.assertAlmostEqual(unit_avg, exp_unit, places=4, msg=f"{sym} unit_avg mismatch")
+            self.assertAlmostEqual(mult, exp_mult, places=4, msg=f"{sym} mult mismatch")
+
+    def test_strict_risk_qty_never_forces_over_budget(self):
+        # MNQ ($2/pt) with 25 pt stop = $50/ct > $10 budget -> MUST return 0 when min_qty=0
+        self.assertEqual(compute_risk_qty(10.0, 28236.0, 28211.0, multiplier=2.0, min_qty=0), 0)
+        # NNQ ($0.20/pt) with 25 pt stop = $5/ct -> fits 2 contracts in $10 budget
+        self.assertEqual(compute_risk_qty(10.0, 28236.0, 28211.0, multiplier=0.2, min_qty=0), 2)
+        # MNQ with $60 budget and $50/ct -> fits 1 contract (never forces 2)
+        self.assertEqual(compute_risk_qty(60.0, 28236.0, 28211.0, multiplier=2.0, min_qty=0), 1)
 
 
 if __name__ == "__main__":

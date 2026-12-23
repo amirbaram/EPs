@@ -45,7 +45,7 @@ from bookmap.ib_exec_client import IBExecClient
 from bookmap.protocol import BracketRequest, OrderModifyRequest, OrderState, PositionState
 from bookmap.replay_engine import SimExecutionEngine
 from bookmap.schwab_data_client import SchwabDataClient
-from live_charts.alerts_engine import AlertsEngine
+from live_charts.alerts_engine import ALERT_TIMEFRAMES, AlertsEngine, PINE_GROUP_BY_CONDITION
 from live_charts.bar_cache import (
     BarSeries,
     TIMEFRAMES,
@@ -57,8 +57,14 @@ from live_charts.bar_cache import (
     load_local_daily_bars,
     normalize_tf,
 )
+from live_charts.focus_plan_store import build_focus_prep_board, save_focus_note
 from live_charts.ib_watchlist_client import DEFAULT_L1_LINES, IBWatchlistClient, MAX_IBKR_L1_LINES
 from live_charts.indicator_store import IndicatorStore
+from live_charts.morales_context import compute_morales_setup_context
+from live_charts.pine_indicators import (
+    compute_enabled_pine_indicators,
+    evaluate_pine_alert_signals,
+)
 from live_charts.rvol_engine import TimeMatchedRvolEngine
 from live_charts.watchlist_store import WatchlistStore
 
@@ -70,8 +76,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "live_charts" / "static"
 
 # --- Request Models ---
 class ConnectRequest(BaseModel):
-    mode: str = "replay"  # replay | ibkr
-    ibkr_target: str = "tws_paper"  # tws_paper | gateway_paper | tws_live | gateway_live | custom
+    mode: str = "ibkr"  # replay | ibkr
+    ibkr_target: str = "tws_live"  # tws_paper | gateway_paper | tws_live | gateway_live | custom
     ibkr_host: str = "127.0.0.1"
     ibkr_port: Optional[int] = None
     use_overnight: bool = True
@@ -91,14 +97,23 @@ class AlertRuleRequest(BaseModel):
     cooldown_sec: int = 300
     sound: bool = True
     auto_stream: bool = True
+    tf: Optional[str] = None
 
 
 class IndicatorConfigRequest(BaseModel):
+    symbol: Optional[str] = None
     ma_configs: Optional[List[Dict[str, Any]]] = None
     show_vwap: Optional[bool] = None
     show_levels: Optional[bool] = None
     show_owl_volume: Optional[bool] = None
     show_bid_ask: Optional[bool] = None
+    hide_past_labels: Optional[bool] = None
+    pine_indicators: Optional[Dict[str, bool]] = None
+    apply_as_default: bool = False
+
+
+class IndicatorResetRequest(BaseModel):
+    symbol: Optional[str] = None
 
 
 class AvwapAddRequest(BaseModel):
@@ -165,6 +180,23 @@ class RiskUpdateRequest(BaseModel):
     equity_overnight_routing: Optional[bool] = None
     split_bracket: Optional[bool] = None
     auto_breakeven_on_tp1: Optional[bool] = None
+    adaptive_mode: Optional[str] = None
+    account_equity_usd: Optional[float] = None
+    max_pos_pct: Optional[float] = None
+    max_pos_cap_enabled: Optional[bool] = None
+
+
+class FocusNoteRequest(BaseModel):
+    symbol: str
+    long_trigger: Optional[str] = None
+    short_flip: Optional[str] = None
+    inverse_proxy: Optional[str] = None
+    notes: Optional[str] = None
+    pinned: Optional[bool] = None
+
+
+class StopoutActionRequest(BaseModel):
+    action: str = "inc"  # inc | reset
 
 
 class ArmLiveRequest(BaseModel):
@@ -179,12 +211,15 @@ class DasEntryRequest(BaseModel):
     offset: float = 0.05
     entry_price: Optional[float] = None
     stop_price: Optional[float] = None
+    stop_mode: Optional[str] = None  # atr | pct | usd
+    stop_value: Optional[float] = None
     tp1_price: Optional[float] = None
     tp2_price: Optional[float] = None
     qty: Optional[int] = None
     attach_bracket: bool = True
     split_bracket: Optional[bool] = None
     tif: Optional[str] = None
+    adaptive: Optional[str] = None
     override_fat_finger: bool = False
 
 
@@ -194,7 +229,9 @@ class ModifyOrderBody(BaseModel):
     new_price: Optional[float] = None
     new_stop_price: Optional[float] = None
     new_qty: Optional[int] = None
+    new_order_type: Optional[str] = None
     override_fat_finger: bool = False
+    client_id: Optional[int] = None
 
 
 class ModifyBatchBody(BaseModel):
@@ -203,18 +240,55 @@ class ModifyBatchBody(BaseModel):
 
 class CancelOrderBody(BaseModel):
     order_id: int
+    client_id: Optional[int] = None
 
 
 class ActionBody(BaseModel):
     symbol: Optional[str] = None
-    action: str  # scale_25 | scale_50 | scale_75 | breakeven | trail_prior_bar | cancel_all | flatten
+    action: str  # scale_25 | scale_50 | scale_75 | scale_pct | breakeven | trail_prior_bar | cancel_all | flatten
+    pct: Optional[float] = None
+    buffer: float = 0.0
+    buffer_unit: str = "tks"  # tks | $
+
+
+class AutoTrailRequest(BaseModel):
+    symbol: Optional[str] = None
+    enabled: bool = True
+    tf: Optional[str] = None
+    buffer: float = 0.0
+    buffer_unit: str = "tks"  # tks | $
+
+
+def _compute_bars_atr14(bars: List[Dict[str, Any]], length: int = 14) -> Optional[float]:
+    """Compute Wilder ATR(length) for the given bar series (mean-TR fallback if sparse)."""
+    if not bars or len(bars) < 2:
+        return None
+    trs: List[float] = []
+    for i in range(1, len(bars)):
+        try:
+            hi = float(bars[i]["high"])
+            lo = float(bars[i]["low"])
+            pc = float(bars[i - 1]["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        trs.append(max(hi - lo, abs(hi - pc), abs(lo - pc)))
+    if not trs:
+        return None
+    if len(trs) < length:
+        avg = sum(trs) / len(trs)
+        return round(avg, 6) if avg > 0 else None
+    atr = sum(trs[:length]) / length
+    for tr in trs[length:]:
+        atr = (atr * (length - 1) + tr) / length
+    return round(atr, 6) if atr > 0 else None
 
 
 class LiveChartsRuntime:
     """Owns watchlists, multi-TF bar cache, live quotes, IBKR/Sim execution, and WS fan-out."""
 
     def __init__(self) -> None:
-        self.ibkr_cfg = IBKRConfig(target="tws_paper", port=7497, exec_client_id=321, data_client_id=322)
+        self.ibkr_cfg = IBKRConfig(target="tws_live", port=7496, exec_client_id=321, data_client_id=322)
+        self.auto_connect_ibkr: bool = os.environ.get("LIVE_CHARTS_AUTO_CONNECT", "").strip().lower() in ("1", "true", "yes")
         self.schwab_cfg = SchwabConfig()
         self.risk_cfg = RiskConfig()
 
@@ -232,7 +306,14 @@ class LiveChartsRuntime:
 
         self.quotes: Dict[str, Dict[str, Any]] = {}
         self.series_map: Dict[str, BarSeries] = {}
+        self._bars_fetched_at: Dict[str, float] = {}
         self.levels_map: Dict[str, Dict[str, float]] = {}
+        # In-memory ONLY — never persisted to disk so restarting never silently resumes live trailing
+        self.auto_trails: Dict[str, Dict[str, Any]] = {}
+        # Session Stop-Out Canary (Martin Luk Apr 28 -9R protection)
+        self.session_stopouts: int = 0
+        self._counted_stopout_ids: Set[int] = set()
+        self._last_pos_qty: Dict[str, Tuple[int, float]] = {}
 
         self.ws_clients: Set[WebSocket] = set()
         self._immediate_queue: "asyncio.Queue[Dict[str, Any]]" = asyncio.Queue(maxsize=2000)
@@ -262,6 +343,7 @@ class LiveChartsRuntime:
 
         self._tasks: List[asyncio.Task] = []
         self._stream_sync_task: Optional[asyncio.Task] = None
+        self._bar_fetch_tasks: Dict[str, asyncio.Task] = {}
         plan = self.store.compute_stream_plan(self.active_watchlist, self.active_symbol)
         self._seed_sim_watchlist(plan["active_symbols"])
         self._ensure_series(self.active_symbol, self.active_tf)
@@ -297,6 +379,42 @@ class LiveChartsRuntime:
             })
         return plan
 
+    def ensure_bar_fetch_task(
+        self, sym: str, norm_tf: str, use_rth: bool, use_overnight: bool
+    ) -> asyncio.Task:
+        """Return an in-flight deduplicated IBKR bar fetch task or spawn a shielded one.
+
+        Unlike wrapping fetch_bars directly in asyncio.wait_for, callers shield this task so
+        HTTP timeouts never cancel the underlying IBKR HMDS request; once completed, it updates
+        series_map and pushes a `chart_refresh` event over WebSocket if still active.
+        """
+        cache_key = f"{sym}:{norm_tf}:{int(use_rth)}"
+        existing = self._bar_fetch_tasks.get(cache_key)
+        if existing is not None and not existing.done():
+            return existing
+
+        async def _do_fetch() -> None:
+            try:
+                bars = await self.ib_data.fetch_bars(sym, norm_tf, use_rth, use_overnight)
+                if bars:
+                    spec = resolve_instrument(sym)
+                    self.series_map[f"{sym}:{norm_tf}"] = BarSeries(sym, norm_tf, spec.min_tick, bars)
+                    self._bars_fetched_at[cache_key] = time.monotonic()
+                    if sym == self.active_symbol and norm_tf == self.active_tf:
+                        self._enqueue_immediate({
+                            "type": "chart_refresh",
+                            "chart": self.get_bars_payload(sym, norm_tf),
+                        })
+            except Exception as exc:
+                logger.warning("background fetch_bars failed for %s %s: %s", sym, norm_tf, exc)
+            finally:
+                if self._bar_fetch_tasks.get(cache_key) is task:
+                    self._bar_fetch_tasks.pop(cache_key, None)
+
+        task = asyncio.create_task(_do_fetch())
+        self._bar_fetch_tasks[cache_key] = task
+        return task
+
     def _enqueue_immediate(self, payload: Dict[str, Any]) -> None:
         try:
             self._immediate_queue.put_nowait(payload)
@@ -304,9 +422,41 @@ class LiveChartsRuntime:
             pass
 
     def _on_order_event(self, order: OrderState) -> None:
+        try:
+            st = str(order.status or "").upper()
+            ot = str(order.order_type or "").upper()
+            oid = int(order.order_id or 0)
+            if st == "FILLED" and "STP" in ot and oid > 0 and oid not in self._counted_stopout_ids:
+                sym = str(order.symbol or "").upper()
+                prev = self._last_pos_qty.get(sym)
+                act = str(order.action or "").upper()
+                fill_px = float(order.avg_fill_price or order.stop_price or 0.0)
+                is_closing_loss = False
+                if prev is not None:
+                    pq, p_avg = prev
+                    if pq > 0 and act == "SELL":
+                        is_closing_loss = fill_px <= p_avg if (p_avg > 0 and fill_px > 0) else True
+                    elif pq < 0 and act == "BUY":
+                        is_closing_loss = fill_px >= p_avg if (p_avg > 0 and fill_px > 0) else True
+                if is_closing_loss:
+                    self._counted_stopout_ids.add(oid)
+                    self.session_stopouts += 1
+                    self._enqueue_immediate({
+                        "type": "session_stopouts",
+                        "session_stopouts": self.session_stopouts,
+                        "symbol": sym,
+                    })
+        except Exception:
+            pass
         self._enqueue_immediate(order.to_dict())
 
     def _on_position_event(self, pos: PositionState) -> None:
+        try:
+            sym = str(pos.symbol or "").upper()
+            if sym and int(pos.qty or 0) != 0:
+                self._last_pos_qty[sym] = (int(pos.qty), float(pos.avg_cost or 0.0))
+        except Exception:
+            pass
         self._enqueue_immediate(pos.to_dict())
 
     def _on_diagnostic(self, diag: Dict[str, Any]) -> None:
@@ -314,6 +464,40 @@ class LiveChartsRuntime:
 
     def _on_exec_error(self, diag: Dict[str, Any]) -> None:
         self._enqueue_immediate({"type": "diagnostic", **diag, "message": f"EXEC: {diag.get('message', '')}"})
+
+    def _needed_pine_groups_by_tf(self) -> Dict[str, Set[str]]:
+        by_tf: Dict[str, Set[str]] = {}
+        for r in self.alerts.rules:
+            if r.enabled and r.condition in PINE_GROUP_BY_CONDITION:
+                eff_tf = r.tf if r.tf in ALERT_TIMEFRAMES else "1D"
+                by_tf.setdefault(eff_tf, set()).add(PINE_GROUP_BY_CONDITION[r.condition])
+        return by_tf
+
+    def _series_lookup(self, sym: str, tf: str) -> Optional[List[Dict[str, Any]]]:
+        ser = self.series_map.get(f"{sym}:{tf}")
+        if ser and ser.bars:
+            return ser.bars
+        return None
+
+    def _eval_pine_signals_by_tf(self, sym: str, q: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]]:
+        by_tf = self._needed_pine_groups_by_tf()
+        if not by_tf:
+            return None
+        spec = resolve_instrument(sym)
+        out: Dict[str, Dict[str, Any]] = {}
+        for eff_tf, groups in by_tf.items():
+            bars = self._series_lookup(sym, eff_tf)
+            out[eff_tf] = evaluate_pine_alert_signals(
+                symbol=sym,
+                quote=q,
+                bars=bars,
+                tf=eff_tf,
+                is_future=spec.is_future,
+                min_tick=spec.min_tick,
+                series_lookup=self._series_lookup,
+                needed_groups=groups,
+            )
+        return out
 
     def _on_live_quote(self, q: Dict[str, Any]) -> None:
         sym = str(q.get("symbol", "")).upper()
@@ -336,12 +520,15 @@ class LiveChartsRuntime:
                         pts = compute_avwap_series(ser.bars, int(av["anchor_ts"]))
                         if pts:
                             live_avwaps.append((av["label"], float(pts[-1]["value"])))
+            pine_by_tf = self._eval_pine_signals_by_tf(sym, q)
             for ev in self.alerts.evaluate_quote(
                 q,
                 active_watchlist_syms=active_syms,
                 watchlist_map=wl_map,
                 live_vwap=live_vwap,
                 live_avwaps=live_avwaps,
+                series_lookup=self._series_lookup,
+                pine_signals_by_tf=pine_by_tf,
             ):
                 self._enqueue_immediate({"type": "alert_triggered", "alert": ev})
         except Exception:
@@ -360,6 +547,9 @@ class LiveChartsRuntime:
                 if ser and (last > 0 or vol_delta > 0):
                     ser.update_live_tick(last if last > 0 else ref, vol_delta)
                     self._dirty_bar = True
+            at_cfg = self.auto_trails.get(sym)
+            if at_cfg and at_cfg.get("enabled") and at_cfg.get("tf") != self.active_tf and (last > 0 or vol_delta > 0):
+                self._ensure_series(sym, at_cfg["tf"]).update_live_tick(last if last > 0 else ref, vol_delta)
         self._dirty_quotes = True
 
     def _seed_sim_watchlist(self, symbols: List[str]) -> None:
@@ -457,11 +647,36 @@ class LiveChartsRuntime:
         for k in ("HOD", "LOD"):
             if k in derived_lvls:
                 merged_lvls[k] = derived_lvls[k]
-        ind_cfg = self.indicators.get_config()
+        morales_ctx = compute_morales_setup_context(
+            sym,
+            intraday_bars=bars,
+            tf=norm_tf,
+            quote=self.quotes.get(sym),
+            qqq_quote=self.quotes.get("QQQ"),
+            is_future=spec.is_future,
+        )
+        if norm_tf not in ("1D", "1W") and not spec.is_future:
+            for mk, mv in (morales_ctx.get("daily_levels") or {}).items():
+                if mk not in merged_lvls and mv is not None:
+                    merged_lvls[mk] = mv
+        ind_cfg = self.indicators.get_config(sym)
         sym_avwaps = self.indicators.get_avwaps(sym)
+        pine_flags = ind_cfg.get("pine_indicators") or {}
+        pine_payload = compute_enabled_pine_indicators(
+            symbol=sym,
+            bars=bars,
+            tf=norm_tf,
+            min_tick=spec.min_tick,
+            is_future=spec.is_future,
+            pine_flags=pine_flags,
+            quote=self.quotes.get(sym),
+            series_lookup=self._series_lookup,
+            hide_past_labels=bool(ind_cfg.get("hide_past_labels", True)),
+        )
         return {
             "symbol": sym,
             "tf": norm_tf,
+            "tf_atr14": _compute_bars_atr14(bars),
             "instrument": spec.to_dict(),
             "bars": bars,
             "overlays": compute_overlays(
@@ -474,6 +689,8 @@ class LiveChartsRuntime:
             "levels": merged_lvls,
             "indicator_config": ind_cfg,
             "avwaps": sym_avwaps,
+            "pine": pine_payload,
+            "morales": morales_ctx,
         }
 
     def get_state_payload(self) -> Dict[str, Any]:
@@ -498,18 +715,148 @@ class LiveChartsRuntime:
             "chart": self.get_bars_payload(self.active_symbol, self.active_tf),
             "orders": orders,
             "positions": positions,
+            "auto_trails": dict(self.auto_trails),
+            "session_stopouts": self.session_stopouts,
             "alerts": {"rules": self.alerts.list_rules(), "events": self.alerts.list_events()},
-            "indicators": self.indicators.get_config(),
+            "indicators": self.indicators.get_config(self.active_symbol),
             "health": self.get_health_payload(),
             "port_presets": IBKR_PORT_PRESETS,
         }
+
+    def compute_trail_target(self, sym: str, tf: str, pos_qty: int, buffer: float = 0.0, buffer_unit: str = "tks") -> Tuple[Optional[float], Optional[Dict[str, Any]]]:
+        spec = resolve_instrument(sym)
+        ser = self._ensure_series(sym, tf)
+        pb = ser.prior_completed_bar()
+        if not pb:
+            return None, None
+        raw_buf = max(0.0, float(buffer or 0.0))
+        buf_px = raw_buf if str(buffer_unit).lower() in ("$", "pts") else raw_buf * spec.min_tick
+        if pos_qty > 0:
+            target = quantize_price(float(pb["low"]) - buf_px, spec.min_tick)
+        else:
+            target = quantize_price(float(pb["high"]) + buf_px, spec.min_tick)
+        return target, pb
+
+    async def execute_trail_prior_bar(
+        self,
+        sym: str,
+        tf: str,
+        buffer: float = 0.0,
+        buffer_unit: str = "tks",
+        ratchet_only: bool = False,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        sym = sym.upper()
+        norm_tf = normalize_tf(tf)
+        use_ib = self.active_exec_target() == "ibkr"
+        if use_ib:
+            await self.ib_exec.sync_open_orders(sym)
+        positions = self.ib_exec.get_all_positions() if use_ib else self.sim_exec.get_all_positions()
+        pos = next((p for p in positions if p.symbol == sym), None)
+        if not pos or pos.qty == 0:
+            return False, f"No open position in {sym} to trail.", {"disarm": True}
+
+        target_stop, pb = self.compute_trail_target(sym, norm_tf, int(pos.qty), buffer=buffer, buffer_unit=buffer_unit)
+        if target_stop is None or pb is None:
+            return False, "No prior completed bar available.", {}
+
+        q = self.quotes.get(sym, {})
+        ref_px = float(q.get("bid" if pos.qty > 0 else "ask") or q.get("last") or 0.0)
+        if ref_px > 0:
+            if pos.qty > 0 and target_stop >= ref_px:
+                return False, f"Prior {norm_tf} bar low {target_stop} is at/above current price {ref_px} — moving stop there would trigger immediately.", {}
+            if pos.qty < 0 and target_stop <= ref_px:
+                return False, f"Prior {norm_tf} bar high {target_stop} is at/below current price {ref_px} — moving stop there would trigger immediately.", {}
+
+        exit_action = "SELL" if pos.qty > 0 else "BUY"
+        open_orders = self.ib_exec.get_open_orders(sym) if use_ib else self.sim_exec.get_open_orders(sym)
+        stops = [o for o in open_orders if o.order_type in ("STP", "STP LMT") and o.action.upper() == exit_action]
+        if not stops:
+            return False, f"No protective exit stop orders for {sym}.", {"disarm": True}
+
+        moved_orders: List[Dict[str, Any]] = []
+        skipped_ratchet = 0
+        for s in stops:
+            cur_stp = s.stop_price
+            if ratchet_only and cur_stp is not None:
+                if pos.qty > 0 and target_stop <= float(cur_stp):
+                    skipped_ratchet += 1
+                    continue
+                if pos.qty < 0 and target_stop >= float(cur_stp):
+                    skipped_ratchet += 1
+                    continue
+            req = OrderModifyRequest(order_id=s.order_id, symbol=sym, new_stop_price=target_stop)
+            if use_ib:
+                ok, _, mo = await self.ib_exec.modify_order(req)
+            else:
+                ok, _, mo = self.sim_exec.modify_order(req)
+            if ok and mo:
+                moved_orders.append(mo.to_dict())
+        return True, "ok", {
+            "tf": norm_tf,
+            "stop_price": target_stop,
+            "buffer": float(buffer or 0.0),
+            "buffer_unit": str(buffer_unit),
+            "orders": moved_orders,
+            "skipped_ratchet": skipped_ratchet,
+        }
+
+    def _emit_auto_trail_state(self, message: str = "", severity: str = "ok") -> None:
+        self._enqueue_immediate({
+            "type": "auto_trail_state",
+            "auto_trails": dict(self.auto_trails),
+            "message": message,
+            "severity": severity,
+        })
 
     async def start_background_tasks(self) -> None:
         self._tasks = [
             asyncio.create_task(self._sim_tick_loop()),
             asyncio.create_task(self._broadcast_loop()),
             asyncio.create_task(self._tws_sync_loop()),
+            asyncio.create_task(self._auto_trail_loop()),
         ]
+
+    async def _auto_trail_loop(self) -> None:
+        """Evaluates armed Auto-Trail symbols every 0.5s; ratchets stops ONLY on new candle close."""
+        while True:
+            try:
+                for sym, cfg in list(self.auto_trails.items()):
+                    if not cfg.get("enabled"):
+                        continue
+                    tf = cfg.get("tf") or self.active_tf
+                    ser = self._ensure_series(sym, tf)
+                    pb = ser.prior_completed_bar()
+                    if not pb:
+                        continue
+                    pb_ts = int(pb["time"])
+                    if pb_ts <= int(cfg.get("last_completed_ts", 0)):
+                        continue
+                    cfg["last_completed_ts"] = pb_ts
+                    ok, msg, res = await self.execute_trail_prior_bar(
+                        sym,
+                        tf,
+                        buffer=float(cfg.get("buffer", 0.0)),
+                        buffer_unit=str(cfg.get("buffer_unit", "tks")),
+                        ratchet_only=True,
+                    )
+                    if res.get("disarm"):
+                        self.auto_trails.pop(sym, None)
+                        self._emit_auto_trail_state(f"Auto-Trail stopped on {sym}: {msg}", severity="warn")
+                    elif ok and res.get("orders"):
+                        cfg["last_moved_price"] = res["stop_price"]
+                        cfg["last_status"] = f"Moved → {res['stop_price']}"
+                        self._emit_auto_trail_state(
+                            f"Auto-Trail ({tf}) {sym}: moved {len(res['orders'])} stop(s) → {res['stop_price']}",
+                            severity="ok",
+                        )
+                    elif ok and res.get("skipped_ratchet"):
+                        cfg["last_status"] = f"Held (ratchet kept tighter stop)"
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("auto_trail_loop warning: %s", exc)
+                await asyncio.sleep(1.0)
 
     async def stop_background_tasks(self) -> None:
         for t in self._tasks:
@@ -522,6 +869,9 @@ class LiveChartsRuntime:
         while True:
             try:
                 if self.app_mode == "replay":
+                    if not self.ws_clients:
+                        await asyncio.sleep(0.5)
+                        continue
                     plan = self.current_stream_plan()
                     wl_map = self.store.watchlist_symbol_sets()
                     active_syms = wl_map.get(self.active_watchlist, set())
@@ -553,7 +903,14 @@ class LiveChartsRuntime:
                         q["pct_chg"] = round(pct, 2)
                         q["ts_ns"] = time.time_ns()
                         try:
-                            for ev in self.alerts.evaluate_quote(q, active_watchlist_syms=active_syms, watchlist_map=wl_map):
+                            pine_by_tf = self._eval_pine_signals_by_tf(sym, q)
+                            for ev in self.alerts.evaluate_quote(
+                                q,
+                                active_watchlist_syms=active_syms,
+                                watchlist_map=wl_map,
+                                series_lookup=self._series_lookup,
+                                pine_signals_by_tf=pine_by_tf,
+                            ):
                                 self._enqueue_immediate({"type": "alert_triggered", "alert": ev})
                         except Exception:
                             pass
@@ -562,6 +919,9 @@ class LiveChartsRuntime:
                             ser = self._ensure_series(sym, self.active_tf)
                             ser.update_live_tick(new_last, vol_inc)
                             self._dirty_bar = True
+                        at_cfg = self.auto_trails.get(sym)
+                        if at_cfg and at_cfg.get("enabled") and at_cfg.get("tf") != self.active_tf:
+                            self._ensure_series(sym, at_cfg["tf"]).update_live_tick(new_last, vol_inc)
                     self._dirty_quotes = True
                     await asyncio.sleep(0.35)
                 else:
@@ -581,8 +941,8 @@ class LiveChartsRuntime:
                     positions = self.ib_exec.get_all_positions()
                     sig = (
                         self.active_symbol,
-                        tuple((o.order_id, o.status, o.limit_price, o.stop_price, o.qty) for o in sorted(orders, key=lambda x: x.order_id)),
-                        tuple((p.symbol, p.qty, round(p.avg_cost, 4)) for p in sorted(positions, key=lambda x: x.symbol)),
+                        tuple((o.order_id, o.client_id, o.status, o.limit_price, o.stop_price, o.qty) for o in sorted(orders, key=lambda x: (x.client_id, x.order_id))),
+                        tuple((p.symbol, p.qty, round(p.avg_cost, 4), round(p.unrealized_pnl, 2)) for p in sorted(positions, key=lambda x: x.symbol)),
                     )
                     if sig != last_sig:
                         last_sig = sig
@@ -594,12 +954,12 @@ class LiveChartsRuntime:
                         })
                 else:
                     last_sig = None
-                await asyncio.sleep(10.0)
+                await asyncio.sleep(4.0)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 logger.warning("tws_sync_loop warning: %s", exc)
-                await asyncio.sleep(10.0)
+                await asyncio.sleep(4.0)
 
     async def _broadcast_json(self, msg: Dict[str, Any]) -> None:
         if not self.ws_clients:
@@ -642,7 +1002,7 @@ class LiveChartsRuntime:
                         if ser.bars:
                             payload["bar"] = ser.bars[-1]
                     await self._broadcast_json(payload)
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.08 if (self.ws_clients or not self._immediate_queue.empty()) else 0.25)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -653,9 +1013,57 @@ class LiveChartsRuntime:
 runtime = LiveChartsRuntime()
 
 
+async def _auto_connect_tws_live() -> None:
+    """Connect automatically to IBKR TWS Live (127.0.0.1:7496) on server startup.
+
+    Keeps live execution LOCKED (`risk_cfg.live_armed = False`) and falls back gracefully
+    to `replay` mode if TWS is not running or refuses the connection.
+    """
+    runtime.ibkr_cfg.target = "tws_live"
+    runtime.ibkr_cfg.port = 7496
+    runtime.risk_cfg.live_armed = False
+    try:
+        ok_d, msg_d = await runtime.ib_data.connect()
+        ok_e, msg_e = await runtime.ib_exec.connect()
+        if not ok_d and not ok_e:
+            logger.warning(
+                "Auto-connect to TWS Live (%s:%s) skipped — staying in replay mode (%s)",
+                runtime.ibkr_cfg.host,
+                runtime.ibkr_cfg.resolve_port(),
+                msg_d or msg_e,
+            )
+            runtime.app_mode = "replay"
+            return
+        runtime.app_mode = "ibkr"
+        runtime.risk_cfg.live_armed = False
+        if ok_d:
+            runtime.quotes.clear()
+            runtime.series_map.clear()
+            plan = runtime.current_stream_plan()
+            await runtime.ib_data.subscribe_watchlist(plan["active_symbols"], use_overnight=runtime.use_overnight)
+            bars = await runtime.ib_data.fetch_bars(runtime.active_symbol, runtime.active_tf, runtime.use_rth, runtime.use_overnight)
+            spec = resolve_instrument(runtime.active_symbol)
+            runtime.series_map[f"{runtime.active_symbol}:{runtime.active_tf}"] = BarSeries(runtime.active_symbol, runtime.active_tf, spec.min_tick, bars)
+        runtime._enqueue_immediate({"type": "health_update", "health": runtime.get_health_payload()})
+        await runtime._broadcast_json({"type": "init_state", "state": runtime.get_state_payload()})
+        logger.info(
+            "Auto-connected to TWS Live (%s:%s) — data=%s exec=%s live_armed=%s",
+            runtime.ibkr_cfg.host,
+            runtime.ibkr_cfg.resolve_port(),
+            ok_d,
+            ok_e,
+            runtime.risk_cfg.live_armed,
+        )
+    except Exception as exc:
+        logger.warning("Auto-connect to TWS Live failed: %s — staying in replay mode", exc)
+        runtime.app_mode = "replay"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await runtime.start_background_tasks()
+    if runtime.auto_connect_ibkr:
+        runtime._tasks.append(asyncio.create_task(_auto_connect_tws_live()))
     try:
         yield
     finally:
@@ -762,13 +1170,35 @@ async def api_bars(symbol: str = "NVDA", tf: str = "5m", use_rth: bool = False, 
             runtime.schedule_stream_sync()
 
     if runtime.app_mode == "ibkr" and runtime.ib_data.connected:
-        bars = await runtime.ib_data.fetch_bars(sym, norm_tf, runtime.use_rth, runtime.use_overnight)
+        cache_key = f"{sym}:{norm_tf}:{int(runtime.use_rth)}"
+        series_key = f"{sym}:{norm_tf}"
         spec = resolve_instrument(sym)
-        if bars:
-            runtime.series_map[f"{sym}:{norm_tf}"] = BarSeries(sym, norm_tf, spec.min_tick, bars)
-        else:
+        ser_existing = runtime.series_map.get(series_key)
+        existing_bars = ser_existing.bars if ser_existing is not None else []
+        if len(existing_bars) < 5:
             cached = load_bars_parquet(sym, norm_tf)
-            runtime.series_map[f"{sym}:{norm_tf}"] = BarSeries(sym, norm_tf, spec.min_tick, cached)
+            if cached:
+                runtime.series_map[series_key] = BarSeries(sym, norm_tf, spec.min_tick, cached)
+                existing_bars = cached
+            elif ser_existing is None:
+                runtime.series_map[series_key] = BarSeries(sym, norm_tf, spec.min_tick, [])
+        has_bars = len(existing_bars) >= 5
+        is_fresh = (
+            has_bars
+            and (time.monotonic() - runtime._bars_fetched_at.get(cache_key, 0.0)) < 20.0
+        )
+        if not is_fresh:
+            task = runtime.ensure_bar_fetch_task(sym, norm_tf, runtime.use_rth, runtime.use_overnight)
+            wait_s = 15.0 if not has_bars else 0.8
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=wait_s)
+            except asyncio.TimeoutError:
+                logger.info(
+                    "fetch_bars still running for %s %s after %.1fs (has_bars=%s) — will push chart_refresh via WS",
+                    sym, norm_tf, wait_s, has_bars,
+                )
+        if sym not in runtime.ib_data.subscribed_symbols():
+            runtime.schedule_stream_sync()
     else:
         runtime._seed_sim_watchlist([sym])
         runtime._ensure_series(sym, norm_tf)
@@ -844,6 +1274,7 @@ async def api_disconnect() -> JSONResponse:
     await runtime.ib_exec.disconnect()
     runtime.app_mode = "replay"
     runtime.series_map.clear()
+    runtime.auto_trails.clear()
     runtime._seed_sim_watchlist(runtime.current_stream_plan()["active_symbols"])
     return JSONResponse({"ok": True, "health": runtime.get_health_payload(), "state": runtime.get_state_payload()})
 
@@ -864,23 +1295,49 @@ async def api_arm_live(body: ArmLiveRequest) -> JSONResponse:
     return JSONResponse({"ok": True, "live_armed": runtime.risk_cfg.live_armed})
 
 
-def _resolve_das_qty(sym: str, explicit_qty: Optional[int], entry: float, stop: Optional[float]) -> int:
+def _resolve_das_qty_detail(sym: str, explicit_qty: Optional[int], entry: float, stop: Optional[float]) -> Tuple[int, Optional[str]]:
     if explicit_qty is not None and explicit_qty > 0:
-        return int(explicit_qty)
+        return int(explicit_qty), None
     spec = resolve_instrument(sym)
     if runtime.risk_cfg.sizing_mode == "risk" and stop is not None and abs(entry - stop) > 0:
         max_q = runtime.risk_cfg.max_qty_for(spec)
+        cap_reason: Optional[str] = None
         if not spec.is_future and entry > 0 and runtime.risk_cfg.max_notional_usd > 0:
-            max_q = min(max_q, max(1, int(runtime.risk_cfg.max_notional_usd // (entry * spec.multiplier))))
-        return compute_risk_qty(
+            n_cap = max(1, int(runtime.risk_cfg.max_notional_usd // (entry * spec.multiplier)))
+            if n_cap < max_q:
+                max_q = n_cap
+                cap_reason = "max notional"
+        # Martin Luk 2026 Max Position % of Equity Cap (survives overnight gaps on ultra-tight stops)
+        if (
+            not spec.is_future
+            and entry > 0
+            and getattr(runtime.risk_cfg, "max_pos_cap_enabled", True)
+            and float(getattr(runtime.risk_cfg, "account_equity_usd", 0.0) or 0.0) > 0
+            and float(getattr(runtime.risk_cfg, "max_pos_pct", 0.0) or 0.0) > 0
+        ):
+            eq_usd = float(runtime.risk_cfg.account_equity_usd)
+            pct = float(runtime.risk_cfg.max_pos_pct)
+            pct_cap = max(1, int((eq_usd * (pct / 100.0)) // (entry * spec.multiplier)))
+            if pct_cap < max_q:
+                max_q = pct_cap
+                cap_reason = f"{pct:g}% eq cap"
+        raw_q = compute_risk_qty(
             risk_dollars=runtime.risk_cfg.default_risk_dollars,
             entry=entry,
             stop=stop,
             multiplier=spec.multiplier,
-            max_qty=max_q,
-            min_qty=1,
+            max_qty=10**9,
+            min_qty=0,
         )
-    return max(1, int(runtime.risk_cfg.default_fixed_qty))
+        if raw_q > max_q:
+            return max_q, (cap_reason or "max qty cap")
+        return raw_q, None
+    return max(1, int(runtime.risk_cfg.default_fixed_qty)), None
+
+
+def _resolve_das_qty(sym: str, explicit_qty: Optional[int], entry: float, stop: Optional[float]) -> int:
+    q, _ = _resolve_das_qty_detail(sym, explicit_qty, entry, stop)
+    return q
 
 
 @app.post("/api/order/das-entry")
@@ -914,21 +1371,70 @@ async def api_das_entry(body: DasEntryRequest) -> JSONResponse:
         mid = 0.5 * (bid + ask) if (bid > 0 and ask > 0) else last
         entry_px = quantize_price(mid, spec.min_tick)
         ref = entry_px
+    elif mode == "stp":
+        entry_type = "STP"
+        entry_px = quantize_price(body.entry_price if body.entry_price else last, spec.min_tick)
+        ref = entry_px
+    elif mode == "stp_lmt":
+        entry_type = "STP LMT"
+        entry_px = quantize_price(body.entry_price if body.entry_price else last, spec.min_tick)
+        ref = entry_px
     else:
         entry_type = "LMT"
         entry_px = quantize_price(body.entry_price if body.entry_price else last, spec.min_tick)
         ref = entry_px
 
     eff_tif = (body.tif or runtime.risk_cfg.default_tif or "DAY").upper()
+    raw_adp = str(body.adaptive or runtime.risk_cfg.adaptive_mode or "Off").strip()
+    eff_adaptive = raw_adp if raw_adp in ("Off", "Normal", "Urgent", "Patient") else "Off"
     eff_override = bool(body.override_fat_finger or runtime.risk_cfg.override_fat_finger)
     use_ib = runtime.active_exec_target() == "ibkr"
 
     if body.attach_bracket:
-        def_tks = runtime.risk_cfg.default_stop_ticks if spec.is_future else runtime.risk_cfg.default_equity_stop_ticks
-        stop_dist = def_tks * spec.min_tick
-        stop_px = quantize_price(body.stop_price, spec.min_tick) if (body.stop_price and body.stop_price > 0) else quantize_price(
-            ref - stop_dist if is_buy else ref + stop_dist, spec.min_tick
-        )
+        if body.stop_price and body.stop_price > 0:
+            stop_px = quantize_price(body.stop_price, spec.min_tick)
+        else:
+            s_mode = (body.stop_mode or "").strip().lower()
+            s_val = float(body.stop_value) if (body.stop_value is not None and body.stop_value > 0) else None
+            if s_mode == "atr":
+                mult = s_val if s_val is not None else 1.0
+                ser = runtime._ensure_series(sym, runtime.active_tf)
+                atr_val = _compute_bars_atr14(ser.bars)
+                stop_dist = (atr_val * mult) if (atr_val and atr_val > 0) else (ref * 0.01 * mult)
+            elif s_mode == "uc_low":
+                buf_pct = s_val if s_val is not None else 0.2
+                ser = runtime._ensure_series(sym, runtime.active_tf)
+                blvls = compute_bar_levels(ser.bars, is_future=spec.is_future)
+                if is_buy:
+                    ql = float(q.get("low") or 0.0)
+                    bl = float(blvls.get("LOD") or 0.0)
+                    cands = [x for x in (ql, bl) if x > 0]
+                    sess_lo = min(cands) if cands else (ref * 0.985)
+                    raw_stop = sess_lo * (1.0 - buf_pct / 100.0)
+                    stop_dist = ref - raw_stop
+                else:
+                    qh = float(q.get("high") or 0.0)
+                    bh = float(blvls.get("HOD") or 0.0)
+                    cands = [x for x in (qh, bh) if x > 0]
+                    sess_hi = max(cands) if cands else (ref * 1.015)
+                    raw_stop = sess_hi * (1.0 + buf_pct / 100.0)
+                    stop_dist = raw_stop - ref
+                # Morales empirical 1.0% floor and 5.0% OWL max cap
+                stop_dist = max(ref * 0.01, min(ref * 0.05, stop_dist))
+            elif s_mode == "pct":
+                pct = s_val if s_val is not None else 1.5
+                stop_dist = ref * (pct / 100.0)
+            elif s_mode == "usd":
+                stop_dist = s_val if s_val is not None else (spec.min_tick * 12 if spec.is_future else 1.0)
+            else:
+                def_tks = runtime.risk_cfg.default_stop_ticks if spec.is_future else runtime.risk_cfg.default_equity_stop_ticks
+                stop_dist = def_tks * spec.min_tick
+            stop_dist = max(spec.min_tick, stop_dist)
+            stop_px = quantize_price(ref - stop_dist if is_buy else ref + stop_dist, spec.min_tick)
+            if is_buy and stop_px >= ref:
+                stop_px = quantize_price(ref - spec.min_tick, spec.min_tick)
+            elif not is_buy and stop_px <= ref:
+                stop_px = quantize_price(ref + spec.min_tick, spec.min_tick)
         eff_dist = max(spec.min_tick, abs(ref - stop_px))
         tp1_px = quantize_price(body.tp1_price, spec.min_tick) if body.tp1_price is not None else quantize_price(
             ref + eff_dist if is_buy else ref - eff_dist, spec.min_tick
@@ -937,6 +1443,18 @@ async def api_das_entry(body: DasEntryRequest) -> JSONResponse:
             ref + 2.0 * eff_dist if is_buy else ref - 2.0 * eff_dist, spec.min_tick
         )
         qty = _resolve_das_qty(sym, body.qty, ref, stop_px)
+        if qty < 1:
+            unit_risk = eff_dist * spec.multiplier
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        f"Risk budget ${runtime.risk_cfg.default_risk_dollars:.2f} is smaller than 1-unit stop risk "
+                        f"(${unit_risk:.2f}/u for {sym}). Tighten SL, raise $ Risk, switch to a smaller contract, or use Fixed Qty."
+                    ),
+                },
+                status_code=400,
+            )
         req = BracketRequest(
             symbol=sym,
             action=act,
@@ -949,6 +1467,7 @@ async def api_das_entry(body: DasEntryRequest) -> JSONResponse:
             split_bracket=runtime.risk_cfg.split_bracket if body.split_bracket is None else body.split_bracket,
             tif=eff_tif,
             outside_rth=runtime.risk_cfg.allow_outside_rth,
+            adaptive=eff_adaptive,
             override_fat_finger=eff_override or (entry_type == "MKT"),
         )
         if use_ib:
@@ -957,13 +1476,21 @@ async def api_das_entry(body: DasEntryRequest) -> JSONResponse:
             ok, msg, orders = runtime.sim_exec.place_bracket(req)
         if not ok:
             return JSONResponse({"ok": False, "error": msg}, status_code=400)
-        return JSONResponse({"ok": True, "orders": [o.to_dict() for o in orders], "qty": qty})
+        return JSONResponse({
+            "ok": True,
+            "orders": [o.to_dict() for o in orders],
+            "qty": qty,
+            "stop_price": stop_px,
+            "stop_dist": round(eff_dist, 6),
+        })
 
     qty = _resolve_das_qty(sym, body.qty, ref, None)
+    lmt_px = entry_px if entry_type in ("LMT", "STP LMT") else None
+    stp_px = entry_px if entry_type in ("STP", "STP LMT") else None
     if use_ib:
-        ok, msg, o = await runtime.ib_exec.place_order(sym, act, entry_type, qty, limit_price=entry_px, tif=eff_tif, override_fat_finger=eff_override or (entry_type == "MKT"))
+        ok, msg, o = await runtime.ib_exec.place_order(sym, act, entry_type, qty, limit_price=lmt_px, stop_price=stp_px, tif=eff_tif, adaptive=eff_adaptive, override_fat_finger=eff_override or (entry_type == "MKT"))
     else:
-        ok, msg, o = runtime.sim_exec.place_order(sym, act, entry_type, qty, limit_price=entry_px, tif=eff_tif, override_fat_finger=eff_override or (entry_type == "MKT"))
+        ok, msg, o = runtime.sim_exec.place_order(sym, act, entry_type, qty, limit_price=lmt_px, stop_price=stp_px, tif=eff_tif, adaptive=eff_adaptive, override_fat_finger=eff_override or (entry_type == "MKT"))
     if not ok:
         return JSONResponse({"ok": False, "error": msg}, status_code=400)
     return JSONResponse({"ok": True, "order": o.to_dict() if o else None, "qty": qty})
@@ -982,7 +1509,9 @@ async def api_modify_batch(body: ModifyBatchBody) -> JSONResponse:
             new_price=item.new_price,
             new_stop_price=item.new_stop_price,
             new_qty=item.new_qty,
+            new_order_type=item.new_order_type,
             override_fat_finger=item.override_fat_finger,
+            client_id=item.client_id,
         )
         if use_ib:
             ok, msg, o = await runtime.ib_exec.modify_order(req)
@@ -1001,7 +1530,7 @@ async def api_modify_batch(body: ModifyBatchBody) -> JSONResponse:
 @app.post("/api/order/cancel")
 async def api_cancel(body: CancelOrderBody) -> JSONResponse:
     if runtime.active_exec_target() == "ibkr":
-        ok, msg = await runtime.ib_exec.cancel_order(body.order_id)
+        ok, msg = await runtime.ib_exec.cancel_order(body.order_id, client_id=body.client_id)
     else:
         ok, msg = runtime.sim_exec.cancel_order(body.order_id)
     if not ok:
@@ -1027,78 +1556,115 @@ async def api_order_action(body: ActionBody) -> JSONResponse:
     act = body.action.lower()
     use_ib = runtime.active_exec_target() == "ibkr"
 
-    if act in ("scale_25", "scale_50", "scale_75"):
-        pct = {"scale_25": 0.25, "scale_50": 0.50, "scale_75": 0.75}[act]
-        positions = runtime.ib_exec.get_all_positions() if use_ib else runtime.sim_exec.get_all_positions()
-        pos = next((p for p in positions if p.symbol == sym), None)
-        if not pos or pos.qty == 0:
-            return JSONResponse({"ok": False, "error": f"No open position in {sym}."}, status_code=400)
-        sq = max(1, int(round(abs(pos.qty) * pct)))
-        opp = "SELL" if pos.qty > 0 else "BUY"
-        rem_qty = max(0, abs(int(pos.qty)) - sq)
+    if act in ("scale_25", "scale_50", "scale_75", "scale_pct"):
+        if act == "scale_pct":
+            if body.pct is None:
+                return JSONResponse({"ok": False, "error": "Close percent (pct) is required."}, status_code=400)
+            pct_val = float(body.pct)
+            if pct_val <= 0.0 or pct_val > 100.0:
+                return JSONResponse({"ok": False, "error": f"Close percent must be between 1 and 100 (got {pct_val})."}, status_code=400)
+        else:
+            pct_val = {"scale_25": 25.0, "scale_50": 50.0, "scale_75": 75.0}[act]
         if use_ib:
+            positions = runtime.ib_exec.get_all_positions()
+            pos = next((p for p in positions if p.symbol == sym), None)
+            if not pos or pos.qty == 0:
+                return JSONResponse({"ok": False, "error": f"No open position in {sym}."}, status_code=400)
+            abs_q = abs(int(pos.qty))
+            sq = abs_q if pct_val >= 100.0 else min(abs_q, max(1, int(round(abs_q * (pct_val / 100.0)))))
+            opp = "SELL" if pos.qty > 0 else "BUY"
+            rem_qty = max(0, abs_q - sq)
             ok, msg, o = await runtime.ib_exec.place_order(sym, opp, "MKT", sq, override_fat_finger=True)
             trimmed = await runtime.ib_exec.trim_exit_orders_to_qty(sym, rem_qty, opp) if ok else {"resized": 0, "cancelled": 0}
         else:
-            ok, msg, o = runtime.sim_exec.place_order(sym, opp, "MKT", sq, override_fat_finger=True)
-            trimmed = runtime.sim_exec.trim_exit_orders_to_qty(sym, rem_qty, opp) if ok else {"resized": 0, "cancelled": 0}
-        return JSONResponse({"ok": ok, "message": msg, "qty": sq, "remaining_qty": rem_qty, "trimmed": trimmed, "order": o.to_dict() if o else None}, status_code=200 if ok else 400)
+            ok, msg, sq, rem_qty, trimmed, o = runtime.sim_exec.scale_out_pct(sym, pct_val)
+        return JSONResponse(
+            {"ok": ok, "message": msg, "pct": pct_val, "qty": sq, "remaining_qty": rem_qty, "trimmed": trimmed, "order": o.to_dict() if o else None},
+            status_code=200 if ok else 400,
+        )
 
     if act == "breakeven":
         moved = await runtime.ib_exec.move_stops_to_breakeven(sym) if use_ib else runtime.sim_exec.move_stops_to_breakeven(sym)
         return JSONResponse({"ok": True, "moved": moved})
 
     if act == "trail_prior_bar":
-        if use_ib:
-            await runtime.ib_exec.sync_open_orders(sym)
-        positions = runtime.ib_exec.get_all_positions() if use_ib else runtime.sim_exec.get_all_positions()
-        pos = next((p for p in positions if p.symbol == sym), None)
-        if not pos or pos.qty == 0:
-            return JSONResponse({"ok": False, "error": f"No open position in {sym} to trail."}, status_code=400)
-        ser = runtime._ensure_series(sym, runtime.active_tf)
-        pb = ser.prior_completed_bar()
-        if not pb:
-            return JSONResponse({"ok": False, "error": "No prior completed bar available."}, status_code=400)
-        target_stop = quantize_price(float(pb["low"] if pos.qty > 0 else pb["high"]), spec.min_tick)
-        # Guard against moving protective stop across current market (immediate trigger)
-        q = runtime.quotes.get(sym, {})
-        ref_px = float(q.get("bid" if pos.qty > 0 else "ask") or q.get("last") or 0.0)
-        if ref_px > 0:
-            if pos.qty > 0 and target_stop >= ref_px:
-                return JSONResponse(
-                    {"ok": False, "error": f"Prior {runtime.active_tf} bar low {target_stop} is at/above current price {ref_px} — moving stop there would trigger immediately."},
-                    status_code=400,
-                )
-            if pos.qty < 0 and target_stop <= ref_px:
-                return JSONResponse(
-                    {"ok": False, "error": f"Prior {runtime.active_tf} bar high {target_stop} is at/below current price {ref_px} — moving stop there would trigger immediately."},
-                    status_code=400,
-                )
-        exit_action = "SELL" if pos.qty > 0 else "BUY"
-        open_orders = runtime.ib_exec.get_open_orders(sym) if use_ib else runtime.sim_exec.get_open_orders(sym)
-        stops = [o for o in open_orders if o.order_type in ("STP", "STP LMT") and o.action.upper() == exit_action]
-        if not stops:
-            return JSONResponse({"ok": False, "error": f"No protective exit stop orders for {sym}."}, status_code=400)
-        moved_orders = []
-        for s in stops:
-            req = OrderModifyRequest(order_id=s.order_id, symbol=sym, new_stop_price=target_stop)
-            if use_ib:
-                ok, _, mo = await runtime.ib_exec.modify_order(req)
-            else:
-                ok, _, mo = runtime.sim_exec.modify_order(req)
-            if ok and mo:
-                moved_orders.append(mo.to_dict())
-        return JSONResponse({"ok": True, "tf": runtime.active_tf, "stop_price": target_stop, "orders": moved_orders})
+        ok, msg, res = await runtime.execute_trail_prior_bar(
+            sym,
+            runtime.active_tf,
+            buffer=body.buffer,
+            buffer_unit=body.buffer_unit,
+            ratchet_only=False,
+        )
+        if not ok:
+            return JSONResponse({"ok": False, "error": msg}, status_code=400)
+        return JSONResponse({"ok": True, **res})
 
     if act == "cancel_all":
         cnt = await runtime.ib_exec.cancel_all(sym) if use_ib else runtime.sim_exec.cancel_all(sym)
+        if runtime.auto_trails.pop(sym, None) is not None:
+            runtime._emit_auto_trail_state(f"Auto-Trail stopped on {sym} (orders cancelled)", severity="warn")
         return JSONResponse({"ok": True, "cancelled": cnt})
 
     if act == "flatten":
         res = await runtime.ib_exec.flatten_and_cancel_all(sym) if use_ib else runtime.sim_exec.flatten_and_cancel_all(sym)
+        if runtime.auto_trails.pop(sym, None) is not None:
+            runtime._emit_auto_trail_state(f"Auto-Trail stopped on {sym} (flattened)", severity="warn")
         return JSONResponse({"ok": True, **res})
 
     raise HTTPException(status_code=400, detail=f"Unknown action: {act}")
+
+
+@app.get("/api/order/auto-trail")
+async def api_auto_trail_get() -> JSONResponse:
+    return JSONResponse({"ok": True, "auto_trails": dict(runtime.auto_trails)})
+
+
+@app.post("/api/order/auto-trail")
+async def api_auto_trail_set(body: AutoTrailRequest) -> JSONResponse:
+    sym = (body.symbol or runtime.active_symbol).upper()
+    if not body.enabled:
+        existed = runtime.auto_trails.pop(sym, None) is not None
+        if existed:
+            runtime._emit_auto_trail_state(f"Auto-Trail stopped for {sym}", severity="warn")
+        return JSONResponse({"ok": True, "enabled": False, "auto_trails": dict(runtime.auto_trails)})
+
+    use_ib = runtime.active_exec_target() == "ibkr"
+    if use_ib and runtime.ib_exec.config.is_live_port and not runtime.risk_cfg.live_armed:
+        return JSONResponse({"ok": False, "error": "Unlock Live first to arm Auto-Trail on Live TWS."}, status_code=400)
+
+    if use_ib:
+        await runtime.ib_exec.sync_open_orders(sym)
+    positions = runtime.ib_exec.get_all_positions() if use_ib else runtime.sim_exec.get_all_positions()
+    pos = next((p for p in positions if p.symbol == sym), None)
+    if not pos or pos.qty == 0:
+        return JSONResponse({"ok": False, "error": f"No open position in {sym} to Auto-Trail."}, status_code=400)
+
+    exit_action = "SELL" if pos.qty > 0 else "BUY"
+    open_orders = runtime.ib_exec.get_open_orders(sym) if use_ib else runtime.sim_exec.get_open_orders(sym)
+    stops = [o for o in open_orders if o.order_type in ("STP", "STP LMT") and o.action.upper() == exit_action]
+    if not stops:
+        return JSONResponse({"ok": False, "error": f"No protective exit stop orders for {sym}."}, status_code=400)
+
+    tf = normalize_tf(body.tf or runtime.active_tf)
+    ser = runtime._ensure_series(sym, tf)
+    pb = ser.prior_completed_bar()
+    last_ts = int(pb["time"]) if pb else 0
+    cfg = {
+        "symbol": sym,
+        "enabled": True,
+        "tf": tf,
+        "buffer": max(0.0, float(body.buffer or 0.0)),
+        "buffer_unit": "pts" if str(body.buffer_unit).lower() in ("$", "pts") else "tks",
+        "last_completed_ts": last_ts,
+        "last_moved_price": None,
+        "last_status": f"Armed on {tf} candle close",
+    }
+    runtime.auto_trails[sym] = cfg
+    runtime._emit_auto_trail_state(
+        f"Auto-Trail armed on {sym} ({tf}, buf {cfg['buffer']} {cfg['buffer_unit']})",
+        severity="ok",
+    )
+    return JSONResponse({"ok": True, "enabled": True, "config": cfg, "auto_trails": dict(runtime.auto_trails)})
 
 
 @app.get("/api/alerts")
@@ -1158,27 +1724,47 @@ async def api_alerts_test(body: AlertTestRequest) -> JSONResponse:
 
 
 @app.get("/api/indicators/config")
-async def api_indicators_get() -> JSONResponse:
+async def api_indicators_get(symbol: Optional[str] = None) -> JSONResponse:
+    sym = (symbol or runtime.active_symbol).strip().upper().lstrip("/")
     return JSONResponse({
         "ok": True,
-        "config": runtime.indicators.get_config(),
-        "avwaps": runtime.indicators.get_avwaps(runtime.active_symbol),
+        "symbol": sym,
+        "config": runtime.indicators.get_config(sym),
+        "avwaps": runtime.indicators.get_avwaps(sym),
     })
 
 
 @app.post("/api/indicators/config")
 async def api_indicators_set(body: IndicatorConfigRequest) -> JSONResponse:
+    sym = (body.symbol or runtime.active_symbol).strip().upper().lstrip("/")
     cfg = runtime.indicators.update_config(
+        symbol=sym,
         ma_configs=body.ma_configs,
         show_vwap=body.show_vwap,
         show_levels=body.show_levels,
         show_owl_volume=body.show_owl_volume,
         show_bid_ask=body.show_bid_ask,
+        hide_past_labels=body.hide_past_labels,
+        pine_indicators=body.pine_indicators,
+        apply_as_default=body.apply_as_default,
     )
     return JSONResponse({
         "ok": True,
+        "symbol": sym,
         "config": cfg,
-        "chart": runtime.get_bars_payload(runtime.active_symbol, runtime.active_tf),
+        "chart": runtime.get_bars_payload(sym, runtime.active_tf),
+    })
+
+
+@app.post("/api/indicators/reset")
+async def api_indicators_reset(body: IndicatorResetRequest) -> JSONResponse:
+    sym = (body.symbol or runtime.active_symbol).strip().upper().lstrip("/")
+    cfg = runtime.indicators.reset_symbol_config(sym)
+    return JSONResponse({
+        "ok": True,
+        "symbol": sym,
+        "config": cfg,
+        "chart": runtime.get_bars_payload(sym, runtime.active_tf),
     })
 
 
@@ -1216,6 +1802,45 @@ async def api_avwap_clear(body: AvwapClearRequest) -> JSONResponse:
     })
 
 
+@app.get("/api/focus-prep")
+async def api_focus_prep(refresh: int = 0, watchlist: str = "Focus") -> JSONResponse:
+    wl_name = watchlist if watchlist in runtime.store.list_watchlists() else runtime.active_watchlist
+    syms = runtime.store.get_symbols(wl_name)
+    board = build_focus_prep_board(syms, force_refresh=bool(refresh))
+    board["watchlist_name"] = wl_name
+    return JSONResponse(board)
+
+
+@app.post("/api/focus-prep/note")
+async def api_focus_prep_note(body: FocusNoteRequest) -> JSONResponse:
+    entry = save_focus_note(
+        symbol=body.symbol,
+        long_trigger=body.long_trigger,
+        short_flip=body.short_flip,
+        inverse_proxy=body.inverse_proxy,
+        notes=body.notes,
+        pinned=body.pinned,
+    )
+    return JSONResponse({"ok": True, "symbol": body.symbol.upper(), "entry": entry})
+
+
+@app.get("/api/session/stopouts")
+async def api_session_stopouts_get() -> JSONResponse:
+    return JSONResponse({"ok": True, "session_stopouts": runtime.session_stopouts})
+
+
+@app.post("/api/session/stopouts")
+async def api_session_stopouts_post(body: StopoutActionRequest) -> JSONResponse:
+    act = str(body.action or "inc").lower()
+    if act == "reset":
+        runtime.session_stopouts = 0
+        runtime._counted_stopout_ids.clear()
+    else:
+        runtime.session_stopouts += 1
+    runtime._enqueue_immediate({"type": "session_stopouts", "session_stopouts": runtime.session_stopouts})
+    return JSONResponse({"ok": True, "session_stopouts": runtime.session_stopouts})
+
+
 @app.websocket("/ws/stream")
 async def ws_stream(ws: WebSocket) -> None:
     await ws.accept()
@@ -1238,8 +1863,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Live Watchlist, Multi-TF Charts & DAS Execution Studio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8799)))
+    parser.add_argument("--no-auto-connect", action="store_true", help="Do not auto-connect to TWS Live on startup")
     args = parser.parse_args()
     os.environ["PORT"] = str(args.port)
+    runtime.auto_connect_ibkr = (not args.no_auto_connect) and (
+        os.environ.get("LIVE_CHARTS_AUTO_CONNECT", "1").strip().lower() not in ("0", "false", "no")
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

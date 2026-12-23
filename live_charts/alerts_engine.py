@@ -12,11 +12,12 @@ import datetime as dt
 import json
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import uuid
 from zoneinfo import ZoneInfo
 
 from bookmap.config import resolve_instrument
+from .bar_cache import normalize_tf
 from .rvol_engine import (
     BO_FRACS,
     CURVE_MINS,
@@ -51,7 +52,112 @@ VALID_CONDITIONS = {
     "pct_move_below",
     "price_above",
     "price_below",
+    # Pine Script indicator alert conditions (IB/pine)
+    "pine_620_macd_bull",
+    "pine_620_macd_bear",
+    "pine_620_ema_bull",
+    "pine_620_ema_bear",
+    "pine_bb_fire",
+    "pine_bb_superstack_os",
+    "pine_bb_superstack_ob",
+    "pine_uc_ma",
+    "pine_uc_gap",
+    "pine_uc_any",
+    "pine_ud_ratio_above",
+    "pine_dist_50sma_below",
+    # Morales Daily Undercut + 5m 620 combo alerts
+    "morales_uc_620_macd",
+    "morales_uc_620_vwap",
+    "morales_uc_620_stretch",
+    # Martin Luk intraminute prior-bar breakout triggers (shorts explicitly allowed ABOVE VWAP)
+    "luk_intraminute_5m_hi",
+    "luk_intraminute_15m_hi",
+    "luk_intraminute_5m_lo",
+    "luk_intraminute_15m_lo",
+    # Morales 360° short & flip alerts
+    "morales_dtss_short",
+    "morales_ma_res_short",
+    "morales_bgu_flip_short",
+    "morales_century_short",
 }
+
+PINE_GROUP_BY_CONDITION = {
+    "pine_620_macd_bull": "620",
+    "pine_620_macd_bear": "620",
+    "pine_620_ema_bull": "620",
+    "pine_620_ema_bear": "620",
+    "pine_bb_fire": "bb",
+    "pine_bb_superstack_os": "bb",
+    "pine_bb_superstack_ob": "bb",
+    "pine_uc_ma": "uc",
+    "pine_uc_gap": "uc",
+    "pine_uc_any": "uc",
+    "pine_ud_ratio_above": "info",
+    "pine_dist_50sma_below": "info",
+    "morales_uc_620_macd": "morales",
+    "morales_uc_620_vwap": "morales",
+    "morales_uc_620_stretch": "morales",
+    "luk_intraminute_5m_hi": "luk_intra",
+    "luk_intraminute_15m_hi": "luk_intra",
+    "luk_intraminute_5m_lo": "luk_intra",
+    "luk_intraminute_15m_lo": "luk_intra",
+    "morales_dtss_short": "morales",
+    "morales_ma_res_short": "morales",
+    "morales_bgu_flip_short": "morales",
+    "morales_century_short": "morales",
+}
+
+ALERT_TIMEFRAMES: Tuple[str, ...] = ("1m", "2m", "5m", "15m", "1h", "4h", "1D", "1W")
+TF_CONFIGURABLE_CONDITIONS: Set[str] = {
+    "pullback_below_ma",
+    "pullback_below_ema",
+    "reclaim_above_ma",
+    "reclaim_above_ema",
+    "pine_620_macd_bull",
+    "pine_620_macd_bear",
+    "pine_620_ema_bull",
+    "pine_620_ema_bear",
+    "pine_bb_fire",
+    "morales_uc_620_macd",
+    "morales_uc_620_vwap",
+    "morales_uc_620_stretch",
+    "morales_dtss_short",
+    "morales_ma_res_short",
+    "morales_bgu_flip_short",
+    "morales_century_short",
+}
+
+
+def default_tf_for_condition(cond: str) -> str:
+    c = str(cond or "").strip()
+    if c in ("luk_intraminute_15m_hi", "luk_intraminute_15m_lo"):
+        return "15m"
+    if c in ("luk_intraminute_5m_hi", "luk_intraminute_5m_lo"):
+        return "5m"
+    if (
+        c.startswith("pine_620_")
+        or c.startswith("morales_uc_620_")
+        or c in ("morales_dtss_short", "morales_ma_res_short", "morales_bgu_flip_short", "morales_century_short")
+        or c == "pine_bb_fire"
+    ):
+        return "5m"
+    if c in ("pine_bb_superstack_os", "pine_bb_superstack_ob"):
+        return "MTF"
+    if c in ("cross_above_vwap", "cross_below_vwap", "cross_above_avwap", "cross_below_avwap"):
+        return "Session"
+    if c in ("price_above", "price_below", "pct_move_above", "pct_move_below"):
+        return "Tick"
+    return "1D"
+
+
+def normalize_alert_tf(raw_tf: Optional[str], cond: str) -> str:
+    if cond in TF_CONFIGURABLE_CONDITIONS:
+        if raw_tf and str(raw_tf).strip():
+            ntf = normalize_tf(str(raw_tf))
+            if ntf in ALERT_TIMEFRAMES:
+                return ntf
+        return default_tf_for_condition(cond)
+    return default_tf_for_condition(cond)
 
 
 def normalize_scope(raw_scope: str) -> str:
@@ -95,6 +201,7 @@ class AlertRule:
     threshold: float = 2.5
     cooldown_sec: int = 300
     sound: bool = True
+    tf: str = "1D"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -336,6 +443,7 @@ class AlertsEngine:
                             threshold=float(item.get("threshold") or 0.0),
                             cooldown_sec=max(5, int(item.get("cooldown_sec") or 300)),
                             sound=bool(item.get("sound", True)),
+                            tf=normalize_alert_tf(item.get("tf"), cond),
                         )
                     )
             self.rules = loaded if loaded else default_rules()
@@ -378,6 +486,7 @@ class AlertsEngine:
             threshold=float(payload.get("threshold") or 0.0),
             cooldown_sec=max(5, int(payload.get("cooldown_sec") or 300)),
             sound=bool(payload.get("sound", True)),
+            tf=normalize_alert_tf(payload.get("tf"), cond),
         )
         idx = next((i for i, r in enumerate(self.rules) if r.id == rule_id), None)
         if idx is not None:
@@ -423,6 +532,7 @@ class AlertsEngine:
             "scope": rule.scope,
             "watchlist": wl_name,
             "symbol": symbol,
+            "tf": rule.tf,
             "price": round(float(price), 4),
             "rvol": round(float(rvol), 2),
             "message": message,
@@ -454,6 +564,9 @@ class AlertsEngine:
         watchlist_map: Optional[Dict[str, Set[str]]] = None,
         live_vwap: Optional[float] = None,
         live_avwaps: Optional[List[Tuple[str, float]]] = None,
+        pine_signals: Optional[Dict[str, Any]] = None,
+        series_lookup: Optional[Callable[[str, str], Optional[List[Dict[str, Any]]]]] = None,
+        pine_signals_by_tf: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         sym = str(quote.get("symbol", "")).upper()
         if not sym:
@@ -515,6 +628,30 @@ class AlertsEngine:
         if not self.rules:
             return []
 
+        def _get_pine_sig(cond_name: str, rule_tf: str) -> Dict[str, Any]:
+            nonlocal pine_signals
+            grp = PINE_GROUP_BY_CONDITION.get(cond_name)
+            if not grp:
+                return {}
+            eff_tf = rule_tf if rule_tf in ALERT_TIMEFRAMES else "1D"
+            if pine_signals_by_tf and eff_tf in pine_signals_by_tf and grp in pine_signals_by_tf[eff_tf]:
+                return pine_signals_by_tf[eff_tf].get(grp) or {}
+            if pine_signals is not None and grp in pine_signals:
+                return pine_signals.get(grp) or {}
+            try:
+                from .pine_indicators import evaluate_pine_alert_signals
+
+                extra = evaluate_pine_alert_signals(
+                    sym,
+                    quote=quote,
+                    tf=eff_tf,
+                    series_lookup=series_lookup,
+                    needed_groups={grp},
+                )
+                return extra.get(grp) or {}
+            except Exception:
+                return {}
+
         now_s = time.monotonic()
         triggered: List[Dict[str, Any]] = []
         for rule in self.rules:
@@ -553,14 +690,24 @@ class AlertsEngine:
                     msg = f"{sym} {tag} RVOL {eff_tod:.2f}× ≥ {thr:.2f}× @ {price:.2f}"
                     severity = "ok"
             elif cond in ("pullback_below_ema", "pullback_below_ma"):
-                ma_val = self.ref_stats.get_ma(sym, rule.ma_type, rule.ma_len)
+                if rule.tf == "1D":
+                    ma_val = self.ref_stats.get_ma(sym, rule.ma_type, rule.ma_len)
+                else:
+                    from .pine_indicators import compute_tf_ma_value
+
+                    ma_val = compute_tf_ma_value(sym, rule.ma_type, rule.ma_len, rule.tf, series_lookup=series_lookup, quote=quote)
                 if ma_val and baseline_px is not None and baseline_px >= ma_val > price:
-                    msg = f"{sym} pulled back under {rule.ma_type.upper()}{rule.ma_len} ({ma_val:.2f}) → {price:.2f}"
+                    msg = f"{sym} [{rule.tf}] pulled back under {rule.ma_type.upper()}{rule.ma_len} ({ma_val:.2f}) → {price:.2f}"
                     severity = "warn"
             elif cond in ("reclaim_above_ema", "reclaim_above_ma"):
-                ma_val = self.ref_stats.get_ma(sym, rule.ma_type, rule.ma_len)
+                if rule.tf == "1D":
+                    ma_val = self.ref_stats.get_ma(sym, rule.ma_type, rule.ma_len)
+                else:
+                    from .pine_indicators import compute_tf_ma_value
+
+                    ma_val = compute_tf_ma_value(sym, rule.ma_type, rule.ma_len, rule.tf, series_lookup=series_lookup, quote=quote)
                 if ma_val and baseline_px is not None and baseline_px <= ma_val < price:
-                    msg = f"{sym} reclaimed {rule.ma_type.upper()}{rule.ma_len} ({ma_val:.2f}) → {price:.2f}"
+                    msg = f"{sym} [{rule.tf}] reclaimed {rule.ma_type.upper()}{rule.ma_len} ({ma_val:.2f}) → {price:.2f}"
                     severity = "ok"
             elif cond == "cross_above_vwap":
                 if live_vwap and live_vwap > 0 and prev_px is not None and prev_vwap is not None:
@@ -634,6 +781,152 @@ class AlertsEngine:
                 if rule.threshold > 0 and baseline_px is not None and baseline_px >= rule.threshold > price:
                     msg = f"{sym} crossed below {rule.threshold:.2f} → {price:.2f}"
                     severity = "err"
+            elif cond == "pine_620_macd_bull":
+                p620 = _get_pine_sig(cond, rule.tf)
+                if p620.get("macd_bull"):
+                    msg = f"{sym} [{rule.tf}] 620 MACD Bull Flip @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_620_macd_bear":
+                p620 = _get_pine_sig(cond, rule.tf)
+                if p620.get("macd_bear"):
+                    msg = f"{sym} [{rule.tf}] 620 MACD Bear Flip @ {price:.2f}"
+                    severity = "warn"
+            elif cond == "pine_620_ema_bull":
+                p620 = _get_pine_sig(cond, rule.tf)
+                if p620.get("ema_bull"):
+                    msg = f"{sym} [{rule.tf}] 620 EMA 6/20 Bull Cross @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_620_ema_bear":
+                p620 = _get_pine_sig(cond, rule.tf)
+                if p620.get("ema_bear"):
+                    msg = f"{sym} [{rule.tf}] 620 EMA 6/20 Bear Cross @ {price:.2f}"
+                    severity = "warn"
+            elif cond == "pine_bb_fire":
+                pbb = _get_pine_sig(cond, rule.tf)
+                if pbb.get("bb_fire"):
+                    msg = f"{sym} [{rule.tf}] Back Burner (BB) OS trigger @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_bb_superstack_os":
+                pbb = _get_pine_sig(cond, rule.tf)
+                if pbb.get("superstack_os"):
+                    msg = f"{sym} BB-MTF Superstack {pbb.get('ss_label', 'OS')} (depth {pbb.get('os_depth', 3)}) @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_bb_superstack_ob":
+                pbb = _get_pine_sig(cond, rule.tf)
+                if pbb.get("superstack_ob"):
+                    msg = f"{sym} BB-MTF Superstack {pbb.get('ss_label', 'OB')} (depth {pbb.get('ob_depth', 3)}) @ {price:.2f}"
+                    severity = "warn"
+            elif cond == "pine_uc_ma":
+                puc = _get_pine_sig(cond, rule.tf)
+                if puc.get("uc_ma_fire"):
+                    mas = ", ".join(m.upper() for m in (puc.get("ma_triggered") or [])) or "MA"
+                    msg = f"{sym} [1D] UC MA Undercut ({mas}) @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_uc_gap":
+                puc = _get_pine_sig(cond, rule.tf)
+                if puc.get("uc_gap_fire"):
+                    msg = f"{sym} [1D] UC Drendel Gap Undercut @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_uc_any":
+                puc = _get_pine_sig(cond, rule.tf)
+                if puc.get("uc_any_fire"):
+                    src_tag = "MA+Gap" if (puc.get("uc_ma_fire") and puc.get("uc_gap_fire")) else ("MA" if puc.get("uc_ma_fire") else "Gap")
+                    msg = f"{sym} [1D] UC {src_tag} Undercut @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_ud_ratio_above":
+                pinfo = _get_pine_sig(cond, rule.tf)
+                ud = pinfo.get("ud_ratio_50d")
+                thr = rule.threshold if rule.threshold > 0 else 1.2
+                if ud is not None and float(ud) >= thr:
+                    msg = f"{sym} [1D] 50d U/D Vol Ratio {float(ud):.2f} ≥ {thr:.2f} @ {price:.2f}"
+                    severity = "ok"
+            elif cond == "pine_dist_50sma_below":
+                pinfo = _get_pine_sig(cond, rule.tf)
+                dist = pinfo.get("dist_50sma_atr")
+                thr = abs(rule.threshold) if rule.threshold > 0 else 1.0
+                if dist is not None and abs(float(dist)) <= thr:
+                    msg = f"{sym} [1D] within {abs(float(dist)):.2f} ATR of 50 SMA (≤ {thr:.2f}) @ {price:.2f}"
+                    severity = "ok"
+            elif cond in ("morales_uc_620_macd", "morales_uc_620_vwap", "morales_uc_620_stretch"):
+                pm = _get_pine_sig(cond, rule.tf)
+                if pm.get("enabled") and pm.get("undercut_any"):
+                    m620 = pm.get("m620") or {}
+                    fired = False
+                    trig_lbl = ""
+                    if cond == "morales_uc_620_macd" and m620.get("macd_bull"):
+                        fired = True
+                        trig_lbl = "MACD(6,20,9) Bull Flip"
+                    elif cond == "morales_uc_620_vwap" and (m620.get("vwap_bull") or m620.get("above_vwap")):
+                        fired = True
+                        trig_lbl = "VWAP Reclaim"
+                    elif cond == "morales_uc_620_stretch" and m620.get("macd_stretch_bull"):
+                        fired = True
+                        trig_lbl = "MACD Stretch Hook"
+                    if fired:
+                        hits = "/".join(pm.get("undercut_hits") or ["UC"])
+                        slice_tag = "⚠ Slice" if pm.get("multi_slice_warn") else "1/1 Clean"
+                        rs_v = pm.get("rs_rating")
+                        rs_s = f"RS {rs_v}" if rs_v is not None else "RS —"
+                        qqq_s = (pm.get("qqq_regime") or {}).get("label", "QQQ")
+                        pm_tag = " [PM 14:00+]" if pm.get("afternoon_window") else ""
+                        msg = f"{sym} [{rule.tf}] UC({hits} · {slice_tag}) + {trig_lbl} · {rs_s} · {qqq_s}{pm_tag} @ {price:.2f}"
+                        severity = "warn" if pm.get("multi_slice_warn") else "ok"
+            elif cond in ("luk_intraminute_5m_hi", "luk_intraminute_15m_hi"):
+                target_tf = "15m" if cond.endswith("15m_hi") else "5m"
+                li = _get_pine_sig(cond, target_tf)
+                phi = li.get("prev_bar_high")
+                if phi and phi > 0 and baseline_px is not None and baseline_px <= phi < price:
+                    lod_adr = li.get("dist_lod_adr")
+                    adr_tag = f" · LOD {lod_adr:.2f} ADR" if lod_adr is not None else ""
+                    vw_tag = " [Below VWAP Re-Entry]" if (live_vwap and live_vwap > 0 and price < live_vwap) else ""
+                    msg = f"{sym} [{target_tf}] INTRAMINUTE HI BREAK ({phi:.2f}) → {price:.2f}{adr_tag}{vw_tag}"
+                    severity = "ok"
+            elif cond in ("luk_intraminute_5m_lo", "luk_intraminute_15m_lo"):
+                # Explicitly ALLOWED ABOVE session VWAP (Luk: 62% shorts / 82% re-entries entered above VWAP)
+                target_tf = "15m" if cond.endswith("15m_lo") else "5m"
+                li = _get_pine_sig(cond, target_tf)
+                plo = li.get("prev_bar_low")
+                if plo and plo > 0 and baseline_px is not None and baseline_px >= plo > price:
+                    hod_adr = li.get("dist_hod_adr")
+                    adr_tag = f" · HOD {hod_adr:.2f} ADR" if hod_adr is not None else ""
+                    vw_tag = " [Above VWAP · tight HOD]" if (live_vwap and live_vwap > 0 and price > live_vwap) else ""
+                    msg = f"{sym} [{target_tf}] INTRAMINUTE LO BREAK ({plo:.2f}) → {price:.2f}{adr_tag}{vw_tag}"
+                    severity = "warn"
+            elif cond == "morales_dtss_short":
+                pm = _get_pine_sig(cond, rule.tf)
+                if pm.get("enabled"):
+                    m620 = pm.get("m620") or {}
+                    pk = (pm.get("dtss_peak") or {}).get("price")
+                    if pm.get("dtss_active") or (pm.get("dtss_watch") and m620.get("macd_bear")):
+                        pk_s = f"{float(pk):.2f}" if pk else "peak"
+                        st = "ACTIVE" if pm.get("dtss_active") else "WATCH+620↓"
+                        msg = f"{sym} [{rule.tf}] DTSS Short {st} vs {pk_s} @ {price:.2f}"
+                        severity = "warn"
+            elif cond == "morales_ma_res_short":
+                pm = _get_pine_sig(cond, rule.tf)
+                if pm.get("enabled") and pm.get("short_res_hits"):
+                    m620 = pm.get("m620") or {}
+                    li = _get_pine_sig("luk_intraminute_5m_lo", rule.tf)
+                    plo = li.get("prev_bar_low")
+                    lo_brk = bool(plo and baseline_px is not None and baseline_px >= plo > price)
+                    if m620.get("macd_bear") or lo_brk:
+                        res_s = "/".join(pm.get("short_res_hits") or [])
+                        inv = f" (proxy {pm['inverse_proxy']})" if pm.get("inverse_proxy") else ""
+                        msg = f"{sym} [{rule.tf}] MA Res Short ({res_s}){inv} @ {price:.2f}"
+                        severity = "warn"
+            elif cond == "morales_bgu_flip_short":
+                pm = _get_pine_sig(cond, rule.tf)
+                if pm.get("enabled") and pm.get("bgu_flip_short"):
+                    cat = pm.get("recent_gap_catalyst") or {}
+                    bl = pm.get("bgu_low")
+                    msg = f"{sym} [{rule.tf}] 360° {cat.get('type', 'BGU')} Low Flip SHORT (<{bl:.2f}) @ {price:.2f}"
+                    severity = "err"
+            elif cond == "morales_century_short":
+                pm = _get_pine_sig(cond, rule.tf)
+                if pm.get("enabled") and pm.get("century_short"):
+                    cm = pm.get("century_mark")
+                    msg = f"{sym} [{rule.tf}] Livermore Century Mark Short (<${int(cm)}) @ {price:.2f}"
+                    severity = "warn"
 
             if msg:
                 self._cooldowns[cd_key] = now_s

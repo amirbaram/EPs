@@ -21,7 +21,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config import IBKRConfig, InstrumentSpec, resolve_instrument
+from .config import IBKRConfig, InstrumentSpec, canonical_symbol_from_ib_contract, resolve_instrument
 from .protocol import BookLevel, TradeTick
 
 logger = logging.getLogger("bookmap.ib_data")
@@ -41,7 +41,22 @@ class SubscriptionSlotManager:
         self.cooldown_sec = float(cooldown_sec)
         # symbol -> tbt_slots_used
         self._active: "OrderedDict[str, int]" = OrderedDict()
+        self._pinned: set[str] = set()
         self._last_cancel_ts: Dict[str, float] = {}
+
+    def pin(self, symbol: str) -> None:
+        if symbol:
+            self._pinned.add(symbol.upper())
+
+    def unpin(self, symbol: str) -> None:
+        if symbol:
+            self._pinned.discard(symbol.upper())
+
+    def set_pinned(self, symbols: Any) -> None:
+        self._pinned = {str(s).upper() for s in (symbols or []) if s}
+
+    def pinned_symbols(self) -> List[str]:
+        return sorted(self._pinned)
 
     @property
     def depth_used(self) -> int:
@@ -76,14 +91,17 @@ class SubscriptionSlotManager:
             return False, [], "warm_hit"
 
         evicted: List[str] = []
-        # Evict oldest LRU entries until both depth and TBT budgets allow the new symbol
+        # Evict oldest unpinned LRU entries until both depth and TBT budgets allow the new symbol
         while self._active and (
             self.depth_used >= self.max_depth_slots
             or self.tbt_used + tbt_slots_needed > self.max_tbt_slots
         ):
-            old_sym, _ = self._active.popitem(last=False)
-            self._last_cancel_ts[old_sym] = t
-            evicted.append(old_sym)
+            evict_candidate = next((s for s in self._active.keys() if s not in self._pinned), None)
+            if evict_candidate is None:
+                return False, evicted, "all_slots_pinned"
+            self._active.pop(evict_candidate)
+            self._last_cancel_ts[evict_candidate] = t
+            evicted.append(evict_candidate)
 
         rem = self.cooldown_remaining(sym, now=t)
         self._active[sym] = int(tbt_slots_needed)
@@ -111,6 +129,7 @@ class SubscriptionSlotManager:
             "tbt_used": self.tbt_used,
             "max_tbt_slots": self.max_tbt_slots,
             "warm_symbols": list(self._active.keys()),
+            "pinned_symbols": self.pinned_symbols(),
         }
 
 
@@ -218,9 +237,10 @@ class IBDataClient:
         self._push_diag("warn", 0, "DATA client disconnected")
 
     def _on_ib_error(self, reqId: int, errorCode: int, errorString: str, contract: Any = None) -> None:
-        sym = getattr(contract, "symbol", "") if contract else ""
+        sym = canonical_symbol_from_ib_contract(contract) if contract else ""
         # Highlight key L2 / TBT permission & limit errors for the UI health drawer
-        if errorCode in (309, 354, 10090, 10167, 10197, 2152, 420):
+        # Code 2152 is informational venue capability detail (SMART always lists unsubscribed venues).
+        if errorCode in (309, 354, 10090, 10167, 10197, 420):
             self._push_diag("warn", errorCode, errorString, sym)
         elif errorCode >= 2000:
             self._push_diag("info", errorCode, errorString, sym)
@@ -247,10 +267,26 @@ class IBDataClient:
         from ib_async import Future, Stock
 
         if spec.is_future:
-            probe = Future(symbol=spec.symbol, exchange=spec.exchange, currency=spec.currency)
+            kwargs: Dict[str, Any] = {
+                "symbol": spec.ib_query_symbol,
+                "exchange": spec.exchange,
+                "currency": spec.currency,
+            }
+            if spec.trading_class:
+                kwargs["tradingClass"] = spec.trading_class
+            probe = Future(**kwargs)
             details = await self.ib.reqContractDetailsAsync(probe)
             if not details:
                 raise RuntimeError(f"No IBKR contract details for future {spec.symbol} on {spec.exchange}")
+            # Prefer contracts matching expected multiplier so symbols never pick an alternate contract size
+            tol = max(1e-6, spec.multiplier * 0.01)
+            mult_matches = [
+                d for d in details
+                if getattr(d.contract, "multiplier", None) not in (None, "")
+                and abs(float(d.contract.multiplier) - spec.multiplier) <= tol
+            ]
+            if mult_matches:
+                details = mult_matches
             # Pick nearest active unexpired front-month contract
             today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
             active = [
@@ -326,12 +362,24 @@ class IBDataClient:
         if not self.connected or not self.ib or not self.ib.isConnected():
             return False, "ib_data_not_connected", None
 
-        spec = resolve_instrument(symbol, venue_override=self.config.equity_venue_override or None)
+        spec = resolve_instrument(
+            symbol,
+            venue_override=self.config.equity_venue_override or None,
+            equity_depth_rows=self.config.equity_depth_rows,
+        )
         tbt_needed = 2 if (self.config.use_extra_bidask_tbt and not spec.is_future) else 1
         is_new, evicted, slot_msg = self.slots.acquire(spec.symbol, tbt_slots_needed=tbt_needed)
 
         for old_sym in evicted:
             self._cancel_symbol_internal(old_sym)
+
+        if slot_msg == "all_slots_pinned":
+            pinned_str = ", ".join(self.slots.pinned_symbols())
+            return (
+                False,
+                f"All {self.slots.max_depth_slots} IBKR L2 slots are pinned by active recording ({pinned_str}). Stop recording first to open another live symbol.",
+                spec,
+            )
 
         if not is_new:
             return True, "warm_hit", spec
@@ -427,11 +475,15 @@ class IBDataClient:
         return True, "subscribed", resolved_spec
 
     async def backfill_symbol(self, symbol: str) -> Dict[str, Any]:
-        """Instant backfill using recent historical ticks + 1m/daily bars."""
-        out: Dict[str, Any] = {"ticks": [], "levels": {}}
+        """Instant backfill using recent historical ticks + 1m/1h/1Y daily bars."""
+        out: Dict[str, Any] = {"ticks": [], "levels": {}, "bars_5m": [], "bars_1h": [], "bars_1d": []}
         if not self.connected or not self.ib or not self.ib.isConnected():
             return out
-        spec = resolve_instrument(symbol, venue_override=self.config.equity_venue_override or None)
+        spec = resolve_instrument(
+            symbol,
+            venue_override=self.config.equity_venue_override or None,
+            equity_depth_rows=self.config.equity_depth_rows,
+        )
         try:
             contract, _ = await self.qualify_contract(spec)
             end_dt = dt.datetime.now(dt.timezone.utc)
@@ -465,13 +517,14 @@ class IBDataClient:
                         TradeTick(ts_ns=ts_ns, symbol=spec.symbol, source="ibkr_hist", price=px, size=sz, side="unknown")
                     )
 
+            # 1Y daily bars so BOTH Equities and Futures (NQ/MNQ/ES/MBT) compute D1 MAs & Drendel Gaps
             bars = await self.ib.reqHistoricalDataAsync(
                 contract,
                 endDateTime="",
-                durationStr="2 D",
+                durationStr="1 Y",
                 barSizeSetting="1 day",
                 whatToShow="TRADES",
-                useRTH=True,
+                useRTH=not spec.is_future,
                 formatDate=1,
             )
             if bars and len(bars) >= 2:
@@ -479,38 +532,120 @@ class IBDataClient:
                 out["levels"]["PDH"] = round(float(prev.high), spec.price_decimals)
                 out["levels"]["PDL"] = round(float(prev.low), spec.price_decimals)
                 out["levels"]["PDC"] = round(float(prev.close), spec.price_decimals)
-            # Pre-Market High/Low (PMH/PML) for US equities from extended-hours 5m bars
-            if not spec.is_future:
+                d_closes: List[float] = []
+                for b in bars:
+                    b_dt = b.date
+                    if isinstance(b_dt, dt.datetime):
+                        ts_s = int(b_dt.timestamp())
+                    elif isinstance(b_dt, dt.date):
+                        ts_s = int(dt.datetime(b_dt.year, b_dt.month, b_dt.day, tzinfo=dt.timezone.utc).timestamp())
+                    else:
+                        ts_s = int(time.time())
+                    cl = float(getattr(b, "close", 0.0) or 0.0)
+                    d_closes.append(cl)
+                    out["bars_1d"].append({
+                        "time": ts_s,
+                        "open": float(getattr(b, "open", 0.0) or 0.0),
+                        "high": float(getattr(b, "high", 0.0) or 0.0),
+                        "low": float(getattr(b, "low", 0.0) or 0.0),
+                        "close": cl,
+                        "volume": float(getattr(b, "volume", 0.0) or 0.0),
+                    })
                 try:
+                    import pandas as pd
+                    cs = pd.Series(d_closes)
+                    if len(cs) >= 10:
+                        out["levels"]["EMA10"] = round(float(cs.ewm(span=10, adjust=False).mean().iloc[-1]), spec.price_decimals)
+                    if len(cs) >= 20:
+                        out["levels"]["EMA20"] = round(float(cs.ewm(span=20, adjust=False).mean().iloc[-1]), spec.price_decimals)
+                    if len(cs) >= 50:
+                        out["levels"]["SMA50"] = round(float(cs.rolling(50).mean().iloc[-1]), spec.price_decimals)
+                    if len(cs) >= 200:
+                        out["levels"]["SMA200"] = round(float(cs.rolling(200).mean().iloc[-1]), spec.price_decimals)
+                except Exception:
+                    pass
+                try:
+                    from live_charts.bar_cache import save_bars_parquet
+                    save_bars_parquet(spec.symbol, "1D", out["bars_1d"])
+                except Exception:
+                    pass
+            # 1-hour bars backfill for auto 1H MA zones (equities & futures)
+            try:
+                hbars = await self.ib.reqHistoricalDataAsync(
+                    contract,
+                    endDateTime="",
+                    durationStr="5 D",
+                    barSizeSetting="1 hour",
+                    whatToShow="TRADES",
+                    useRTH=False,
+                    formatDate=1,
+                )
+                for b in (hbars or []):
+                    ts_s = int(b.date.timestamp()) if hasattr(b.date, "timestamp") else int(time.time())
+                    out["bars_1h"].append({
+                        "time": ts_s,
+                        "open": float(getattr(b, "open", 0.0) or 0.0),
+                        "high": float(getattr(b, "high", 0.0) or 0.0),
+                        "low": float(getattr(b, "low", 0.0) or 0.0),
+                        "close": float(getattr(b, "close", 0.0) or 0.0),
+                        "volume": float(getattr(b, "volume", 0.0) or 0.0),
+                    })
+                if out["bars_1h"]:
+                    try:
+                        from live_charts.bar_cache import save_bars_parquet
+                        save_bars_parquet(spec.symbol, "1h", out["bars_1h"])
+                    except Exception:
+                        pass
+            except Exception as h_exc:
+                self._push_diag("info", -1, f"1H bars backfill skipped for {symbol}: {h_exc}", symbol)
+            # 5-min bars backfill for live 5m/15m EMA20 zones (futures & equities) + PMH/PML (equities)
+            try:
+                bars_5m = await self.ib.reqHistoricalDataAsync(
+                    contract,
+                    endDateTime="",
+                    durationStr="2 D",
+                    barSizeSetting="5 mins",
+                    whatToShow="TRADES",
+                    useRTH=False,
+                    formatDate=1,
+                )
+                for b in (bars_5m or []):
+                    ts_s = int(b.date.timestamp()) if hasattr(b.date, "timestamp") else int(time.time())
+                    out["bars_5m"].append({
+                        "time": ts_s,
+                        "open": float(getattr(b, "open", 0.0) or 0.0),
+                        "high": float(getattr(b, "high", 0.0) or 0.0),
+                        "low": float(getattr(b, "low", 0.0) or 0.0),
+                        "close": float(getattr(b, "close", 0.0) or 0.0),
+                        "volume": float(getattr(b, "volume", 0.0) or 0.0),
+                    })
+                if out["bars_5m"]:
+                    try:
+                        from live_charts.bar_cache import save_bars_parquet
+                        save_bars_parquet(spec.symbol, "5m", out["bars_5m"])
+                    except Exception:
+                        pass
+                if not spec.is_future and bars_5m:
                     from zoneinfo import ZoneInfo
 
                     et = ZoneInfo("America/New_York")
-                    pm_bars = await self.ib.reqHistoricalDataAsync(
-                        contract,
-                        endDateTime="",
-                        durationStr="1 D",
-                        barSizeSetting="5 mins",
-                        whatToShow="TRADES",
-                        useRTH=False,
-                        formatDate=1,
-                    )
-                    if pm_bars:
-                        def _to_et(d: Any) -> dt.datetime:
-                            if isinstance(d, dt.datetime):
-                                return d.astimezone(et) if d.tzinfo else d.replace(tzinfo=dt.timezone.utc).astimezone(et)
-                            return dt.datetime.now(et)
 
-                        et_rows = [(_to_et(b.date), b) for b in pm_bars]
-                        latest_date = max(ts.date() for ts, _ in et_rows)
-                        session_pm = [
-                            b for ts, b in et_rows
-                            if ts.date() == latest_date and (4, 0) <= (ts.hour, ts.minute) < (9, 30)
-                        ]
-                        if session_pm:
-                            out["levels"]["PMH"] = round(max(float(b.high) for b in session_pm), spec.price_decimals)
-                            out["levels"]["PML"] = round(min(float(b.low) for b in session_pm), spec.price_decimals)
-                except Exception as pm_exc:
-                    self._push_diag("info", -1, f"PMH/PML backfill skipped for {symbol}: {pm_exc}", symbol)
+                    def _to_et(d: Any) -> dt.datetime:
+                        if isinstance(d, dt.datetime):
+                            return d.astimezone(et) if d.tzinfo else d.replace(tzinfo=dt.timezone.utc).astimezone(et)
+                        return dt.datetime.now(et)
+
+                    et_rows = [(_to_et(b.date), b) for b in bars_5m]
+                    latest_date = max(ts.date() for ts, _ in et_rows)
+                    session_pm = [
+                        b for ts, b in et_rows
+                        if ts.date() == latest_date and (4, 0) <= (ts.hour, ts.minute) < (9, 30)
+                    ]
+                    if session_pm:
+                        out["levels"]["PMH"] = round(max(float(b.high) for b in session_pm), spec.price_decimals)
+                        out["levels"]["PML"] = round(min(float(b.low) for b in session_pm), spec.price_decimals)
+            except Exception as m5_exc:
+                self._push_diag("info", -1, f"5m bars backfill skipped for {symbol}: {m5_exc}", symbol)
             if not out["ticks"]:
                 mbars = await self.ib.reqHistoricalDataAsync(
                     contract,

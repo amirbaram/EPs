@@ -9,7 +9,7 @@ import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from bookmap.config import IBKRConfig, InstrumentSpec, resolve_instrument
+from bookmap.config import IBKRConfig, InstrumentSpec, canonical_symbol_from_ib_contract, resolve_instrument
 from .bar_cache import normalize_tf, save_bars_parquet
 
 logger = logging.getLogger("live_charts.ib_data")
@@ -27,8 +27,10 @@ YAHOO_TO_IBKR_FUT: Dict[str, str] = {
     "SI=F": "SI",
     "ES=F": "ES",
     "NQ=F": "NQ",
+    "NNQ=F": "NNQ",
     "MES=F": "MES",
     "MNQ=F": "MNQ",
+    "NES=F": "NES",
     "RTY=F": "RTY",
     "YM=F": "YM",
     "NG=F": "NG",
@@ -146,7 +148,7 @@ class IBWatchlistClient:
     def _on_ib_error(self, reqId: int, errorCode: int, errorString: str, contract: Any = None) -> None:
         if 2100 <= errorCode < 2200:
             return
-        sym = getattr(contract, "symbol", "") if contract else ""
+        sym = canonical_symbol_from_ib_contract(contract) if contract else ""
         level = "warn" if errorCode in (162, 200, 354, 10090, 10167, 10197) else "error"
         self._push_diag(level, errorCode, errorString, sym)
 
@@ -198,10 +200,25 @@ class IBWatchlistClient:
         from ib_async import Future, Stock
 
         if spec.is_future:
-            probe = Future(symbol=spec.symbol, exchange=spec.exchange, currency=spec.currency)
+            kwargs: Dict[str, Any] = {
+                "symbol": spec.ib_query_symbol,
+                "exchange": spec.exchange,
+                "currency": spec.currency,
+            }
+            if spec.trading_class:
+                kwargs["tradingClass"] = spec.trading_class
+            probe = Future(**kwargs)
             details = await self.ib.reqContractDetailsAsync(probe)
             if not details:
                 raise RuntimeError(f"No IBKR contract for future {spec.symbol}")
+            tol = max(1e-6, spec.multiplier * 0.01)
+            mult_matches = [
+                d for d in details
+                if getattr(d.contract, "multiplier", None) not in (None, "")
+                and abs(float(d.contract.multiplier) - spec.multiplier) <= tol
+            ]
+            if mult_matches:
+                details = mult_matches
             today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
             active = sorted(
                 [d for d in details if getattr(d.contract, "lastTradeDateOrContractMonth", "99999999") >= today_str],

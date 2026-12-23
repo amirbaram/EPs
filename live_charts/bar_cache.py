@@ -309,8 +309,8 @@ def compute_overlays(
 
     # Dynamic user-configured MAs
     eff_mas = ma_configs if ma_configs is not None else [
-        {"id": "ema_8", "type": "ema", "period": 8, "color": "#38bdf8", "enabled": True},
-        {"id": "ema_21", "type": "ema", "period": 21, "color": "#facc15", "enabled": True},
+        {"id": "ema_10", "type": "ema", "period": 10, "color": "#38bdf8", "enabled": True},
+        {"id": "ema_20", "type": "ema", "period": 20, "color": "#facc15", "enabled": True},
         {"id": "sma_50", "type": "sma", "period": 50, "color": "#c084fc", "enabled": True},
         {"id": "sma_200", "type": "sma", "period": 200, "color": "#f97316", "enabled": True},
     ]

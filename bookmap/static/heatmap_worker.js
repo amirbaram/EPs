@@ -94,8 +94,17 @@ function percentile(sorted, p) {
 }
 
 function normalizeColumn(levels, minTick, contrastGain, scheme) {
-  const lut = LUTCACHE[scheme] || LUTCACHE.classic;
-  if (!levels || !levels.length) return { pixels: [], lo: 0, hi: 1 };
+  const safeScheme = LUTCACHE[scheme] ? scheme : 'classic';
+  if (!levels || !levels.length) {
+    return {
+      prices: new Float64Array(0),
+      lutIdx: new Uint8Array(0),
+      sizes: new Float32Array(0),
+      scheme: safeScheme,
+      lo: 0,
+      hi: 1,
+    };
+  }
 
   const items = levels
     .map(([price, size]) => ({
@@ -108,7 +117,16 @@ function normalizeColumn(levels, minTick, contrastGain, scheme) {
     .sort((a, b) => a.tk - b.tk);
 
   const n = items.length;
-  if (n === 0) return { pixels: [], lo: 0, hi: 1 };
+  if (n === 0) {
+    return {
+      prices: new Float64Array(0),
+      lutIdx: new Uint8Array(0),
+      sizes: new Float32Array(0),
+      scheme: safeScheme,
+      lo: 0,
+      hi: 1,
+    };
+  }
 
   const pref = new Float64Array(n + 1);
   for (let i = 0; i < n; i++) pref[i + 1] = pref[i] + items[i].logSz;
@@ -165,15 +183,18 @@ function normalizeColumn(levels, minTick, contrastGain, scheme) {
   const gain = Math.max(0.5, Math.min(2.6, Number(contrastGain) || 1.0));
   const gamma = 1.85 / gain;
 
-  const out = new Array(n);
+  const prices = new Float64Array(n);
+  const lutIdx = new Uint8Array(n);
+  const sizes = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     let v = (colRatios[i] - lowCut) * invSpan;
     v = Math.max(0, Math.min(1, v));
     v = Math.pow(v, gamma);
-    const idx = Math.max(0, Math.min(255, Math.round(v * 255))) * 4;
-    out[i] = [items[i].price, lut[idx], lut[idx + 1], lut[idx + 2], v, items[i].size];
+    prices[i] = items[i].price;
+    lutIdx[i] = Math.max(0, Math.min(255, Math.round(v * 255)));
+    sizes[i] = items[i].size;
   }
-  return { pixels: out, lo: lowCut, hi: highCut };
+  return { prices, lutIdx, sizes, scheme: safeScheme, lo: lowCut, hi: highCut };
 }
 
 self.onmessage = (ev) => {
@@ -185,26 +206,38 @@ self.onmessage = (ev) => {
     return;
   }
   if (msg.type === 'batch') {
+    const transfer = [];
     const results = msg.columns.map((col) => {
       const merged = [...(col.bids || []), ...(col.asks || [])];
       const norm = normalizeColumn(merged, msg.minTick, msg.contrast, msg.scheme);
+      transfer.push(norm.prices.buffer, norm.lutIdx.buffer, norm.sizes.buffer);
       return {
         ts_ns: col.ts_ns,
         bbo_bid: col.bbo_bid,
         bbo_ask: col.bbo_ask,
-        pixels: norm.pixels,
+        prices: norm.prices,
+        lutIdx: norm.lutIdx,
+        sizes: norm.sizes,
+        scheme: norm.scheme,
       };
     });
-    self.postMessage({ type: 'batch_result', id: msg.id, columns: results });
+    self.postMessage({ type: 'batch_result', id: msg.id, columns: results }, transfer);
   } else if (msg.type === 'column') {
     const merged = [...(msg.bids || []), ...(msg.asks || [])];
     const norm = normalizeColumn(merged, msg.minTick, msg.contrast, msg.scheme);
-    self.postMessage({
-      type: 'column_result',
-      ts_ns: msg.ts_ns,
-      bbo_bid: msg.bbo_bid,
-      bbo_ask: msg.bbo_ask,
-      pixels: norm.pixels,
-    });
+    const transfer = [norm.prices.buffer, norm.lutIdx.buffer, norm.sizes.buffer];
+    self.postMessage(
+      {
+        type: 'column_result',
+        ts_ns: msg.ts_ns,
+        bbo_bid: msg.bbo_bid,
+        bbo_ask: msg.bbo_ask,
+        prices: norm.prices,
+        lutIdx: norm.lutIdx,
+        sizes: norm.sizes,
+        scheme: norm.scheme,
+      },
+      transfer,
+    );
   }
 };

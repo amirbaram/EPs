@@ -9,7 +9,79 @@
  *   - Direct vertical drag-to-modify working order handles
  */
 
-import { describeEvent } from './signal_meta.js';
+import { describeEvent } from './signal_meta.js?v=6';
+
+const NICE_Y_STRIDES = [1, 2, 4, 5, 8, 10, 20, 25, 40, 50, 100, 200, 250, 400, 500, 1000, 2000];
+const MIN_DOM_ROW_PX = 16;
+
+function makeCssPalette(stops) {
+  const pal = new Array(256);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let s0 = stops[0];
+    let s1 = stops[stops.length - 1];
+    for (let k = 0; k < stops.length - 1; k++) {
+      if (t >= stops[k][0] && t <= stops[k + 1][0]) {
+        s0 = stops[k];
+        s1 = stops[k + 1];
+        break;
+      }
+    }
+    const span = Math.max(1e-6, s1[0] - s0[0]);
+    const f = Math.max(0, Math.min(1, (t - s0[0]) / span));
+    const r = Math.round(s0[1] + (s1[1] - s0[1]) * f);
+    const g = Math.round(s0[2] + (s1[2] - s0[2]) * f);
+    const b = Math.round(s0[3] + (s1[3] - s0[3]) * f);
+    pal[i] = `rgb(${r},${g},${b})`;
+  }
+  return pal;
+}
+
+const PALETTE_CSS = {
+  classic: makeCssPalette([
+    [0.00, 6, 9, 18],
+    [0.14, 14, 28, 56],
+    [0.38, 28, 62, 114],
+    [0.62, 62, 110, 152],
+    [0.77, 198, 92, 24],
+    [0.88, 245, 166, 35],
+    [0.95, 255, 224, 88],
+    [1.00, 255, 252, 232],
+  ]),
+  grayscale: makeCssPalette([
+    [0.00, 8, 10, 14],
+    [0.30, 26, 32, 42],
+    [0.58, 68, 78, 92],
+    [0.80, 148, 158, 170],
+    [0.94, 220, 226, 234],
+    [1.00, 255, 255, 255],
+  ]),
+  inferno: makeCssPalette([
+    [0.00, 7, 10, 18],
+    [0.25, 21, 30, 68],
+    [0.50, 43, 86, 152],
+    [0.70, 15, 168, 178],
+    [0.84, 244, 198, 52],
+    [0.94, 246, 118, 36],
+    [1.00, 255, 252, 232],
+  ]),
+  iceberg: makeCssPalette([
+    [0.00, 6, 12, 20],
+    [0.30, 12, 40, 68],
+    [0.58, 18, 102, 142],
+    [0.80, 56, 206, 222],
+    [0.93, 180, 248, 255],
+    [1.00, 255, 255, 255],
+  ]),
+  viridis: makeCssPalette([
+    [0.00, 8, 10, 20],
+    [0.28, 52, 28, 86],
+    [0.52, 38, 98, 132],
+    [0.74, 48, 172, 118],
+    [0.90, 186, 220, 52],
+    [1.00, 253, 231, 37],
+  ]),
+};
 
 export class PriceViewport {
   constructor() {
@@ -20,10 +92,42 @@ export class PriceViewport {
     this.rowHeight = 18;
     this.height = 500;
     this.autoCenter = true;
+    this.onZoomChange = null;
   }
 
   get stepPrice() {
     return this.minTick * this.groupTicks;
+  }
+
+  get domRowStride() {
+    if (this.rowHeight >= MIN_DOM_ROW_PX) return 1;
+    const needed = MIN_DOM_ROW_PX / Math.max(0.01, this.rowHeight);
+    for (let i = 0; i < NICE_Y_STRIDES.length; i++) {
+      if (NICE_Y_STRIDES[i] >= needed) return NICE_Y_STRIDES[i];
+    }
+    return Math.ceil(needed / 100) * 100;
+  }
+
+  get domStepPrice() {
+    return Number((this.stepPrice * this.domRowStride).toFixed(this.decimals + 4));
+  }
+
+  get domRowHeight() {
+    return this.rowHeight * this.domRowStride;
+  }
+
+  bucketPrice(price) {
+    const ds = this.domStepPrice;
+    if (!(ds > 0)) return Number(Number(price).toFixed(this.decimals));
+    const q = Math.round(price / ds) * ds;
+    return Number(q.toFixed(this.decimals));
+  }
+
+  yToDomPrice(y) {
+    const centerY = this.height * 0.5;
+    const rowsFromAnchor = (centerY - y) / this.rowHeight;
+    const raw = this.anchorPrice + rowsFromAnchor * this.stepPrice;
+    return this.bucketPrice(raw);
   }
 
   priceToY(price) {
@@ -44,6 +148,16 @@ export class PriceViewport {
     const q = Math.round(price / this.stepPrice) * this.stepPrice;
     return Number(q.toFixed(this.decimals));
   }
+
+  zoomY(factor) {
+    this.rowHeight = Math.max(0.08, Math.min(36, this.rowHeight * factor));
+    if (this.onZoomChange) this.onZoomChange();
+  }
+
+  resetZoom() {
+    this.rowHeight = 18;
+    if (this.onZoomChange) this.onZoomChange();
+  }
 }
 
 export class HeatmapCanvas {
@@ -52,31 +166,37 @@ export class HeatmapCanvas {
     this.ctx = canvas.getContext('2d', { alpha: false });
     this.vp = viewport;
     this.cb = callbacks || {};
+    this.onDirty = this.cb.onDirty || null;
 
     this.columns = [];
-    this.maxColumns = 440;
+    this.maxColumns = 1200;
     // Coalesced bubbles: { seq, tick, price, buyVol, sellVol, totalVol }
     this.bubbles = [];
     this.bubbleIndex = new Map();
-    this.maxBubbles = 1200;
+    this.maxBubbles = 1500;
 
     this.liveBids = [];
     this.liveAsks = [];
     this.events = [];
     this.levels = {};
+    this.zones = [];
+    this.zoneReactions = [];
+    this.pickingZone = false;
     this.orders = [];
     this.preview = null; // 2-step preview bracket object
     this.pickingSl = false; // one-click "Set SL on Chart" mode
     this.dragPreviewField = null; // 'entry_price' | 'stop_price' | 'tp1_price' | 'tp2_price'
     this.position = null;
+    this.execMultiplier = 1.0;
 
     this.colWidth = 3.2;
+    this.xOffsetCols = 0; // 0 = live right edge, > 0 = scrolled back in history
     this.cobWidth = 76;
     this.minBubbleSize = 5;
     this.blockThreshold = 50;
     this.showLevels = true;
     this.showBubbles = true;
-    this.signalMode = 'key'; // 'key' (score >= 80) | 'all' | 'off'
+    this.signalMode = 'edge'; // 'edge' | 'key' (score >= 80) | 'all' | 'off'
     this.width = 900;
     this.height = 500;
     this.dpr = window.devicePixelRatio || 1;
@@ -86,12 +206,18 @@ export class HeatmapCanvas {
     this.hoverEvents = [];
     this.crosshair = null; // { x, y, price, histSize }
     this.isPanning = false;
+    this.panStartX = 0;
     this.panStartY = 0;
+    this.panStartXOffset = 0;
     this.panStartAnchor = 0;
     this.colCounter = 0;
 
     this._bindEvents();
     this.resize();
+  }
+
+  _markDirty(immediate = false) {
+    if (this.onDirty) this.onDirty(immediate);
   }
 
   resize() {
@@ -105,6 +231,7 @@ export class HeatmapCanvas {
     this.canvas.style.height = `${this.height}px`;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.vp.height = this.height;
+    this._markDirty(true);
   }
 
   resetData() {
@@ -114,11 +241,13 @@ export class HeatmapCanvas {
     this.liveBids = [];
     this.liveAsks = [];
     this.colCounter = 0;
+    this._markDirty(true);
   }
 
   setLiveBook(bids, asks) {
     this.liveBids = bids || [];
     this.liveAsks = asks || [];
+    this._markDirty();
   }
 
   pushColumns(cols) {
@@ -129,20 +258,37 @@ export class HeatmapCanvas {
     if (this.columns.length > this.maxColumns) {
       this.columns.splice(0, this.columns.length - this.maxColumns);
     }
+    this._markDirty();
   }
 
-  pushTrades(trBatch) {
+  pushTrades(trBatch, alignByTs = false) {
     const curSeq = Math.max(0, this.colCounter - 1);
-    const bucketSeq = Math.floor(curSeq / 2) * 2;
     const step = this.vp.stepPrice;
+    const cols = this.columns;
+    const hasColTs = alignByTs && cols.length > 0 && cols[0].ts_ns != null;
+
+    const findSeqForTs = (tsNs) => {
+      if (!hasColTs) return curSeq;
+      let lo = 0;
+      let hi = cols.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((cols[mid].ts_ns || 0) < tsNs) lo = mid + 1;
+        else hi = mid;
+      }
+      return cols[lo]._seq;
+    };
+
     for (const t of trBatch) {
       if (t.unreported || t.size <= 0) continue;
+      const tradeSeq = (alignByTs && t.ts_ns) ? findSeqForTs(Number(t.ts_ns)) : curSeq;
+      const bucketSeq = Math.floor(tradeSeq / 2) * 2;
       const tk = Math.round(t.price / step);
       const key = `${bucketSeq}:${tk}`;
       let b = this.bubbleIndex.get(key);
       if (!b) {
         b = {
-          seq: curSeq,
+          seq: tradeSeq,
           tk,
           price: Number((tk * step).toFixed(this.vp.decimals)),
           buyVol: 0,
@@ -166,22 +312,67 @@ export class HeatmapCanvas {
         this.bubbleIndex.delete(`${Math.floor(r.seq / 2) * 2}:${r.tk}`);
       }
     }
+    if (trBatch && trBatch.length) this._markDirty();
   }
 
   _visibleEvents() {
     if (this.signalMode === 'off') return [];
-    const list = this.signalMode === 'key'
-      ? this.events.filter((e) => (e.score || 0) >= 80)
-      : this.events;
+    let list;
+    if (this.signalMode === 'edge') {
+      const edgeTypes = new Set(['CLIMAX_REVERSAL', 'DELTA_EXTREME', 'ABSORPTION', 'IMBALANCE']);
+      list = this.events.filter((e) => edgeTypes.has(e.event_type));
+    } else if (this.signalMode === 'key') {
+      list = this.events.filter((e) => (e.score || 0) >= 80);
+    } else {
+      list = this.events;
+    }
     return list.slice(-60);
+  }
+
+  zoomX(factor) {
+    this.colWidth = Math.max(0.6, Math.min(14.0, this.colWidth * factor));
+    this._markDirty(true);
+  }
+
+  zoomY(factor) {
+    this.vp.zoomY(factor);
+    this._markDirty(true);
+  }
+
+  panX(deltaCols) {
+    const maxOff = Math.max(0, this.columns.length - 15);
+    this.xOffsetCols = Math.max(0, Math.min(maxOff, this.xOffsetCols + deltaCols));
+    if (this.cb.onPanOffsetChange) this.cb.onPanOffsetChange(this.xOffsetCols);
+    this._markDirty(true);
+  }
+
+  jumpToLive() {
+    this.xOffsetCols = 0;
+    if (this.cb.onPanOffsetChange) this.cb.onPanOffsetChange(0);
+    this._markDirty(true);
+  }
+
+  resetView() {
+    this.colWidth = 3.2;
+    this.xOffsetCols = 0;
+    this.vp.resetZoom();
+    this.vp.autoCenter = true;
+    if (this.cb.onAutoCenterChange) this.cb.onAutoCenterChange(true);
+    if (this.cb.onPanOffsetChange) this.cb.onPanOffsetChange(0);
+    this._markDirty(true);
+  }
+
+  _refSeq() {
+    if (!this.columns.length) return 0;
+    return this.columns[this.columns.length - 1]._seq - this.xOffsetCols;
   }
 
   _lookupHistSize(x, price) {
     if (!this.columns.length) return null;
     const drawRightX = this.width - this.cobWidth;
     if (x < 0 || x > drawRightX) return null;
-    const latestSeq = this.columns[this.columns.length - 1]._seq;
-    const targetSeq = Math.round(latestSeq - (drawRightX - x) / this.colWidth);
+    const refSeq = this._refSeq();
+    const targetSeq = Math.round(refSeq - (drawRightX - x) / this.colWidth);
     let col = null;
     for (let i = this.columns.length - 1; i >= 0; i--) {
       if (this.columns[i]._seq <= targetSeq) {
@@ -189,8 +380,19 @@ export class HeatmapCanvas {
         break;
       }
     }
-    if (!col || !col.pixels) return null;
+    if (!col) return null;
     const tol = this.vp.stepPrice * 0.55;
+    if (col.prices && col.sizes) {
+      const pr = col.prices;
+      const sz = col.sizes;
+      for (let i = 0; i < pr.length; i++) {
+        if (Math.abs(pr[i] - price) <= tol) {
+          return sz[i];
+        }
+      }
+      return 0;
+    }
+    if (!col.pixels) return null;
     for (let i = 0; i < col.pixels.length; i++) {
       const px = col.pixels[i];
       if (Math.abs(px[0] - price) <= tol) {
@@ -200,11 +402,52 @@ export class HeatmapCanvas {
     return 0;
   }
 
+  _formatOrderTypeBadge(otype, action) {
+    const ot = String(otype || 'LMT').toUpperCase();
+    if (ot === 'MKT') return action === 'BUY' ? 'MKT (Lift)' : 'MKT (Hit)';
+    return ot;
+  }
+
+  _fmtSignedUsd(val) {
+    const n = Number(val || 0);
+    return `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
+  }
+
+  _calcOrderPnl(orders, opx) {
+    if (!orders || !orders.length || !(opx > 0)) return null;
+    const first = orders[0];
+    const role = String(first.role || '').toUpperCase();
+    const pos = this.position;
+    const hasPos = Boolean(pos && pos.qty !== 0 && pos.avg_cost > 0);
+    const isExit = role.startsWith('SL') || role.startsWith('TP')
+      || (hasPos && ((pos.qty > 0 && first.action === 'SELL') || (pos.qty < 0 && first.action === 'BUY')));
+    if (!isExit) return null;
+
+    let ref = 0;
+    let dir = 0;
+    if (hasPos) {
+      ref = Number(pos.avg_cost);
+      dir = pos.qty > 0 ? 1 : -1;
+    } else {
+      const parentId = first.parent_id;
+      const entry = (parentId && this.orders.find((x) => x.order_id === parentId))
+        || this.orders.find((x) => String(x.role || '').toUpperCase() === 'ENTRY');
+      if (!entry) return null;
+      ref = Number(entry.limit_price || entry.stop_price || 0);
+      dir = entry.action === 'BUY' ? 1 : -1;
+    }
+    if (!(ref > 0) || !dir) return null;
+    const qty = orders.reduce((s, o) => s + Number(o.qty || 0), 0);
+    const mult = Number(this.execMultiplier || 1.0);
+    const pnl = (opx - ref) * dir * qty * mult;
+    return { pnl, text: this._fmtSignedUsd(pnl) };
+  }
+
   _groupedOrders() {
     const groups = new Map();
     const step = this.vp.stepPrice;
     for (const o of this.orders) {
-      const opx = o.order_type === 'STP' ? o.stop_price : o.limit_price;
+      const opx = o.order_type === 'STP' ? o.stop_price : (o.limit_price || o.stop_price);
       if (!opx) continue;
       const tk = Math.round(opx / step);
       let g = groups.get(tk);
@@ -221,17 +464,27 @@ export class HeatmapCanvas {
     const p = this.preview;
     if (!p) return [];
     const list = [];
-    if (p.entry_price != null && p.order_type !== 'MKT') {
-      list.push({ field: 'entry_price', label: `PRE ${p.action} ${p.qty} ${p.order_type}`, price: p.entry_price, color: p.action === 'BUY' ? '#38bdf8' : '#fb923c' });
+    const isMkt = p.order_type === 'MKT';
+    const entryPx = isMkt ? (p.ref_price || p.entry_price || this.vp.anchorPrice) : (p.entry_price ?? p.ref_price ?? this.vp.anchorPrice);
+    if (entryPx != null) {
+      const badge = this._formatOrderTypeBadge(p.order_type, p.action);
+      list.push({
+        field: 'entry_price',
+        label: `PRE ${p.action} ${p.qty} ${badge}`,
+        price: entryPx,
+        color: p.action === 'BUY' ? '#38bdf8' : '#fb923c',
+        draggable: !isMkt,
+        approx: isMkt,
+      });
     }
     if (p.attach_bracket && p.stop_price != null) {
-      list.push({ field: 'stop_price', label: `PRE SL`, price: p.stop_price, color: '#ef4444' });
+      list.push({ field: 'stop_price', label: `PRE SL STP`, price: p.stop_price, color: '#ef4444', draggable: true });
     }
     if (p.attach_bracket && p.tp1_price != null) {
-      list.push({ field: 'tp1_price', label: p.split ? 'PRE TP1' : 'PRE TP', price: p.tp1_price, color: '#22c55e' });
+      list.push({ field: 'tp1_price', label: p.split ? 'PRE TP1 LMT' : 'PRE TP LMT', price: p.tp1_price, color: '#22c55e', draggable: true });
     }
     if (p.attach_bracket && p.split && p.tp2_price != null) {
-      list.push({ field: 'tp2_price', label: 'PRE TP2', price: p.tp2_price, color: '#10b981' });
+      list.push({ field: 'tp2_price', label: 'PRE TP2 LMT', price: p.tp2_price, color: '#10b981', draggable: true });
     }
     return list;
   }
@@ -241,6 +494,14 @@ export class HeatmapCanvas {
       const rect = this.canvas.getBoundingClientRect();
       const y = e.clientY - rect.top;
       const x = e.clientX - rect.left;
+
+      // Click-to-add custom zone price picker
+      if (this.pickingZone) {
+        const px = this.vp.yToPrice(y);
+        this.pickingZone = false;
+        if (this.cb.onZonePicked) this.cb.onZonePicked(px);
+        return;
+      }
 
       // One-click "Set SL on Chart" mode OR Alt+Click snaps Stop-Loss straight to clicked price
       if (this.preview && this.preview.attach_bracket && (this.pickingSl || e.altKey)) {
@@ -260,21 +521,25 @@ export class HeatmapCanvas {
         return;
       }
 
-      // Check 2-step preview handles first (ENTRY / SL / TP1 / TP2)
-      for (const h of this._previewHandles()) {
-        if (Math.abs(y - this.vp.priceToY(h.price)) <= 9) {
-          this.dragPreviewField = h.field;
-          this.canvas.setPointerCapture(e.pointerId);
-          return;
+      // Check 2-step preview handles & working order lines strictly on the chart plot (not COB/price margin)
+      const plotW = Math.max(120, this.width - this.cobWidth);
+      if (x <= plotW) {
+        for (const h of this._previewHandles()) {
+          if (h.draggable === false) continue;
+          if (Math.abs(y - this.vp.priceToY(h.price)) <= 9) {
+            this.dragPreviewField = h.field;
+            this.canvas.setPointerCapture(e.pointerId);
+            return;
+          }
         }
-      }
 
-      for (const g of this._groupedOrders()) {
-        if (Math.abs(y - this.vp.priceToY(g.price)) <= 8) {
-          this.dragOrder = g;
-          this.dragPreviewPrice = g.price;
-          this.canvas.setPointerCapture(e.pointerId);
-          return;
+        for (const g of this._groupedOrders()) {
+          if (Math.abs(y - this.vp.priceToY(g.price)) <= 8) {
+            this.dragOrder = g;
+            this.dragPreviewPrice = g.price;
+            this.canvas.setPointerCapture(e.pointerId);
+            return;
+          }
         }
       }
 
@@ -287,11 +552,14 @@ export class HeatmapCanvas {
       }
 
       this.isPanning = true;
+      this.panStartX = x;
       this.panStartY = y;
+      this.panStartXOffset = this.xOffsetCols;
       this.panStartAnchor = this.vp.anchorPrice;
       this.vp.autoCenter = false;
       if (this.cb.onAutoCenterChange) this.cb.onAutoCenterChange(false);
       this.canvas.setPointerCapture(e.pointerId);
+      this._markDirty(true);
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
@@ -300,6 +568,7 @@ export class HeatmapCanvas {
       const y = e.clientY - rect.top;
       const price = this.vp.yToPrice(y);
       this.crosshair = { x, y, price, histSize: this._lookupHistSize(x, price) };
+      this._markDirty(true);
 
       if (this.dragPreviewField && this.preview) {
         let clamped = price;
@@ -324,24 +593,31 @@ export class HeatmapCanvas {
         return;
       }
       if (this.isPanning) {
+        const dx = x - this.panStartX;
         const dy = y - this.panStartY;
         const dRows = dy / this.vp.rowHeight;
         this.vp.anchorPrice = this.vp.snapPrice(this.panStartAnchor + dRows * this.vp.stepPrice);
+        const maxOff = Math.max(0, this.columns.length - 15);
+        this.xOffsetCols = Math.max(0, Math.min(maxOff, this.panStartXOffset + dx / Math.max(0.6, this.colWidth)));
+        if (this.cb.onPanOffsetChange) this.cb.onPanOffsetChange(this.xOffsetCols);
         return;
       }
 
       let cursor = 'crosshair';
-      for (const h of this._previewHandles()) {
-        if (Math.abs(y - this.vp.priceToY(h.price)) <= 9) {
-          cursor = 'ns-resize';
-          break;
-        }
-      }
-      if (cursor === 'crosshair') {
-        for (const g of this._groupedOrders()) {
-          if (Math.abs(y - this.vp.priceToY(g.price)) <= 8) {
+      const plotW = Math.max(120, this.width - this.cobWidth);
+      if (x <= plotW) {
+        for (const h of this._previewHandles()) {
+          if (Math.abs(y - this.vp.priceToY(h.price)) <= 9) {
             cursor = 'ns-resize';
             break;
+          }
+        }
+        if (cursor === 'crosshair') {
+          for (const g of this._groupedOrders()) {
+            if (Math.abs(y - this.vp.priceToY(g.price)) <= 8) {
+              cursor = 'ns-resize';
+              break;
+            }
           }
         }
       }
@@ -353,12 +629,14 @@ export class HeatmapCanvas {
     this.canvas.addEventListener('pointerleave', () => {
       this.crosshair = null;
       this.hoverEvents = [];
+      this._markDirty(true);
     });
 
     const endDrag = () => {
       if (this.dragPreviewField) {
         this.dragPreviewField = null;
         this.canvas.style.cursor = 'crosshair';
+        this._markDirty(true);
         return;
       }
       if (this.dragOrder && this.dragPreviewPrice != null) {
@@ -378,6 +656,7 @@ export class HeatmapCanvas {
       this.dragPreviewPrice = null;
       this.isPanning = false;
       this.canvas.style.cursor = 'crosshair';
+      this._markDirty(true);
     };
 
     this.canvas.addEventListener('pointerup', endDrag);
@@ -385,21 +664,29 @@ export class HeatmapCanvas {
 
     this.canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
-      if (e.ctrlKey || e.metaKey) {
-        this.colWidth = Math.max(1.5, Math.min(10, this.colWidth * (e.deltaY < 0 ? 1.12 : 0.89)));
+      if (e.shiftKey) {
+        // Shift + Scroll = Y-axis zoom (rowHeight synced with DOM ladder)
+        this.zoomY(e.deltaY < 0 ? 1.16 : 0.86);
+      } else if (e.ctrlKey || e.metaKey) {
+        // Ctrl/Cmd + Scroll = X-axis zoom (colWidth)
+        this.zoomX(e.deltaY < 0 ? 1.15 : 0.87);
+      } else if (e.altKey) {
+        // Alt + Scroll = horizontal history pan
+        this.panX(Math.sign(e.deltaY) * 18);
       } else {
         this.vp.autoCenter = false;
         if (this.cb.onAutoCenterChange) this.cb.onAutoCenterChange(false);
         this.vp.anchorPrice = this.vp.snapPrice(
-          this.vp.anchorPrice - Math.sign(e.deltaY) * this.vp.stepPrice * 2
+          this.vp.anchorPrice - Math.sign(e.deltaY) * this.vp.domStepPrice * 2
         );
+        this._markDirty(true);
       }
     }, { passive: false });
   }
 
   _hitTestEvents(x, y) {
     if (!this.columns.length) return [];
-    const latestSeq = this.columns[this.columns.length - 1]._seq;
+    const latestSeq = this._refSeq();
     const drawRightX = this.width - this.cobWidth;
     const vis = this._visibleEvents();
     const hits = [];
@@ -425,41 +712,141 @@ export class HeatmapCanvas {
     ctx.fillStyle = '#060912';
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle horizontal tick grid
+    // Subtle horizontal grid aligned 1:1 with adaptive DOM rows (never crunches when zoomed out)
     const rowH = this.vp.rowHeight;
+    const gridStep = this.vp.domStepPrice;
     const topPx = this.vp.yToPrice(0);
     const botPx = this.vp.yToPrice(h);
-    const step = this.vp.stepPrice;
 
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.06)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let p = Math.floor(botPx / step) * step; p <= topPx + step; p += step) {
-      const y = Math.round(this.vp.priceToY(p)) + 0.5;
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
+    if (gridStep > 0) {
+      const minIdx = Math.floor(botPx / gridStep) - 1;
+      const maxIdx = Math.ceil(topPx / gridStep) + 1;
+      const maxLines = Math.ceil(h / Math.max(12, this.vp.domRowHeight)) + 6;
+      const safeMaxIdx = Math.min(maxIdx, minIdx + maxLines);
+      for (let idx = minIdx; idx <= safeMaxIdx; idx++) {
+        const y = Math.round(this.vp.priceToY(idx * gridStep)) + 0.5;
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+      }
     }
     ctx.stroke();
 
     if (!this.columns.length) return;
-    const latestSeq = this.columns[this.columns.length - 1]._seq;
-    const halfBand = Math.max(1.5, rowH * 0.49);
+    const latestSeq = this._refSeq();
+    const halfBand = Math.max(0.8, rowH * 0.49);
 
-    // 1. Scrolling Liquidity Heatmap columns
+    // 1. Scrolling Liquidity Heatmap columns (typed arrays + precomputed CSS palette)
     for (let c = this.columns.length - 1; c >= 0; c--) {
       const col = this.columns[c];
       const x = drawRightX - (latestSeq - col._seq) * this.colWidth;
       if (x + this.colWidth < 0) break;
+      if (x > drawRightX + 1) continue;
       const colW = Math.ceil(this.colWidth + 0.6);
-      const pxArr = col.pixels;
-      for (let i = 0; i < pxArr.length; i++) {
-        const [price, r, g, b, intensity] = pxArr[i];
-        if (intensity < 0.03) continue;
-        const y = this.vp.priceToY(price);
-        if (y < -rowH || y > h + rowH) continue;
-        ctx.fillStyle = `rgb(${r},${g},${b})`;
-        ctx.fillRect(Math.floor(x), Math.floor(y - halfBand), colW, Math.ceil(halfBand * 2));
+      const fx = Math.floor(x);
+      const bh = Math.ceil(halfBand * 2);
+      if (col.prices && col.lutIdx) {
+        const pr = col.prices;
+        const li = col.lutIdx;
+        const pal = PALETTE_CSS[col.scheme] || PALETTE_CSS.classic;
+        for (let i = 0; i < pr.length; i++) {
+          const idx = li[i];
+          if (idx < 8) continue;
+          const y = this.vp.priceToY(pr[i]);
+          if (y < -rowH || y > h + rowH) continue;
+          ctx.fillStyle = pal[idx];
+          ctx.fillRect(fx, Math.floor(y - halfBand), colW, bh);
+        }
+      } else if (col.pixels) {
+        const pxArr = col.pixels;
+        for (let i = 0; i < pxArr.length; i++) {
+          const [price, r, g, b, intensity] = pxArr[i];
+          if (intensity < 0.03) continue;
+          const y = this.vp.priceToY(price);
+          if (y < -rowH || y > h + rowH) continue;
+          ctx.fillStyle = `rgb(${r},${g},${b})`;
+          ctx.fillRect(fx, Math.floor(y - halfBand), colW, bh);
+        }
       }
+    }
+
+    // 1b. Active Price Zones (Custom, Daily/1H MAs, Drendel Gaps) shaded bands
+    if (this.zones && this.zones.length) {
+      const reactById = new Map((this.zoneReactions || []).map((r) => [r.id, r]));
+      ctx.save();
+      ctx.font = '700 9px ui-monospace, SFMono-Regular, monospace';
+      for (const z of this.zones) {
+        if (!z.enabled) continue;
+        const yTop = this.vp.priceToY(Number(z.high));
+        const yBot = this.vp.priceToY(Number(z.low));
+        const ry = Math.min(yTop, yBot);
+        const rh = Math.max(2, Math.abs(yBot - yTop));
+        if (ry > h || ry + rh < 0) continue;
+        const col = z.color || '#38bdf8';
+        ctx.globalAlpha = z.kind === 'custom' ? 0.16 : 0.10;
+        ctx.fillStyle = col;
+        ctx.fillRect(0, ry, drawRightX, rh);
+        ctx.globalAlpha = z.kind === 'custom' ? 0.65 : 0.42;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = z.kind === 'custom' ? 1.2 : 0.9;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, ry);
+        ctx.lineTo(drawRightX, ry);
+        ctx.moveTo(0, ry + rh);
+        ctx.lineTo(drawRightX, ry + rh);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const react = reactById.get(z.id);
+        const badge = react && react.status === 'INSIDE' ? ` · ${react.verdict}` : '';
+        const txt = `${z.label}${badge}`;
+        const tw = ctx.measureText(txt).width + 8;
+        const lx = Math.max(8, drawRightX - tw - 8);
+        const ly = Math.max(12, Math.min(h - 14, ry + Math.min(rh * 0.5, 10)));
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = 'rgba(6, 9, 18, 0.86)';
+        ctx.fillRect(lx, ly - 6.5, tw, 12.5);
+        ctx.fillStyle = col;
+        ctx.fillText(txt, lx + 4, ly + 2.5);
+      }
+
+      // Off-screen nearest zone indicators so loaded zones are NEVER invisible
+      let nearAbove = null;
+      let nearBelow = null;
+      for (const z of this.zones) {
+        if (!z.enabled) continue;
+        const zLow = Number(z.low);
+        const zHigh = Number(z.high);
+        const zMid = 0.5 * (zLow + zHigh);
+        if (zLow > topPx) {
+          const dist = zLow - topPx;
+          if (!nearAbove || dist < nearAbove.dist) nearAbove = { z, mid: zMid, dist: zMid - this.vp.anchorPrice };
+        } else if (zHigh < botPx) {
+          const dist = botPx - zHigh;
+          if (!nearBelow || dist < nearBelow.dist) nearBelow = { z, mid: zMid, dist: this.vp.anchorPrice - zMid };
+        }
+      }
+      const drawEdgePill = (item, isTop) => {
+        const arrow = isTop ? '↑' : '↓';
+        const sign = isTop ? '+' : '−';
+        const txt = `${arrow} ${item.z.label} @ ${item.mid.toFixed(this.vp.decimals)} (${sign}${Math.abs(item.dist).toFixed(this.vp.decimals)})`;
+        const tw = ctx.measureText(txt).width + 10;
+        const lx = Math.max(8, drawRightX - tw - 8);
+        const ly = isTop ? 12 : h - 14;
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = 'rgba(6, 9, 18, 0.90)';
+        ctx.fillRect(lx, ly - 6.5, tw, 13);
+        ctx.strokeStyle = item.z.color || '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx, ly - 6.5, tw, 13);
+        ctx.fillStyle = item.z.color || '#38bdf8';
+        ctx.fillText(txt, lx + 5, ly + 2.5);
+      };
+      if (nearAbove) drawEdgePill(nearAbove, true);
+      if (nearBelow) drawEdgePill(nearBelow, false);
+      ctx.restore();
     }
 
     // 2. Structural levels (lines + anti-overlap pills along LEFT margin)
@@ -692,32 +1079,69 @@ export class HeatmapCanvas {
       ctx.textBaseline = 'alphabetic';
     }
 
-    // 6. Live Current Order Book (COB) Horizontal Depth Strip (replaces dead black gutter)
+    // 6. Live Current Order Book (COB) Horizontal Depth Strip (bucketed by domRowStride when zoomed out)
     ctx.fillStyle = '#090e1a';
     ctx.fillRect(drawRightX, 0, this.cobWidth, h);
-    let maxCob = 1;
-    for (const [, s] of this.liveBids) if (s > maxCob) maxCob = s;
-    for (const [, s] of this.liveAsks) if (s > maxCob) maxCob = s;
-    const barMaxW = this.cobWidth - 26;
-    ctx.font = '600 9.5px ui-monospace, SFMono-Regular, monospace';
-    ctx.textBaseline = 'middle';
+    const cobBuckets = new Map(); // bucketPrice -> { bid, ask }
     for (const [p, s] of this.liveBids) {
-      const y = this.vp.priceToY(p);
-      if (y < -rowH || y > h + rowH) continue;
-      const bw = Math.max(2, (s / maxCob) * barMaxW);
-      ctx.fillStyle = 'rgba(20, 184, 166, 0.62)';
-      ctx.fillRect(drawRightX + 1, Math.floor(y - halfBand + 1), bw, Math.max(2, Math.ceil(halfBand * 2 - 2)));
-      ctx.fillStyle = '#99f6e4';
-      ctx.fillText(Math.round(s).toString(), drawRightX + bw + 3, y);
+      const bp = this.vp.domRowStride > 1 ? this.vp.bucketPrice(p) : p;
+      const cur = cobBuckets.get(bp) || { bid: 0, ask: 0 };
+      cur.bid += s;
+      cobBuckets.set(bp, cur);
     }
     for (const [p, s] of this.liveAsks) {
+      const bp = this.vp.domRowStride > 1 ? this.vp.bucketPrice(p) : p;
+      const cur = cobBuckets.get(bp) || { bid: 0, ask: 0 };
+      cur.ask += s;
+      cobBuckets.set(bp, cur);
+    }
+    const cobRowH = this.vp.domRowHeight;
+    const cobHalf = Math.max(1.5, Math.min(cobRowH * 0.46, 12));
+    let maxCob = 1;
+    for (const { bid, ask } of cobBuckets.values()) {
+      if (bid > maxCob) maxCob = bid;
+      if (ask > maxCob) maxCob = ask;
+    }
+    const barMaxW = this.cobWidth - 28;
+    ctx.font = '600 9px ui-monospace, SFMono-Regular, monospace';
+    ctx.textBaseline = 'middle';
+    for (const [p, { bid, ask }] of cobBuckets.entries()) {
       const y = this.vp.priceToY(p);
-      if (y < -rowH || y > h + rowH) continue;
-      const bw = Math.max(2, (s / maxCob) * barMaxW);
-      ctx.fillStyle = 'rgba(244, 63, 94, 0.62)';
-      ctx.fillRect(drawRightX + 1, Math.floor(y - halfBand + 1), bw, Math.max(2, Math.ceil(halfBand * 2 - 2)));
-      ctx.fillStyle = '#fecdd3';
-      ctx.fillText(Math.round(s).toString(), drawRightX + bw + 3, y);
+      if (y < -cobRowH || y > h + cobRowH) continue;
+      if (bid > 0 && ask > 0) {
+        // Same bucket holds both bid & ask when zoomed out -> split upper Ask / lower Bid so labels never overlap
+        const subH = Math.max(2, Math.floor(cobHalf) - 1);
+        const aw = Math.max(2, (ask / maxCob) * barMaxW);
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.65)';
+        ctx.fillRect(drawRightX + 1, Math.floor(y - subH), aw, subH);
+        const bw = Math.max(2, (bid / maxCob) * barMaxW);
+        ctx.fillStyle = 'rgba(20, 184, 166, 0.65)';
+        ctx.fillRect(drawRightX + 1, Math.floor(y + 1), bw, subH);
+        if (cobRowH >= 16) {
+          ctx.font = '600 8px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillStyle = '#fecdd3';
+          ctx.fillText(Math.round(ask).toString(), drawRightX + aw + 3, y - Math.max(4, subH * 0.5));
+          ctx.fillStyle = '#99f6e4';
+          ctx.fillText(Math.round(bid).toString(), drawRightX + bw + 3, y + Math.max(4, subH * 0.5));
+          ctx.font = '600 9px ui-monospace, SFMono-Regular, monospace';
+        }
+      } else if (bid > 0) {
+        const bw = Math.max(2, (bid / maxCob) * barMaxW);
+        ctx.fillStyle = 'rgba(20, 184, 166, 0.62)';
+        ctx.fillRect(drawRightX + 1, Math.floor(y - cobHalf + 1), bw, Math.max(2, Math.ceil(cobHalf * 2 - 2)));
+        if (cobRowH >= 11) {
+          ctx.fillStyle = '#99f6e4';
+          ctx.fillText(Math.round(bid).toString(), drawRightX + bw + 3, y);
+        }
+      } else if (ask > 0) {
+        const aw = Math.max(2, (ask / maxCob) * barMaxW);
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.62)';
+        ctx.fillRect(drawRightX + 1, Math.floor(y - cobHalf + 1), aw, Math.max(2, Math.ceil(cobHalf * 2 - 2)));
+        if (cobRowH >= 11) {
+          ctx.fillStyle = '#fecdd3';
+          ctx.fillText(Math.round(ask).toString(), drawRightX + aw + 3, y);
+        }
+      }
     }
     ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
     ctx.font = '700 8.5px ui-sans-serif, system-ui, sans-serif';
@@ -745,11 +1169,19 @@ export class HeatmapCanvas {
         ctx.lineTo(drawRightX, py);
         ctx.stroke();
         ctx.restore();
-        const avgLabel = `AVG ${this.position.qty > 0 ? '+' : ''}${this.position.qty} @ ${this.position.avg_cost.toFixed(this.vp.decimals)}`;
+        const lastCol = this.columns.length ? this.columns[this.columns.length - 1] : null;
+        const liveMid = (lastCol && lastCol.bbo_bid > 0 && lastCol.bbo_ask > 0)
+          ? 0.5 * (lastCol.bbo_bid + lastCol.bbo_ask)
+          : Number(this.position.market_price || 0);
+        const mult = Number(this.execMultiplier || 1.0);
+        const upnl = liveMid > 0
+          ? (liveMid - Number(this.position.avg_cost)) * Number(this.position.qty) * mult
+          : Number(this.position.unrealized_pnl || 0);
+        const avgLabel = `AVG ${this.position.qty > 0 ? '+' : ''}${this.position.qty} @ ${this.position.avg_cost.toFixed(this.vp.decimals)} · Open P&L: ${this._fmtSignedUsd(upnl)}`;
         ctx.font = '700 10px ui-monospace, SFMono-Regular, monospace';
         const aw = ctx.measureText(avgLabel).width + 12;
         const ax = drawRightX - aw - 6;
-        ctx.fillStyle = this.position.qty > 0 ? '#0e7490' : '#c2410c';
+        ctx.fillStyle = upnl > 0.005 ? '#15803d' : (upnl < -0.005 ? '#b91c1c' : (this.position.qty > 0 ? '#0e7490' : '#c2410c'));
         ctx.fillRect(ax, py - 9, aw, 18);
         ctx.fillStyle = '#f8fafc';
         ctx.fillText(avgLabel, ax + 6, py + 3);
@@ -779,7 +1211,9 @@ export class HeatmapCanvas {
       ctx.stroke();
       ctx.restore();
 
-      const label = `${roleTag} ${first.action} ${totalQty} ${first.order_type} @ ${opx.toFixed(this.vp.decimals)}${isDragged ? ' (DROP)' : ''}`;
+      const pnlInfo = this._calcOrderPnl(g.orders, opx);
+      const pnlSuffix = pnlInfo ? ` · ${pnlInfo.text}` : '';
+      const label = `${roleTag} ${first.action} ${totalQty} ${first.order_type} @ ${opx.toFixed(this.vp.decimals)}${pnlSuffix}${isDragged ? ' (DROP)' : ''}`;
       const lw = ctx.measureText(label).width + 12;
       const lx = Math.max(120, drawRightX - lw - 6);
       ctx.fillStyle = col;
@@ -821,13 +1255,20 @@ export class HeatmapCanvas {
 
         let extra = '';
         if (hdl.field === 'stop_price') {
-          const tks = Math.round(Math.abs(refEntry - hdl.price) / this.vp.minTick);
-          extra = ` (${tks}t · -$${Number(p.risk_dollars || 0).toFixed(0)})`;
-        } else if (hdl.field === 'tp1_price' || hdl.field === 'tp2_price') {
-          const tks = Math.round(Math.abs(hdl.price - refEntry) / this.vp.minTick);
-          extra = ` (${tks}t)`;
+          const pts = Math.abs(refEntry - hdl.price);
+          extra = ` (${pts.toFixed(this.vp.decimals)} pts · -$${Number(p.risk_dollars || 0).toFixed(2)})`;
+        } else if (hdl.field === 'tp1_price') {
+          const pts = Math.abs(hdl.price - refEntry);
+          const rew = p.split ? Number(p.reward1_dollars || 0) * 0.5 : Number(p.reward1_dollars || 0);
+          extra = ` (+${pts.toFixed(this.vp.decimals)} pts · +$${rew.toFixed(2)})`;
+        } else if (hdl.field === 'tp2_price') {
+          const pts = Math.abs(hdl.price - refEntry);
+          const rew = Number(p.reward2_dollars || 0) * 0.5;
+          extra = ` (+${pts.toFixed(this.vp.decimals)} pts · +$${rew.toFixed(2)})`;
         }
-        const txt = `↕ ${hdl.label} @ ${hdl.price.toFixed(this.vp.decimals)}${extra}`;
+        const glyph = hdl.draggable === false ? '•' : '↕';
+        const pxFmt = `${hdl.approx ? '~' : ''}${hdl.price.toFixed(this.vp.decimals)}`;
+        const txt = `${glyph} ${hdl.label} @ ${pxFmt}${extra}`;
         const tw = ctx.measureText(txt).width + 12;
         const tx = Math.max(120, Math.floor((drawRightX - tw) * 0.45));
         ctx.fillStyle = 'rgba(6, 9, 18, 0.92)';
@@ -872,7 +1313,7 @@ export class HeatmapCanvas {
         } else {
           const proj = this.cb.onProjectSl ? this.cb.onProjectSl(price) : null;
           pickTxt = proj
-            ? `🎯 SET SL @ ${price.toFixed(this.vp.decimals)} · ${proj.stopTicks}t · Qty: ${proj.qty}${proj.qtyCapped ? ' (max)' : ''} ($${proj.perUnitRisk.toFixed(2)}/ct · -$${proj.riskDollars.toFixed(0)})`
+            ? `🎯 SET SL @ ${price.toFixed(this.vp.decimals)} · ${Number(proj.stopPts || 0).toFixed(this.vp.decimals)} pts · Qty: ${proj.qty}${proj.qtyCapped ? ' (max)' : ''} ($${proj.perUnitRisk.toFixed(2)}/ct · -$${proj.riskDollars.toFixed(0)})`
             : `🎯 SET SL @ ${price.toFixed(this.vp.decimals)}`;
         }
         ctx.font = '700 10px ui-monospace, SFMono-Regular, monospace';
@@ -901,9 +1342,9 @@ export class HeatmapCanvas {
 
         const lastCol = this.columns[this.columns.length - 1];
         const mid = lastCol && lastCol.bbo_bid && lastCol.bbo_ask ? 0.5 * (lastCol.bbo_bid + lastCol.bbo_ask) : 0;
-        const dTicks = mid > 0 ? Math.round((price - mid) / this.vp.minTick) : 0;
+        const dPts = mid > 0 ? (price - mid) : 0;
         const sizeStr = histSize != null ? `  Book: ${Math.round(histSize)}` : '';
-        const hud = `${price.toFixed(this.vp.decimals)}  (${dTicks >= 0 ? '+' : ''}${dTicks} tks)${sizeStr}`;
+        const hud = `${price.toFixed(this.vp.decimals)}  (${dPts >= 0 ? '+' : ''}${dPts.toFixed(this.vp.decimals)} pts)${sizeStr}`;
         ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
         const tw = ctx.measureText(hud).width + 12;
         const hx = Math.min(drawRightX - tw - 6, x + 10);
@@ -929,7 +1370,7 @@ export class HeatmapCanvas {
       const entries = shown.map((ev) => {
         const d = describeEvent(ev);
         const lvl = ev.level_context ? ` · ${ev.level_context}` : '';
-        const line1 = `${d.badge}  ${d.sideWord} ${d.title} (${ev.score}/100) @ ${Number(ev.price).toFixed(this.vp.decimals)}${lvl}`;
+        const line1 = `${d.badge}  ${d.shortLabel} [${d.biasWord}] (${ev.score}/100) @ ${Number(ev.price).toFixed(this.vp.decimals)}${lvl}`;
         const line2 = d.meaning;
         const line3 = ev.summary || '';
         ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
@@ -944,7 +1385,12 @@ export class HeatmapCanvas {
       const extraNote = this.hoverEvents.length > shown.length ? 16 : 0;
       const cardH = padY * 2 + entries.length * itemH + (entries.length - 1) * cardGap + extraNote;
       const tx = 12;
-      const ty = 34;
+      const hudEl = document.getElementById('zoneReactionHud');
+      let hudBottom = 34;
+      if (hudEl && !hudEl.classList.contains('hidden')) {
+        hudBottom = Math.max(34, hudEl.offsetTop + hudEl.offsetHeight + 6);
+      }
+      const ty = Math.min(Math.max(34, hudBottom), Math.max(34, h - cardH - 36));
 
       ctx.fillStyle = 'rgba(11, 17, 32, 0.96)';
       ctx.fillRect(tx, ty, cardW, cardH);
