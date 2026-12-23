@@ -250,8 +250,26 @@ class TestExecutionGuardsAndAlerts(unittest.TestCase):
                 pine_signals_by_tf=pine_sig,
             )
             self.assertEqual(len(evs), 1)
-            self.assertIn("Above VWAP", evs[0]["message"])
-            self.assertIn("0.18 ADR", evs[0]["message"])
+            self.assertIn("SHORT TRIGGER", evs[0]["message"])
+            self.assertIn("above VWAP", evs[0]["message"])
+            self.assertIn("0.18 ADR from high", evs[0]["message"])
+
+    def test_apply_focus_default_rules_idempotent_and_regime_aware(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "alerts.json"
+            eng = alerts_engine.AlertsEngine(path=p)
+            res_chop = eng.apply_focus_default_rules("Focus", focus_board={"qqq_regime": {"state": "CHOP"}})
+            self.assertEqual(res_chop["count"], 7)
+            # Re-applying is strictly idempotent (no duplicate rules)
+            eng.apply_focus_default_rules("Focus", focus_board={"qqq_regime": {"state": "CHOP"}})
+            focus_ids = [r.id for r in eng.rules if r.id.startswith("r_focus_")]
+            self.assertEqual(len(focus_ids), 7)
+            self.assertIn("r_focus_short_5m_lo", focus_ids)
+            # Switching to BULL drops fast-short rule automatically
+            res_bull = eng.apply_focus_default_rules("Focus", focus_board={"qqq_regime": {"state": "BULL"}})
+            self.assertEqual(res_bull["count"], 6)
+            focus_ids_bull = [r.id for r in eng.rules if r.id.startswith("r_focus_")]
+            self.assertNotIn("r_focus_short_5m_lo", focus_ids_bull)
 
     def test_peer_redundancy_dedup(self):
         rng = np.random.default_rng(7)

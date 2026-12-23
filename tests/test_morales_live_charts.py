@@ -174,9 +174,9 @@ def test_alerts_engine_morales_uc_620_combo() -> None:
         )
     assert len(fired) == 3
     msgs = [e["message"] for e in fired]
-    assert any("MACD(6,20,9) Bull Flip" in m and "1/1 Clean" in m and "RS 95" in m and "[PM 14:00+]" in m for m in msgs)
-    assert any("VWAP Reclaim" in m for m in msgs)
-    assert any("MACD Stretch Hook" in m for m in msgs)
+    assert any("BUY SIGNAL" in m and "turned up on 5m" in m and "clean single-level dip" in m and "RS 95" in m and "Afternoon window" in m for m in msgs)
+    assert any("reclaimed VWAP" in m for m in msgs)
+    assert any("Stretched dip" in m for m in msgs)
 
 
 def test_das_entry_uc_low_stop_floor_and_cap() -> None:

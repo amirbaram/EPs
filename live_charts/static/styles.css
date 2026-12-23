@@ -1170,17 +1170,27 @@ dialog p { margin: 0 0 10px; color: var(--text-muted); line-height: 1.4; }
   cursor: pointer;
 }
 .inv-proxy-btn:hover { background: rgba(225, 29, 72, 0.35); color: #fff; }
+.adr-gauge-wrap {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.72);
+  padding: 2px 5px 3px;
+  margin-bottom: 4px;
+}
+.adr-gauge-hdr {
+  font-size: 8.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  margin-bottom: 2px;
+}
 .adr-gauge-row {
   display: flex;
-  justify-content: space-between;
-  gap: 4px;
+  flex-direction: column;
+  gap: 1.5px;
   font-family: var(--mono);
   font-size: 9px;
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: rgba(15, 23, 42, 0.65);
-  border: 1px solid var(--border);
-  margin-bottom: 3px;
 }
 .adr-ok { color: #4ade80; font-weight: 700; }
 .adr-warn { color: #fbbf24; font-weight: 700; }
@@ -1225,9 +1235,9 @@ dialog p { margin: 0 0 10px; color: var(--text-muted); line-height: 1.4; }
   border: 1px solid rgba(245, 158, 11, 0.5);
 }
 .focus-prep-dialog {
-  width: min(1080px, 94vw);
-  max-width: min(1080px, 94vw);
-  max-height: 86vh;
+  width: min(1120px, 95vw);
+  max-width: min(1120px, 95vw);
+  max-height: 88vh;
   overflow: hidden;
 }
 .fp-warnings { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
@@ -1240,8 +1250,22 @@ dialog p { margin: 0 0 10px; color: var(--text-muted); line-height: 1.4; }
   background: rgba(245, 158, 11, 0.18);
   border: 1px solid rgba(245, 158, 11, 0.55);
 }
-.fp-body { max-height: 60vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
-.fp-cluster { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: rgba(15, 23, 42, 0.65); }
+/* Block layout (not flex column) so Safari never squashes theme cluster tables to 0 height */
+.fp-body {
+  display: block;
+  max-height: 62vh;
+  overflow-y: auto;
+  overflow-x: auto;
+  padding-right: 4px;
+}
+.fp-cluster {
+  display: block;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.72);
+}
 .fp-cluster-hdr {
   display: flex;
   justify-content: space-between;

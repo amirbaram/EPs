@@ -1723,6 +1723,33 @@ async def api_alerts_test(body: AlertTestRequest) -> JSONResponse:
     return JSONResponse({"ok": True, "alert": ev, "events": runtime.alerts.list_events()})
 
 
+@app.post("/api/alerts/apply-focus-defaults")
+async def api_alerts_apply_focus_defaults() -> JSONResponse:
+    wl_name = "Focus" if "Focus" in runtime.store.list_watchlists() else runtime.active_watchlist
+    syms = runtime.store.get_symbols(wl_name)
+    board = build_focus_prep_board(syms, force_refresh=False)
+    res = runtime.alerts.apply_focus_default_rules(wl_name, focus_board=board)
+    # Automatically pin Focus list to live streaming pool so alerts fire in real time
+    stream_added = False
+    if wl_name not in runtime.store.streamed_watchlists:
+        runtime.store.streamed_watchlists.append(wl_name)
+        runtime.store.save()
+        stream_added = True
+    plan = runtime.schedule_stream_sync()
+    return JSONResponse({
+        "ok": True,
+        "watchlist": wl_name,
+        "added_or_updated": res["count"],
+        "ids": res["ids"],
+        "qqq_state": res["qqq_state"],
+        "summary": res["summary"],
+        "stream_added": stream_added,
+        "stream_plan": plan,
+        "health": runtime.get_health_payload(),
+        "rules": runtime.alerts.list_rules(),
+    })
+
+
 @app.get("/api/indicators/config")
 async def api_indicators_get(symbol: Optional[str] = None) -> JSONResponse:
     sym = (symbol or runtime.active_symbol).strip().upper().lstrip("/")

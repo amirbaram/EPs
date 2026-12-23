@@ -169,76 +169,124 @@ function renderPineOverlays(pine) {
       const sg = m.swing_guide || {};
       const d = currentSpec.price_decimals ?? 2;
       const gradeCls = m.grade === 'A+' ? 'aplus' : (m.grade === 'A' ? 'a' : (m.grade === 'CAUTION' ? 'caution' : 'b'));
-      const pmPill = m.afternoon_window ? `<span class="morales-pm-pill" title="Afternoon 14:00–16:00 ET hold-check window (+1.18R, PF 1.90)">PM 14:00+</span>` : '';
+      const pmPill = m.afternoon_window ? `<span class="morales-pm-pill" title="Afternoon 14:00–16:00 ET hold window (+1.18R, PF 1.90)">PM 2–4</span>` : '';
       const rsCol = (m.rs_rating || 0) >= 90 ? '#fef08a' : ((m.rs_rating || 0) >= 80 ? '#4ade80' : '#cbd5e1');
-      const rsTxt = m.rs_rating != null ? `RS ${m.rs_rating}` : 'RS —';
+      const rsTxt = m.rs_rating != null ? (m.rs_rating >= 85 ? `Leader (${m.rs_rating})` : (m.rs_rating < 50 ? `Weak (${m.rs_rating})` : `RS ${m.rs_rating}`)) : 'RS —';
       const stgTxt = m.is_ipo
-        ? '<span style="color:#f472b6;font-weight:800">IPO</span>'
-        : (m.stage2_ok ? '<span style="color:#4ade80">S2 ✓</span>' : '<span style="color:#f87171">S2 ✗</span>');
-      const qqqTip = `QQQ ${qr.close ?? '—'} | 10S ${qr.sma10 ?? '—'} · 20S ${qr.sma20 ?? '—'} · 50S ${qr.sma50 ?? '—'} | Rally d${qr.rally_days ?? 0} (${qr.dist_10d_pct ?? 0}% vs 10S) — ${qr.detail || ''}`;
+        ? '<span style="color:#f472b6;font-weight:800">New IPO</span>'
+        : (m.stage2_ok ? '<span style="color:#4ade80">Uptrend ✓</span>' : '<span style="color:#f87171">Downtrend ✗</span>');
+      const qqqMap = { PULLBACK: 'QQQ Pullback — Prime Buys', BULL: 'QQQ Uptrend', CHOP: 'QQQ Chop — Tight Stops', BEAR: 'QQQ Downtrend — Caution' };
+      const qqqLbl = qqqMap[qr.state] || qr.label || 'QQQ';
+      const qqqTip = `QQQ ${qr.close ?? '—'} | 10S ${qr.sma10 ?? '—'} · 20S ${qr.sma20 ?? '—'} · 50S ${qr.sma50 ?? '—'} | Rally day ${qr.rally_days ?? 0} (${qr.dist_10d_pct ?? 0}% vs 10S) — ${qr.detail || ''}`;
       const p360 = m.plan_360 || {};
       const luk = m.luk_metrics || {};
+      const plainBiasMap = {
+        LONG: 'Buy Watch',
+        SHORT: 'Short Watch',
+        'TWO-WAY': 'Long or Short',
+        'EXTENDED / DTSS': 'Too High — Short Watch',
+        WAIT: 'Wait',
+      };
+      const biasPlain = plainBiasMap[p360.bias_360] || p360.bias_360 || 'Wait';
+      const prettyAnchor = (lbl) => String(lbl || '—')
+        .replace('10-DMA', '1D 10 SMA')
+        .replace('20-DEMA', '1D 20 EMA')
+        .replace('50-DMA', '1D 50 SMA')
+        .replace('6-EMA', '1D 6 EMA');
       const tags = (m.owl_tags || []).slice(0, 5);
+      const tagMap = {
+        'Light-Vol PB': 'Light vol dip',
+        'Big-Cap VDU': 'Quiet vol (VDU)',
+        'VDU': 'Quiet vol (VDU)',
+        'PP_STALL': 'Stalled pop',
+        'DTSS': 'Failed at high',
+        'DTSS Watch': 'Near prior high',
+      };
       const tagRowHtml = tags.length
         ? `<div class="owl-tag-row">${tags.map((t) => {
             const cls = /DTSS|Flip|Res|Century|STALL/i.test(t) ? 'short' : (/VDU|Light/i.test(t) ? 'vdu' : '');
-            return `<span class="owl-chip ${cls}">${t}</span>`;
+            const pretty = tagMap[t] || t;
+            return `<span class="owl-chip ${cls}" title="Raw signal: ${t}">${pretty}</span>`;
           }).join('')}</div>`
         : '';
       const invBtn = p360.inverse_proxy
-        ? `<button type="button" class="inv-proxy-btn" data-inv-sym="${p360.inverse_proxy}" title="Jump to inverse ETF proxy ${p360.inverse_proxy}">→ ${p360.inverse_proxy}</button>`
+        ? `<button type="button" class="inv-proxy-btn" data-inv-sym="${p360.inverse_proxy}" title="Click to switch chart to inverse ETF ${p360.inverse_proxy} instead of shorting ${activeSymbol}">Buy ${p360.inverse_proxy}</button>`
         : '';
+      const supLbl = prettyAnchor(p360.long_anchor);
       const rule3Tag = p360.long_dist_pct != null
         ? (p360.within_3pct_rule
-            ? `<span style="color:#4ade80">${p360.long_dist_pct >= 0 ? '+' : ''}${p360.long_dist_pct.toFixed(1)}% ≤3%✓</span>`
-            : `<span style="color:#fbbf24">${p360.long_dist_pct >= 0 ? '+' : ''}${p360.long_dist_pct.toFixed(1)}% Ext⚠</span>`)
+            ? `<span style="color:#4ade80" title="Within 3% of daily support — tight Gil stop allowed">Buy zone ✓</span>`
+            : `<span style="color:#fbbf24" title="More than 3% above daily support — wait for a pullback before buying">Too far (+${p360.long_dist_pct.toFixed(1)}%)</span>`)
         : '';
-      const w9Txt = luk.dist_w9_pct != null
-        ? (luk.weekly_air_gap
-            ? `<span style="color:#f87171;font-weight:800">⚠ W9 +${luk.dist_w9_pct.toFixed(1)}%</span>`
-            : `<span style="color:var(--text-muted)">W9 ${luk.dist_w9_pct >= 0 ? '+' : ''}${luk.dist_w9_pct.toFixed(1)}%</span>`)
+      // Clearly distinguish BELOW-price breakdown flip vs ABOVE-price overhead resistance!
+      const refNow = Number(m.last_price || 0);
+      const sfPx = p360.short_flip_px != null ? Number(p360.short_flip_px) : null;
+      const sfRawLbl = String(p360.short_flip_lbl || '');
+      const isBreakdown = sfRawLbl.startsWith('<') || (sfPx != null && refNow > 0 && sfPx < refNow * 0.995);
+      let shortRowText = '—';
+      let shortRowTip = 'No nearby short trigger';
+      if (sfPx != null) {
+        if (isBreakdown) {
+          shortRowText = `Short if breaks &lt; ${sfPx.toFixed(d)}`;
+          shortRowTip = `Breakdown trigger below ${sfRawLbl.replace(/^</, '')} (${sfPx.toFixed(d)}) — NOT overhead resistance.`;
+        } else {
+          shortRowText = `Resistance short: ${sfPx.toFixed(d)}`;
+          shortRowTip = `Overhead resistance / prior high (${sfRawLbl} @ ${sfPx.toFixed(d)}) — watch for rejection here.`;
+        }
+      }
+      const w9Tip = luk.weekly_ema9 != null
+        ? `Weekly 9 EMA is ${Number(luk.weekly_ema9).toFixed(d)} (${luk.dist_w9_pct >= 0 ? '+' : ''}${Number(luk.dist_w9_pct || 0).toFixed(1)}% away)`
+        : 'Weekly 9 EMA unavailable';
+      const w9Txt = luk.weekly_air_gap
+        ? `<span style="color:#f87171;font-weight:800" title="${w9Tip}">⚠ Far above weekly</span>`
+        : `<span style="color:var(--text-muted)" title="${w9Tip}">Weekly OK</span>`;
+      const chopRate = luk.chop_uc_rate_20d != null ? Number(luk.chop_uc_rate_20d) : null;
+      const chopTip = chopRate != null
+        ? `Whipsawed prior day's low ${chopRate.toFixed(0)}% of last 20 days (under 35% = smooth, tight stops hold better)`
+        : 'Insufficient history for chop check';
+      const chopTxt = chopRate != null
+        ? (luk.is_choppy
+            ? `<span style="color:#f87171;font-weight:800" title="${chopTip}">Choppy — avoid longs ⚠</span>`
+            : `<span style="color:#4ade80;font-weight:700" title="${chopTip}">Smooth ✓</span>`)
         : '';
-      const chopTxt = luk.chop_uc_rate_20d != null
-        ? `<span style="color:${luk.is_choppy ? '#f87171' : '#94a3b8'};font-weight:${luk.is_choppy ? '800' : '600'}" title="20d PDL whipsaw rate (undercut &amp; close above PDL; empirically <35% = +0.343R vs ≥35% = +0.148R)">Chop ${luk.chop_uc_rate_20d.toFixed(0)}%${luk.is_choppy ? '⚠' : ''}</span>`
-        : '';
-      let ucHtml = '<span class="morales-uc-watch">Watching Daily Lvls</span>';
+      let ucHtml = '<span class="morales-uc-watch">No daily dip yet</span>';
       if (m.multi_slice_warn) {
-        ucHtml = `<span class="morales-uc-slice">⚠ Slice (${(m.undercut_hits || []).join('+')})</span>`;
+        ucHtml = `<span class="morales-uc-slice">⚠ Slicing ${(m.undercut_hits || []).join(' + ')} — skip</span>`;
       } else if (m.clean_1_of_1) {
-        ucHtml = `<span class="morales-uc-clean">✓ Clean 1/1 (${(m.undercut_hits || []).join(' ')})</span>`;
+        ucHtml = `<span class="morales-uc-clean">✓ Clean dip under ${(m.undercut_hits || []).join(' ')}</span>`;
       }
       const trailHtml = sg.ema20_armed
-        ? `<span style="color:#fb7185;font-weight:800">⚠ 20E &lt; ${Number(sg.ema20_viol_px || 0).toFixed(d)}</span>`
-        : `<span style="color:#cbd5e1">20E ${sg.ema20 != null ? Number(sg.ema20).toFixed(d) : '—'}</span>`;
+        ? `<span style="color:#fb7185;font-weight:800" title="Yesterday closed below Daily 20 EMA — exit if price breaks below yesterday's low">⚠ Exit if &lt; ${Number(sg.ema20_viol_px || 0).toFixed(d)}</span>`
+        : `<span style="color:#cbd5e1" title="Daily 20 EMA baseline">20E safe ${sg.ema20 != null ? Number(sg.ema20).toFixed(d) : '—'}</span>`;
       const e9Note = sg.ema9_armed
-        ? `<span style="color:#fbbf24">9E &lt; ${Number(sg.ema9_viol_px || 0).toFixed(d)}</span>`
-        : `<span style="color:#a5b4fc">9E ${sg.ema9 != null ? Number(sg.ema9).toFixed(d) : '—'}</span>`;
+        ? `<span style="color:#fbbf24" title="Yesterday closed below Daily 9 EMA">9E &lt; ${Number(sg.ema9_viol_px || 0).toFixed(d)}</span>`
+        : `<span style="color:#a5b4fc" title="Daily 9 EMA trailing reference">Trail 9E ${sg.ema9 != null ? Number(sg.ema9).toFixed(d) : '—'}</span>`;
       const reSt = getReentryState(activeSymbol);
       const macdBull = Boolean(p.morales_620 && p.morales_620.latest && p.morales_620.latest.macd_bull);
       const reCls = reSt ? (macdBull ? 'triggered' : 'armed') : '';
       const reTxt = reSt
-        ? (macdBull ? `↻ RE-ENTRY NOW (MACD 620+)` : `↻ Re-Entry Armed (1/1) @ ${Number(reSt.price || 0).toFixed(d)}`)
-        : '↻ Arm Max-1 Re-Entry';
-      const exitStyleTxt = qr.exit_style ? `<div class="morales-row" style="color:#cbd5e1;font-size:8.2px;"><span>Exit: ${qr.exit_style}</span></div>` : '';
+        ? (macdBull ? `↻ RE-ENTRY NOW (5m Turned Up)` : `↻ Re-Entry Armed @ ${Number(reSt.price || 0).toFixed(d)}`)
+        : '↻ Arm 1 Re-Entry';
+      const exitStyleTxt = qr.exit_style ? `<div class="morales-row" style="color:#cbd5e1;font-size:8.2px;"><span>Plan: ${qr.exit_style}</span></div>` : '';
       cards.push(`
         <div class="pine-card morales-card" id="moralesCard">
           <div class="pine-card-hdr">
-            <span>360° OWL · <b class="fp-bias-${String(p360.bias_360 || 'WAIT').split(' ')[0]}">${p360.bias_360 || 'WAIT'}</b></span>
+            <span>Daily Plan · <b class="fp-bias-${String(p360.bias_360 || 'WAIT').split(' ')[0]}">${biasPlain}</b></span>
             <span style="display:flex;align-items:center;gap:3px;">${pmPill}<span class="morales-grade morales-grade-${gradeCls}">${m.grade || 'B'}</span></span>
           </div>
           <div class="morales-row">
-            <span style="font-weight:800;color:${rsCol}">${rsTxt}</span>
+            <span style="font-weight:800;color:${rsCol}" title="Relative Strength score vs market (1–99)">${rsTxt}</span>
             <span>${stgTxt}</span>
-            <span class="qqq-pill qqq-pill-${qr.tone || 'warn'}" title="${qqqTip}">${qr.label || 'QQQ'}</span>
+            <span class="qqq-pill qqq-pill-${qr.tone || 'warn'}" title="${qqqTip}">${qqqLbl}</span>
           </div>
           ${tagRowHtml}
-          <div class="morales-row" title="Gil Dec 18 rule: do not buy >3% past moving average selling guide"><span>L: <b>${String(p360.long_anchor || '—').replace(/</g, '&lt;')}</b> ${p360.long_anchor_px != null ? Number(p360.long_anchor_px).toFixed(d) : ''}</span>${rule3Tag}</div>
-          <div class="morales-row"><span>S: <b>${String(p360.short_flip_lbl || '—').replace(/</g, '&lt;')}</b> ${p360.short_flip_px != null ? Number(p360.short_flip_px).toFixed(d) : ''}</span>${invBtn}</div>
+          <div class="morales-row" title="Daily chart moving average (may differ from intraday 5m chart MAs!) — buy within 3% for tight stop"><span>Support (<b>${supLbl}</b>): ${p360.long_anchor_px != null ? Number(p360.long_anchor_px).toFixed(d) : '—'}</span>${rule3Tag}</div>
+          <div class="morales-row" title="${shortRowTip}"><span>${shortRowText}</span>${invBtn}</div>
           <div class="morales-row">${ucHtml}</div>
           <div class="morales-row">${w9Txt}${chopTxt}</div>
-          <div class="morales-row" title="Daily 9E close trail (Luk) &amp; 20E 2-Step violation (Morales)">${trailHtml}${e9Note}</div>
+          <div class="morales-row">${trailHtml}${e9Note}</div>
           ${exitStyleTxt}
-          <button type="button" id="moralesReentryBtn" class="morales-reentry-btn ${reCls}" title="Gil Morales Max-1 Re-Entry rule: if stopped out on Day 0, re-enter on a fresh 5m MACD(6,20,9) bull flip">${reTxt}</button>
+          <button type="button" id="moralesReentryBtn" class="morales-reentry-btn ${reCls}" title="If stopped out today, arm 1 re-entry when 5m momentum turns back up">${reTxt}</button>
         </div>
       `);
     }
@@ -586,9 +634,9 @@ function renderAdrGauge(ref, stopDist) {
   const luk = (currentMorales && currentMorales.enabled && currentMorales.luk_metrics) ? currentMorales.luk_metrics : null;
   const adrPts = luk && Number(luk.adr14_pts) > 0 ? Number(luk.adr14_pts) : 0;
   if (!adrPts || currentSpec.is_future) {
-    lodEl.textContent = 'LOD —'; lodEl.className = '';
-    hodEl.textContent = 'HOD —'; hodEl.className = '';
-    slEl.textContent = 'SL —'; slEl.className = '';
+    lodEl.textContent = 'From Low: —'; lodEl.className = '';
+    hodEl.textContent = 'From High: —'; hodEl.className = '';
+    slEl.textContent = 'Stop Size: —'; slEl.className = '';
     return;
   }
   const sLo = getEffectiveSessionLow();
@@ -597,11 +645,14 @@ function renderAdrGauge(ref, stopDist) {
   const hodAdr = (sHi && sHi > 0 && ref > 0) ? Math.max(0, (sHi - ref) / adrPts) : null;
   const slAdr = stopDist > 0 ? stopDist / adrPts : null;
   const tier = (v) => (v == null ? '' : (v <= 0.5 ? 'adr-ok' : (v <= 0.75 ? 'adr-warn' : 'adr-err')));
-  lodEl.textContent = lodAdr != null ? `LOD ${lodAdr.toFixed(2)} ADR` : 'LOD —';
+  const lodWord = (v) => (v == null ? '' : (v <= 0.5 ? 'Good buy zone' : (v <= 0.75 ? 'Stretched' : 'Chasing — too high')));
+  const hodWord = (v) => (v == null ? '' : (v <= 0.5 ? 'Tight short zone' : (v <= 0.75 ? 'Stretched' : 'Far from high')));
+  const slWord = (v) => (v == null ? '' : (v <= 0.5 ? 'OK' : 'Wide stop ⚠'));
+  lodEl.textContent = lodAdr != null ? `From Low: ${lodAdr.toFixed(2)} ADR (${lodWord(lodAdr)})` : 'From Low: —';
   lodEl.className = tier(lodAdr);
-  hodEl.textContent = hodAdr != null ? `HOD ${hodAdr.toFixed(2)} ADR` : 'HOD —';
+  hodEl.textContent = hodAdr != null ? `From High: ${hodAdr.toFixed(2)} ADR (${hodWord(hodAdr)})` : 'From High: —';
   hodEl.className = tier(hodAdr);
-  slEl.textContent = slAdr != null ? `SL ${slAdr.toFixed(2)} ADR${slAdr > 0.5 ? '⚠' : ''}` : 'SL —';
+  slEl.textContent = slAdr != null ? `Stop Size: ${slAdr.toFixed(2)} ADR (${slWord(slAdr)})` : 'Stop Size: —';
   slEl.className = tier(slAdr);
 }
 
@@ -2750,63 +2801,104 @@ if (el('canaryResetBtn')) {
   });
 }
 
+async function applyFocusDefaultAlerts() {
+  const res = await apiPost('/api/alerts/apply-focus-defaults', {});
+  if (!res || !res.ok) {
+    showToast('Failed to auto-set Focus alerts', 'err');
+    return;
+  }
+  alertRules = res.rules || alertRules;
+  if (res.stream_plan) streamPlan = res.stream_plan;
+  if (res.health) updateHealth(res.health);
+  renderAlertsUi();
+  updatePinBtn();
+  showToast(`⚡ ${res.summary}${res.stream_added ? ' & pinned Focus to live stream' : ''}`, 'ok');
+}
+
 async function loadFocusPrepBoard(refresh = false) {
   const body = el('focusPrepBody');
   const warnBox = el('focusPrepWarnings');
   const qqqEl = el('focusPrepQqq');
   if (!body) return;
-  body.innerHTML = '<div style="padding:12px;color:var(--text-muted);">Loading 360° Focus Prep Board…</div>';
+  body.innerHTML = '<div style="padding:12px;color:var(--text-muted);">Loading your Focus stocks…</div>';
   const res = await apiGet(`/api/focus-prep?refresh=${refresh ? 1 : 0}&watchlist=Focus`);
   if (!res || !res.ok) {
-    body.innerHTML = '<div style="padding:12px;color:#f87171;">Failed to load Focus Prep Board.</div>';
+    body.innerHTML = '<div style="padding:12px;color:#f87171;">Failed to load Focus list.</div>';
     return;
   }
   const qr = res.qqq_regime || {};
   if (qqqEl) {
-    qqqEl.textContent = `${qr.label || 'QQQ'} · ${qr.exit_style || ''}`;
+    const qMap = { PULLBACK: 'QQQ Pullback — Prime Buys', BULL: 'QQQ Uptrend', CHOP: 'QQQ Chop — Tight Stops', BEAR: 'QQQ Downtrend' };
+    qqqEl.textContent = `${qMap[qr.state] || qr.label || 'QQQ'} · ${qr.exit_style || ''}`;
     qqqEl.className = `pill qqq-pill-${qr.tone || 'warn'}`;
   }
   if (warnBox) {
     const pws = res.peer_warnings || [];
     warnBox.innerHTML = pws.length
-      ? pws.map((w) => `<span class="fp-warn-pill">⚠ ${w.theme}: ${w.message}</span>`).join('')
-      : '<span style="font-size:9.5px;color:#4ade80;">✓ No redundant high-correlation peer pairs detected inside themes.</span>';
+      ? pws.map((w) => `<span class="fp-warn-pill">⚠ ${w.theme}: ${w.pair.join(' & ')} move together (${w.corr}) — pick just 1 leader</span>`).join('')
+      : '<span style="font-size:9.5px;color:#4ade80;">✓ No duplicate stocks moving together inside the same theme.</span>';
   }
+  const plainBias = {
+    LONG: 'Buy Watch',
+    SHORT: 'Short Watch',
+    'TWO-WAY': 'Long or Short',
+    'EXTENDED / DTSS': 'Too High — Short Watch',
+    WAIT: 'Wait',
+  };
+  const prettyLvl = (s) => String(s || '—')
+    .replace('10-DMA', '1D 10 SMA')
+    .replace('20-DEMA', '1D 20 EMA')
+    .replace('50-DMA', '1D 50 SMA')
+    .replace('6-EMA', '1D 6 EMA');
   const clusters = res.clusters || [];
   body.innerHTML = clusters.map((cl) => {
     const rows = (cl.items || []).map((it) => {
       const biasKey = String(it.bias_360 || 'WAIT').split(' ')[0];
       const lukBadges = (it.luk_lists || []).map((t) => `<span class="fp-luk-pill">${t}</span>`).join('');
-      const owlBadges = (it.owl_tags || []).slice(0, 3).map((t) => `<span class="owl-chip">${t}</span>`).join(' ');
-      const w9s = it.dist_w9_pct != null ? `${it.dist_w9_pct >= 0 ? '+' : ''}${it.dist_w9_pct.toFixed(1)}%` : '—';
-      const w9Col = it.weekly_air_gap ? '#f87171' : '#94a3b8';
-      const chopCol = it.is_choppy ? '#f87171' : '#94a3b8';
       const invHtml = it.inverse_proxy
-        ? `<button type="button" class="inv-proxy-btn" data-fp-sym="${it.inverse_proxy}">→ ${it.inverse_proxy}</button>`
+        ? `<button type="button" class="inv-proxy-btn" data-fp-sym="${it.inverse_proxy}" title="Switch chart to inverse ETF ${it.inverse_proxy}">Buy ${it.inverse_proxy}</button>`
         : '';
+      const chopHtml = it.chop_uc_rate_20d == null
+        ? '<span style="color:var(--text-muted)">—</span>'
+        : (it.is_choppy
+            ? `<div style="color:#f87171;font-weight:800" title="Whipsawed prior day low ${it.chop_uc_rate_20d.toFixed(0)}% of last 20 days">⚠ Choppy — avoid longs</div>`
+            : `<div style="color:#4ade80" title="Low whipsaw (${it.chop_uc_rate_20d.toFixed(0)}% of last 20 days)">Smooth ✓</div>`);
+      const distHtml = it.long_dist_pct == null
+        ? ''
+        : (it.within_3pct_rule
+            ? `<div style="color:#4ade80">Near support ✓</div>`
+            : `<div style="color:#fbbf24">Too far (+${it.long_dist_pct.toFixed(1)}%)</div>`);
+      const wkHtml = it.weekly_air_gap
+        ? `<div style="color:#f87171;font-weight:800">⚠ Far above weekly</div>`
+        : '';
+      const isBrk = String(it.short_flip || '').startsWith('<') || (it.short_flip_px != null && it.last_price != null && Number(it.short_flip_px) < Number(it.last_price) * 0.995);
+      const shortPrefix = it.short_flip_px != null ? (isBrk ? 'Breaks below' : 'Resistance') : '';
+      const safeLong = prettyLvl(it.long_trigger).replace(/</g, '&lt;').replace(/"/g, '&quot;');
+      const safeShort = prettyLvl(it.short_flip).replace(/</g, '&lt;').replace(/"/g, '&quot;');
+      const safeNotes = String(it.notes || '').replace(/"/g, '&quot;');
       return `
         <tr>
-          <td>
-            <button type="button" class="btn-subtle" style="font-weight:800;padding:1px 5px;" data-fp-sym="${it.symbol}">${it.symbol}</button>
-            <div style="font-size:8.5px;color:var(--text-muted);">${it.last_price != null ? '$' + Number(it.last_price).toFixed(2) : '—'} · RS ${it.rs_rating ?? '—'}</div>
+          <td style="min-width:110px;">
+            <button type="button" class="btn-subtle" style="font-weight:800;padding:1px 6px;" data-fp-sym="${it.symbol}">${it.symbol}</button>
+            <div style="font-size:8.8px;color:var(--text-muted);">${it.last_price != null ? '$' + Number(it.last_price).toFixed(2) : 'No daily bar'} · RS ${it.rs_rating ?? '—'}</div>
             <div style="margin-top:2px;">${lukBadges}</div>
           </td>
-          <td><span class="fp-bias-${biasKey}">${it.bias_360 || 'WAIT'}</span><div style="margin-top:2px;display:flex;flex-wrap:wrap;gap:2px;">${owlBadges}</div></td>
-          <td><input class="fp-note-inp" data-fp-field="long_trigger" data-sym="${it.symbol}" value="${String(it.long_trigger || '').replace(/"/g, '&quot;')}" /></td>
-          <td><input class="fp-note-inp" data-fp-field="short_flip" data-sym="${it.symbol}" value="${String(it.short_flip || '').replace(/"/g, '&quot;')}" /> ${invHtml}</td>
-          <td style="font-family:var(--mono);font-size:9px;white-space:nowrap;">
-            <div style="color:${chopCol}">Chop: ${it.chop_uc_rate_20d != null ? it.chop_uc_rate_20d.toFixed(0) + '%' : '—'}${it.is_choppy ? '⚠' : ''}</div>
-            <div style="color:${w9Col}">W9: ${w9s}${it.weekly_air_gap ? '⚠' : ''}</div>
+          <td style="min-width:115px;">
+            <span class="fp-bias-${biasKey}">${plainBias[it.bias_360] || it.bias_360 || 'Wait'}</span>
+            ${shortPrefix ? `<div style="font-size:8.2px;color:var(--text-muted);">${shortPrefix}</div>` : ''}
           </td>
-          <td><input class="fp-note-inp" data-fp-field="notes" data-sym="${it.symbol}" placeholder="Notes…" value="${String(it.notes || '').replace(/"/g, '&quot;')}" /></td>
+          <td style="min-width:155px;"><input class="fp-note-inp" data-fp-field="long_trigger" data-sym="${it.symbol}" value="${safeLong}" /></td>
+          <td style="min-width:165px;"><input class="fp-note-inp" data-fp-field="short_flip" data-sym="${it.symbol}" value="${safeShort}" /> ${invHtml}</td>
+          <td style="font-size:9px;min-width:130px;white-space:nowrap;">${chopHtml}${distHtml}${wkHtml}</td>
+          <td style="min-width:120px;"><input class="fp-note-inp" data-fp-field="notes" data-sym="${it.symbol}" placeholder="My notes…" value="${safeNotes}" /></td>
         </tr>
       `;
     }).join('');
     return `
       <div class="fp-cluster">
-        <div class="fp-cluster-hdr"><span>${cl.theme}</span><span style="color:var(--text-muted);font-size:9.5px;">${cl.count} name${cl.count === 1 ? '' : 's'}</span></div>
+        <div class="fp-cluster-hdr"><span>${cl.theme}</span><span style="color:var(--text-muted);font-size:9.5px;">${cl.count} stock${cl.count === 1 ? '' : 's'}</span></div>
         <table class="fp-table">
-          <thead><tr><th>Ticker / Luk</th><th>360° Bias / OWL</th><th>Long Trigger</th><th>Short Flip / Proxy</th><th>Luk Risk</th><th>Notes</th></tr></thead>
+          <thead><tr><th>Stock</th><th>Today's Plan</th><th>Buy Support (Daily)</th><th>Short Level / Inverse</th><th>Risk Warnings</th><th>My Notes</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
@@ -2827,6 +2919,13 @@ async function loadFocusPrepBoard(refresh = false) {
       if (saved && saved.ok) showToast(`Saved ${inp.dataset.sym} ${inp.dataset.fpField.replace('_', ' ')}`, 'ok');
     });
   });
+}
+
+if (el('alertsAutoFocusBtn')) {
+  el('alertsAutoFocusBtn').addEventListener('click', applyFocusDefaultAlerts);
+}
+if (el('focusAutoAlertsBtn')) {
+  el('focusAutoAlertsBtn').addEventListener('click', applyFocusDefaultAlerts);
 }
 
 if (el('focusPrepBtn')) {

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Live Charts — Multi-TF Watchlist &amp; DAS Execution Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
   <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js" defer></script>
 </head>
 <body>
@@ -187,10 +187,13 @@
             </select>
           </label>
         </div>
-        <div class="adr-gauge-row" id="adrGaugeRow" title="Martin Luk ADR Guardrails: 87% longs enter ≤0.5 ADR from LOD, 93% shorts ≤0.5 ADR from HOD, stops capped <0.5 ADR">
-          <span id="adrLodTxt">LOD —</span>
-          <span id="adrHodTxt">HOD —</span>
-          <span id="adrSlTxt">SL —</span>
+        <div class="adr-gauge-wrap" id="adrGaugeRow" title="Entry Distance vs Daily Range (ADR): 87% of winning longs enter ≤0.50 ADR from day's low; 93% of shorts ≤0.50 ADR from day's high; keep stop ≤0.50 ADR">
+          <div class="adr-gauge-hdr">Entry Distance (Daily Range / ADR)</div>
+          <div class="adr-gauge-row">
+            <span id="adrLodTxt">From Low: —</span>
+            <span id="adrHodTxt">From High: —</span>
+            <span id="adrSlTxt">Stop Size: —</span>
+          </div>
         </div>
         <div class="maxpos-row" title="Martin Luk 2026 Max Position % of Equity Cap: prevents ultra-tight stops from causing oversized overnight gap exposure">
           <label><input id="maxPosCapChk" type="checkbox" checked /> Max %</label>
@@ -396,6 +399,7 @@
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
       <h1 id="alertsDialogTitle" style="margin:0;">🔔 Real-Time Watchlist Alerts</h1>
       <div style="display:flex;gap:6px;align-items:center;">
+        <button id="alertsAutoFocusBtn" type="button" class="btn-buy" style="font-size:10px;padding:3px 8px;" title="Automatically arm all recommended daily Focus alerts adapted to today's QQQ market condition and pin Focus to live streaming">⚡ Auto-Set Focus Alerts</button>
         <label style="font-size:10.5px;display:flex;align-items:center;gap:3px;"><input id="alertSoundChk" type="checkbox" checked /> Sound</label>
         <button id="alertTestBtn" type="button" class="btn-accent">Test Alert</button>
       </div>
@@ -593,6 +597,7 @@
       <h1 id="focusPrepTitle" style="margin:0;">🎯 Action Focus List — 360° Prep Board</h1>
       <div style="display:flex;align-items:center;gap:6px;">
         <span id="focusPrepQqq" class="pill" style="font-size:9.5px;">QQQ</span>
+        <button id="focusAutoAlertsBtn" type="button" class="btn-buy" style="font-size:10px;padding:3px 8px;" title="Automatically arm all recommended daily Focus alerts adapted to today's QQQ market condition and pin Focus to live streaming">⚡ Auto-Set Focus Alerts</button>
         <button id="focusPrepRefreshBtn" type="button" class="btn-subtle" style="font-size:10px;">↻ Refresh</button>
       </div>
     </div>
@@ -606,6 +611,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js?v=16"></script>
+  <script type="module" src="/static/app.js?v=17"></script>
 </body>
 </html>

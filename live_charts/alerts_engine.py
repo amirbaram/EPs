@@ -512,6 +512,120 @@ class AlertsEngine:
             return True
         return False
 
+    def apply_focus_default_rules(
+        self,
+        watchlist_name: str = "Focus",
+        focus_board: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Idempotently install plain-English Focus watchlist alert rules tailored to QQQ regime."""
+        wl = str(watchlist_name or "Focus").strip() or "Focus"
+        scope = normalize_scope(f"list:{wl}")
+        qqq_state = str(((focus_board or {}).get("qqq_regime") or {}).get("state") or "CHOP").upper()
+
+        specs: List[Dict[str, Any]] = [
+            {
+                "id": "r_focus_buy_dip_5m",
+                "name": f"{wl} · Buy Dip & Turn Up (5m)",
+                "condition": "morales_uc_620_macd",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            },
+            {
+                "id": "r_focus_long_5m_hi",
+                "name": f"{wl} · Long Breakout (Prior 5m High)",
+                "condition": "luk_intraminute_5m_hi",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            },
+            {
+                "id": "r_focus_short_dtss",
+                "name": f"{wl} · Short Rejection at Prior High",
+                "condition": "morales_dtss_short",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            },
+            {
+                "id": "r_focus_short_ma_res",
+                "name": f"{wl} · Short Rejection at Daily MA Resistance",
+                "condition": "morales_ma_res_short",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            },
+            {
+                "id": "r_focus_short_bgu_brk",
+                "name": f"{wl} · Short Breakdown Below Gap-Up Low",
+                "condition": "morales_bgu_flip_short",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            },
+            {
+                "id": "r_focus_short_century",
+                "name": f"{wl} · Short Reversal Below $100 Round Level",
+                "condition": "morales_century_short",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            },
+        ]
+        # Adapt to today's QQQ regime: add fast intraminute short rule in CHOP / BEAR tapes
+        if qqq_state in ("CHOP", "BEAR"):
+            specs.append({
+                "id": "r_focus_short_5m_lo",
+                "name": f"{wl} · Fast Short (Prior 5m Low, Above VWAP OK)",
+                "condition": "luk_intraminute_5m_lo",
+                "tf": "5m",
+                "threshold": 0.0,
+                "cooldown_sec": 300,
+                "sound": True,
+            })
+
+        applied_ids: List[str] = []
+        for sp in specs:
+            rule = AlertRule(
+                id=sp["id"],
+                name=sp["name"],
+                enabled=True,
+                scope=scope,
+                condition=sp["condition"],
+                ma_period="ema21",
+                ma_type="ema",
+                ma_len=21,
+                threshold=float(sp["threshold"]),
+                cooldown_sec=int(sp["cooldown_sec"]),
+                sound=bool(sp["sound"]),
+                tf=normalize_alert_tf(sp["tf"], sp["condition"]),
+            )
+            idx = next((i for i, r in enumerate(self.rules) if r.id == rule.id), None)
+            if idx is not None:
+                self.rules[idx] = rule
+            else:
+                self.rules.append(rule)
+            applied_ids.append(rule.id)
+
+        # Clean up fast-short rule only if regime flipped back to pure BULL / PULLBACK
+        if qqq_state not in ("CHOP", "BEAR"):
+            self.rules = [r for r in self.rules if r.id != "r_focus_short_5m_lo"]
+
+        self._save()
+        regime_note = " (includes fast 5m short for CHOP/BEAR market)" if qqq_state in ("CHOP", "BEAR") else ""
+        return {
+            "count": len(applied_ids),
+            "ids": applied_ids,
+            "qqq_state": qqq_state,
+            "summary": f"Armed {len(applied_ids)} daily Focus alerts{regime_note}",
+        }
+
     def _record_event(
         self,
         rule: AlertRule,
@@ -851,25 +965,19 @@ class AlertsEngine:
                 pm = _get_pine_sig(cond, rule.tf)
                 if pm.get("enabled") and pm.get("undercut_any"):
                     m620 = pm.get("m620") or {}
-                    fired = False
-                    trig_lbl = ""
+                    hits = "/".join(pm.get("undercut_hits") or ["support"])
+                    clean_or_slice = "⚠ slicing multiple levels — caution" if pm.get("multi_slice_warn") else "clean single-level dip"
+                    rs_v = pm.get("rs_rating")
+                    rs_plain = f", RS {rs_v}" if rs_v is not None else ""
+                    pm_plain = " · Afternoon window" if pm.get("afternoon_window") else ""
                     if cond == "morales_uc_620_macd" and m620.get("macd_bull"):
-                        fired = True
-                        trig_lbl = "MACD(6,20,9) Bull Flip"
+                        msg = f"{sym} BUY SIGNAL: Dipped under Daily {hits} & turned up on {rule.tf} @ {price:.2f} ({clean_or_slice}{rs_plain}){pm_plain}"
+                        severity = "warn" if pm.get("multi_slice_warn") else "ok"
                     elif cond == "morales_uc_620_vwap" and (m620.get("vwap_bull") or m620.get("above_vwap")):
-                        fired = True
-                        trig_lbl = "VWAP Reclaim"
+                        msg = f"{sym} BUY SIGNAL: Dipped under Daily {hits} & reclaimed VWAP @ {price:.2f} ({clean_or_slice}{rs_plain}){pm_plain}"
+                        severity = "warn" if pm.get("multi_slice_warn") else "ok"
                     elif cond == "morales_uc_620_stretch" and m620.get("macd_stretch_bull"):
-                        fired = True
-                        trig_lbl = "MACD Stretch Hook"
-                    if fired:
-                        hits = "/".join(pm.get("undercut_hits") or ["UC"])
-                        slice_tag = "⚠ Slice" if pm.get("multi_slice_warn") else "1/1 Clean"
-                        rs_v = pm.get("rs_rating")
-                        rs_s = f"RS {rs_v}" if rs_v is not None else "RS —"
-                        qqq_s = (pm.get("qqq_regime") or {}).get("label", "QQQ")
-                        pm_tag = " [PM 14:00+]" if pm.get("afternoon_window") else ""
-                        msg = f"{sym} [{rule.tf}] UC({hits} · {slice_tag}) + {trig_lbl} · {rs_s} · {qqq_s}{pm_tag} @ {price:.2f}"
+                        msg = f"{sym} BUY SIGNAL: Stretched dip under Daily {hits} hooking up @ {price:.2f} ({clean_or_slice}{rs_plain}){pm_plain}"
                         severity = "warn" if pm.get("multi_slice_warn") else "ok"
             elif cond in ("luk_intraminute_5m_hi", "luk_intraminute_15m_hi"):
                 target_tf = "15m" if cond.endswith("15m_hi") else "5m"
@@ -877,9 +985,9 @@ class AlertsEngine:
                 phi = li.get("prev_bar_high")
                 if phi and phi > 0 and baseline_px is not None and baseline_px <= phi < price:
                     lod_adr = li.get("dist_lod_adr")
-                    adr_tag = f" · LOD {lod_adr:.2f} ADR" if lod_adr is not None else ""
-                    vw_tag = " [Below VWAP Re-Entry]" if (live_vwap and live_vwap > 0 and price < live_vwap) else ""
-                    msg = f"{sym} [{target_tf}] INTRAMINUTE HI BREAK ({phi:.2f}) → {price:.2f}{adr_tag}{vw_tag}"
+                    adr_plain = f"{lod_adr:.2f} ADR from low" if lod_adr is not None else "near entry"
+                    vw_plain = ", below VWAP re-entry" if (live_vwap and live_vwap > 0 and price < live_vwap) else ""
+                    msg = f"{sym} LONG TRIGGER: Broke prior {target_tf} high {phi:.2f} → {price:.2f} ({adr_plain}{vw_plain})"
                     severity = "ok"
             elif cond in ("luk_intraminute_5m_lo", "luk_intraminute_15m_lo"):
                 # Explicitly ALLOWED ABOVE session VWAP (Luk: 62% shorts / 82% re-entries entered above VWAP)
@@ -888,9 +996,9 @@ class AlertsEngine:
                 plo = li.get("prev_bar_low")
                 if plo and plo > 0 and baseline_px is not None and baseline_px >= plo > price:
                     hod_adr = li.get("dist_hod_adr")
-                    adr_tag = f" · HOD {hod_adr:.2f} ADR" if hod_adr is not None else ""
-                    vw_tag = " [Above VWAP · tight HOD]" if (live_vwap and live_vwap > 0 and price > live_vwap) else ""
-                    msg = f"{sym} [{target_tf}] INTRAMINUTE LO BREAK ({plo:.2f}) → {price:.2f}{adr_tag}{vw_tag}"
+                    adr_plain = f"{hod_adr:.2f} ADR from high" if hod_adr is not None else "near high"
+                    vw_plain = ", above VWAP — tight stop over high" if (live_vwap and live_vwap > 0 and price > live_vwap) else ""
+                    msg = f"{sym} SHORT TRIGGER: Broke prior {target_tf} low {plo:.2f} → {price:.2f} ({adr_plain}{vw_plain})"
                     severity = "warn"
             elif cond == "morales_dtss_short":
                 pm = _get_pine_sig(cond, rule.tf)
@@ -898,9 +1006,8 @@ class AlertsEngine:
                     m620 = pm.get("m620") or {}
                     pk = (pm.get("dtss_peak") or {}).get("price")
                     if pm.get("dtss_active") or (pm.get("dtss_watch") and m620.get("macd_bear")):
-                        pk_s = f"{float(pk):.2f}" if pk else "peak"
-                        st = "ACTIVE" if pm.get("dtss_active") else "WATCH+620↓"
-                        msg = f"{sym} [{rule.tf}] DTSS Short {st} vs {pk_s} @ {price:.2f}"
+                        pk_s = f"{float(pk):.2f}" if pk else "prior high"
+                        msg = f"{sym} SHORT SIGNAL: Rejected prior high {pk_s} @ {price:.2f}"
                         severity = "warn"
             elif cond == "morales_ma_res_short":
                 pm = _get_pine_sig(cond, rule.tf)
@@ -911,21 +1018,21 @@ class AlertsEngine:
                     lo_brk = bool(plo and baseline_px is not None and baseline_px >= plo > price)
                     if m620.get("macd_bear") or lo_brk:
                         res_s = "/".join(pm.get("short_res_hits") or [])
-                        inv = f" (proxy {pm['inverse_proxy']})" if pm.get("inverse_proxy") else ""
-                        msg = f"{sym} [{rule.tf}] MA Res Short ({res_s}){inv} @ {price:.2f}"
+                        inv_plain = f" — or buy {pm['inverse_proxy']}" if pm.get("inverse_proxy") else ""
+                        msg = f"{sym} SHORT SIGNAL: Rejected at Daily {res_s} resistance @ {price:.2f}{inv_plain}"
                         severity = "warn"
             elif cond == "morales_bgu_flip_short":
                 pm = _get_pine_sig(cond, rule.tf)
                 if pm.get("enabled") and pm.get("bgu_flip_short"):
-                    cat = pm.get("recent_gap_catalyst") or {}
                     bl = pm.get("bgu_low")
-                    msg = f"{sym} [{rule.tf}] 360° {cat.get('type', 'BGU')} Low Flip SHORT (<{bl:.2f}) @ {price:.2f}"
+                    inv_plain = f" — or buy {pm['inverse_proxy']}" if pm.get("inverse_proxy") else ""
+                    msg = f"{sym} SHORT BREAKDOWN: Broke gap-up low {bl:.2f} @ {price:.2f}{inv_plain}"
                     severity = "err"
             elif cond == "morales_century_short":
                 pm = _get_pine_sig(cond, rule.tf)
                 if pm.get("enabled") and pm.get("century_short"):
                     cm = pm.get("century_mark")
-                    msg = f"{sym} [{rule.tf}] Livermore Century Mark Short (<${int(cm)}) @ {price:.2f}"
+                    msg = f"{sym} SHORT SIGNAL: Reversed below ${int(cm)} round number @ {price:.2f}"
                     severity = "warn"
 
             if msg:
